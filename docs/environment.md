@@ -1,0 +1,72 @@
+# 开发环境
+
+服务器 `evoxt`（`ssh root@evoxt.yeatse.com`）：Ubuntu 26.04，x86_64，1 核，2GB 内存，
+没有 swap。磁盘 20GB，环境搭好后剩余约 10GB。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `/root/oot3d-symbian` | 本仓库 |
+| `/root/oot3d-local/input/` | 原始 CIA |
+| `/root/oot3d-local/game/` | `extract_cia.py` 的输出：`code.bin`、`exheader.bin`、`romfs/`、`title.json` |
+| `/root/oot3d-local/generated/` | 分析器生成的 `oot3d.reloc`、`oot3d.patch`、审计报告 |
+| `/root/.venvs/oot3d` | 分析工具用的 Python 3.14 环境 |
+| `/root/symbian-sdk` | symbian-platform 0.3.3 原生 SDK |
+| `/root/.venvs/symbian` | symbian CLI（含 `eka2l1-attached` 补丁） |
+| `/root/symbian-platform` | symbian-platform 源码，`eka2l1-attached` 分支 |
+| `/root/EKA2L1` | EKA2L1 源码（ios-next），Release 构建在 `build/` |
+| `/.local/share/EKA2L1` | EKA2L1 数据目录：ROM、各盘、`config.yml`、`EKA2L1.log` |
+
+`scripts/setup.sh` 可以重复执行：创建 `local_assets` 软链接，按 `requirements.txt` 补装
+Python 依赖。`source scripts/env.sh` 导出以下变量：`OOT3D_ROOT`、`OOT3D_LOCAL`、
+`OOT3D_GAME`、`EKA2L1_SRC`、`EKA2L1_CONTROL`，并把两个虚拟环境和 `tools/` 加进 PATH。
+
+## EKA2L1
+
+- 以 systemd 临时单元运行，带 `--debug-control-port 8767`，显示输出到 Xvfb `:99`（单元
+  `eka2l1-xvfb`）。前端的标准输出写到 `/root/eka2l1-release.log`，模拟器日志写到
+  `/.local/share/EKA2L1/EKA2L1.log`。
+- `scripts/eka2l1_restart.sh [NAME=VALUE...]` 停掉当前的前端，重新启动为单元 `eka2l1-oot3d`，
+  并把参数作为环境变量传给新进程，例如 `OOT3D_TRAP_ENABLE=1`。它会等控制 API 恢复响应后才返回，整个过程大约 1.5 分钟。
+  临时单元在服务器重启后不会自动恢复，重启后重新执行这个脚本即可。
+- 不要给 EKA2L1 进程设置 `HOME`，否则数据目录会换到别处，已经装好的设备会"消失"。
+- 增量重编：`cmake --build /root/EKA2L1/build --target eka2l1_qt`。服务器只有 1 核，改动只涉及几个
+  源文件时需要几分钟，改公共头文件可能要一个小时以上。
+- 当前设备是 RM-807（808 PureView），CPU 后端为 dynarmic。可以用
+  `PATCH /v1/config {"cpuBackend":"dyncom"}` 切换后端，是否需要重启才生效，以实测为准。
+
+### 控制 API 常用端点
+
+```sh
+B=http://127.0.0.1:8767/v1
+curl -s $B/status                       # 设备、会话、帧数
+curl -s $B/session                      # 当前应用状态，lastExit.fatal 记录 panic
+curl -s -o shot.png $B/screenshot       # 客体画面
+curl -s "$B/log?tail=200"               # 日志末尾
+curl -s -X POST $B/input/sequence -H 'Content-Type: application/json' \
+     -d '{"steps":[{"key":"center","holdMs":100}]}'
+curl -s -X PUT --data-binary @f "$B/files?path=E:/oot3d/x"   # 往客体 E: 盘写文件
+```
+
+`GET /v1` 列出全部端点。完整说明见 EKA2L1 源码 `src/emu/control/README.md`。
+
+## runtime 构建与运行
+
+```sh
+cd runtime
+symbian app build --project .         # 构建两遍并校验可复现性，输出在 .symbian/build/
+SYMBIAN_ATTACHED_TIMEOUT=60 symbian app run --project .  # 构建、打 SIS、安装、启动、截图
+```
+
+- `symbian app run` 连接常驻的 EKA2L1（全局设置 `control`，见 `~/.symbian/config/emulator.json`），
+  不会再启动新的模拟器实例。
+- 不设 `SYMBIAN_ATTACHED_TIMEOUT` 时，会一直等到应用自己退出。设了的话，超时还没退出的应用会被
+  关掉，这种情况算通过。客体 panic 时退出码非零。
+- 每次运行的证据放在 `runtime/.symbian/runs/attached-*/`。
+
+## 着色器校验
+
+`tools/validate_shaders.py DIR`：用 glslangValidator 以 `#version 100` ES 编译，并检查 SPEC 2.4
+禁止的写法（带参数宏、`texelFetch`、`gl_VertexID`、MRT、整数采样器、扩展指令、片元着色器
+默认 `highp`）。

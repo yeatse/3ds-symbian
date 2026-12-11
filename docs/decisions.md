@@ -1,0 +1,50 @@
+# 决策记录
+
+对 `SPEC.md` 的修订和已定决策。与 SPEC 冲突时以本文件为准。新决策追加在末尾，
+写明日期、谁拍板、理由和对 SPEC 的影响。
+
+## D1 目标版本：CTR-P-AQEW（2026-12-11，用户确认）
+
+- 用户手里的资源是中文版 `CTR-P-AQEW`，程序 ID `000400000008F900`，NCCH 版本 2。
+  SPEC §0 原本建议用美版 v1.0。
+- 固定以这一份为唯一目标。哈希和布局见 `docs/title-aqew.md`。
+- 影响：zeldaret、Randomizer 等社区符号和偏移都基于美版或欧版，只能用来对照理解，
+  分析结果必须来自本版本的 code.bin。
+
+## D2 工具链：symbian-platform SDK（2026-12-11，用户确认）
+
+- runtime 用 `/root/symbian-sdk`（symbian-platform 0.3.3）构建：clang/lld，ARMv6 目标，
+  原生完成 ELF→E32 转换，按 `symbian.toml` 的 `[package]` 表打 SIS。
+- 替代 SPEC 里的 `arm-none-eabi-gcc + elf2e32 + makesis`：
+  - SPEC M0 第 1 项改为"`symbian app build` 能构建 runtime"，已经满足。
+  - `runtime/CMakeLists.txt` 使用 SDK 的 `symbian_add_executable`，不手写工具链。
+  - `runtime/pkg/oot3d_symbian.pkg` 取消，打包信息放在 `runtime/symbian.toml`。
+- 浮点：SDK 默认 soft-float。需要硬件浮点时设 `SYMBIAN_TARGET_FPU=vfpv2`，生成 VFPv2
+  指令，但调用约定仍是 soft-float，等价于 SPEC 要求的 `-mfpu=vfp -mfloat-abi=softfp`。
+  游戏代码本身的 VFP 指令照原样执行，不受这个选项影响。
+- 待定（M0 内决定，不需要问用户）：是否默认打开 vfpv2，以实测结果为准。
+
+## D3 EKA2L1 陷阱补丁：环境变量开关，直接改 /root/EKA2L1（2026-12-11，用户确认）
+
+- 补丁文件存放在 `eka2l1-patch/`，应用到服务器上的 `/root/EKA2L1` 工作树，重新构建后使用。
+- 由环境变量 `OOT3D_TRAP_ENABLE=1` 开启，默认关闭，平时使用不受影响。
+- 这是诊断工具，不往 EKA2L1 上游提交。
+
+## D4 仓库只放服务器本地（2026-12-11，用户确认）
+
+- `/root/oot3d-symbian`，只有本地 git，没有远端。以后需要远端再定。
+
+## D5 游戏资源放在仓库外（2026-12-11）
+
+- 原始 CIA 和解包结果放在 `/root/oot3d-local/`（权限 700）。仓库里的 `local_assets` 是指向它的
+  软链接，并被 gitignore，以满足 SPEC §0 第 5 条。
+- 解包用 `tools/extract_cia.py`，只接受已解密（NoCrypto）的 NCCH，不含也不需要任何主机密钥。
+
+## D6 模拟器运行方式：连接常驻的 EKA2L1（2026-12-11）
+
+- `symbian app run` 已配置为连接常驻的 EKA2L1（全局设置 `control = http://127.0.0.1:8767`，
+  实现在 symbian-platform 的 `eka2l1-attached` 分支）。它的流程是构建、打 SIS、通过模拟器
+  自己的安装器安装、按 UID 启动、截图，再等应用退出或超时。
+- 这种方式不能用 `sdk-debug` 起带 GDB 的独占实例。需要 GDB 时，在 EKA2L1 的 `config.yml`
+  里打开 `enable-gdb-stub`，用 `scripts/eka2l1_restart.sh` 重启，再用
+  `gdb-multiarch` 连接 `localhost:24689`（M0 时验证这条路能不能走通）。

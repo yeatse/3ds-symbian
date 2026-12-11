@@ -1,0 +1,10 @@
+{
+  "preferences": {
+    "name": "oot3d",
+    "uid3": 3849239046,
+    "architecture": "armv6",
+    "timer_tasks": true,
+    "ide": "none",
+    "port": 24690
+  }
+}

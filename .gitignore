@@ -1,0 +1,17 @@
+# Game material and everything derived from it stays outside version control.
+local_assets
+*.cia
+*.3ds
+code.bin
+exheader.bin
+romfs/
+*.reloc
+*.patch.bin
+oot3d.patch
+
+# Build products
+.symbian/
+__pycache__/
+.pytest_cache/
+*.sis
+*.sisx
