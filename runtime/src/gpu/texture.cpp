@@ -266,6 +266,7 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
     gTextures.push_back(e);
     entry = &gTextures.back();
   }
+  glActiveTexture(GL_TEXTURE0 + unit);  // Upload binds on the active unit
   if (entry->checked_frame != gFrame) {
     entry->checked_frame = gFrame;
     const uint64_t hash = Hash(addr, bytes);
@@ -274,7 +275,6 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
       Upload(*entry);
     }
   }
-  glActiveTexture(GL_TEXTURE0 + unit);
   glBindTexture(GL_TEXTURE_2D, entry->texture);
   const bool pot = !(width & (width - 1)) && !(height & (height - 1));
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, param & 2 ? GL_LINEAR : GL_NEAREST);
