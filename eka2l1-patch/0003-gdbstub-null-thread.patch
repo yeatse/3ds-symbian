@@ -1,0 +1,131 @@
+diff --git a/src/emu/gdbstub/include/gdbstub/gdbstub.h b/src/emu/gdbstub/include/gdbstub/gdbstub.h
+index 960a2683b..edab4b338 100644
+--- a/src/emu/gdbstub/include/gdbstub/gdbstub.h
++++ b/src/emu/gdbstub/include/gdbstub/gdbstub.h
+@@ -184,6 +184,8 @@ namespace eka2l1 {
+         void read_command();
+         void read_register();
+         void read_registers();
++        kernel::process *memory_process();
++        address translate_memory_address(kernel::process *target_process, const address addr);
+         void read_memory();
+ 
+         void write_register();
+diff --git a/src/emu/gdbstub/src/gdbstub.cpp b/src/emu/gdbstub/src/gdbstub.cpp
+index 52f88ff1b..964e3c907 100644
+--- a/src/emu/gdbstub/src/gdbstub.cpp
++++ b/src/emu/gdbstub/src/gdbstub.cpp
+@@ -16,6 +16,7 @@
+ #include <numeric>
+ 
+ #include <common/cvt.h>
++#include <common/guest_trap.h>
+ #include <common/log.h>
+ #include <common/path.h>
+ #include <common/platform.h>
+@@ -328,7 +329,7 @@ namespace eka2l1 {
+             bp->second.len, bp->second.addr, static_cast<int>(type));
+ 
+         if (type == breakpoint_type::Execute) {
+-            kernel::process *target_process = current_thread->owning_process();
++            kernel::process *target_process = current_thread ? current_thread->owning_process() : kern->crr_process();
+ 
+             if (target_process) {
+                 std::uint8_t *buff = reinterpret_cast<std::uint8_t *>(target_process->get_ptr_on_addr_space(bp->second.addr));
+@@ -1070,7 +1071,9 @@ namespace eka2l1 {
+             return send_reply("E01");
+         }
+ 
+-        kern->get_cpu()->load_context(current_thread->get_thread_context());
++        if (current_thread) {
++            kern->get_cpu()->load_context(current_thread->get_thread_context());
++        }
+         send_reply("OK");
+     }
+ 
+@@ -1099,10 +1102,27 @@ namespace eka2l1 {
+             }
+         }
+ 
+-        kern->get_cpu()->load_context(current_thread->get_thread_context());
++        if (current_thread) {
++            kern->get_cpu()->load_context(current_thread->get_thread_context());
++        }
+         send_reply("OK");
+     }
+ 
++    kernel::process *gdbstub::memory_process() {
++        return current_thread ? current_thread->owning_process() : kern->crr_process();
++    }
++
++    // Addresses below 0x400000 are taken as offsets into the EXE data segment, except
++    // when relocated foreign code needs that range to read as-is.
++    address gdbstub::translate_memory_address(kernel::process *target_process, const address addr) {
++        if ((addr >= 0x400000) || common::guest_trap::enabled()) {
++            return addr;
++        }
++
++        codeseg_ptr process_codeseg = target_process->get_codeseg();
++        return process_codeseg ? addr + process_codeseg->get_data_run_addr(target_process) : addr;
++    }
++
+     /// Read location in memory specified by gdb client.
+     void gdbstub::read_memory() {
+         static std::uint8_t reply[GDB_BUFFER_SIZE - 4];
+@@ -1114,18 +1134,16 @@ namespace eka2l1 {
+         start_offset = addr_pos + 1;
+         std::uint32_t len = hex_to_int(start_offset, static_cast<std::uint32_t>((command_buffer + command_length) - start_offset));
+ 
+-        if (addr < 0x400000) {
+-            codeseg_ptr process_codeseg = current_thread->owning_process()->get_codeseg();
+-            addr += process_codeseg->get_data_run_addr(current_thread->owning_process());
++        kernel::process *target_process = memory_process();
++        if (!target_process || (len * 2 >= sizeof(reply))) {
++            send_reply("E01");
++            return;
+         }
+ 
++        addr = translate_memory_address(target_process, addr);
+         LOG_DEBUG(GDBSTUB, "gdb: addr: {:08x} len: {:08x}", addr, len);
+ 
+-        if (len * 2 > sizeof(reply)) {
+-            send_reply("E01");
+-        }
+-
+-        void *ptr = current_thread->owning_process()->get_ptr_on_addr_space(addr);
++        void *ptr = target_process->get_ptr_on_addr_space(addr);
+ 
+         if (!ptr) {
+             std::memset(reply, '0', len * 2);
+@@ -1148,16 +1166,18 @@ namespace eka2l1 {
+         auto len_pos = std::find(start_offset, command_buffer + command_length, ':');
+         std::uint32_t len = hex_to_int(start_offset, static_cast<std::uint32_t>(len_pos - start_offset));
+ 
+-        if (addr < 0x400000) {
+-            codeseg_ptr process_codeseg = current_thread->owning_process()->get_codeseg();
+-            addr += process_codeseg->get_data_run_addr(current_thread->owning_process());
++        kernel::process *target_process = memory_process();
++        if (!target_process) {
++            return send_reply("E01");
+         }
+ 
++        addr = translate_memory_address(target_process, addr);
++
+         std::vector<std::uint8_t> data(len);
+ 
+         gdb_hex_to_mem(data.data(), len_pos + 1, len);
+ 
+-        void *ptr = current_thread->owning_process()->get_ptr_on_addr_space(addr);
++        void *ptr = target_process->get_ptr_on_addr_space(addr);
+ 
+         if (ptr && !std::memcpy(ptr, data.data(), len)) {
+             return send_reply("E00");
+@@ -1468,7 +1488,7 @@ namespace eka2l1 {
+         sockaddr_in saddr_server = {};
+         saddr_server.sin_family = AF_INET;
+         saddr_server.sin_port = htons(port);
+-        saddr_server.sin_addr.s_addr = INADDR_ANY;
++        saddr_server.sin_addr.s_addr = common::guest_trap::enabled() ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
+ 
+ #if EKA2L1_PLATFORM(WIN32)
+         WSAStartup(MAKEWORD(2, 2), &InitData);

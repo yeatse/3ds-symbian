@@ -318,7 +318,7 @@ index 69aaac9e0..6456034dc 100644
  
      if (InAPrivilegedMode()) {
 diff --git a/src/emu/kernel/src/kernel.cpp b/src/emu/kernel/src/kernel.cpp
-index 3114ada86..9f28a3f08 100644
+index 3114ada86..484ac6baa 100644
 --- a/src/emu/kernel/src/kernel.cpp
 +++ b/src/emu/kernel/src/kernel.cpp
 @@ -35,6 +35,7 @@
@@ -329,7 +329,20 @@ index 3114ada86..9f28a3f08 100644
  #include <common/log.h>
  #include <common/path.h>
  #include <common/virtualmem.h>
-@@ -387,6 +388,19 @@ namespace eka2l1 {
+@@ -63,6 +64,12 @@
+ #include <config/config.h>
+ 
+ namespace eka2l1 {
++    namespace {
++        // Thread stopped for the debugger by a relocation trap hit, and its context at the fault.
++        kernel::thread *trap_break_thread = nullptr;
++        arm::core::thread_context trap_break_context;
++    }
++
+     void kernel_global_data::reset() {
+         // Reset all these to 0
+         char_set_.char_data_set_ = 0;
+@@ -387,6 +394,22 @@ namespace eka2l1 {
                  return true;
              }
  
@@ -342,6 +355,9 @@ index 3114ada86..9f28a3f08 100644
 +                }
 +
 +                if (notified) {
++                    // The faulting instruction still completes; reschedule must not save its result.
++                    trap_break_thread = crr_thread();
++                    trap_break_context = trap_break_thread->get_thread_context();
 +                    return true;
 +                }
 +            }
@@ -349,6 +365,21 @@ index 3114ada86..9f28a3f08 100644
              LOG_ERROR(KERNEL, "Access violation {} address 0x{:X} in thread {}", (exception_type == arm::exception_type_access_violation_read) ? "reading" : "writing", exception_data, crr_thread()->name());
              break;
  
+@@ -642,6 +665,14 @@ namespace eka2l1 {
+ 
+     void kernel_system::reschedule() {
+         lock();
++        if (trap_break_thread) {
++            if (trap_break_thread == crr_thread()) {
++                get_cpu()->load_context(trap_break_context);
++            }
++
++            trap_break_thread = nullptr;
++        }
++
+         thr_sch_->reschedule();
+         unlock();
+     }
 diff --git a/src/emu/kernel/src/svc.cpp b/src/emu/kernel/src/svc.cpp
 index f9a2a1371..856a9a199 100644
 --- a/src/emu/kernel/src/svc.cpp

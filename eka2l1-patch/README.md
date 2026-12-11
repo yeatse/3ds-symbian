@@ -47,11 +47,13 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 - 精度：dyncom 的 `Reg[15]` 在访存回调里就是出错指令地址，`MISSED_TLS` 也只在 dyncom 里有钩子。
   dynarmic 的 PC 不保证精确，洗代码（M2 起）用 dyncom 跑。
 - GDB：`OOT3D_TRAP_BREAK=1` 并且前端开了 `enable-gdb-stub` 时，命中的访问失败，访问错误处理把
-  出错线程交给 GDB 断点回调，而不是杀掉线程。没有连上 GDB 时线程会拿到 0 继续跑，所以只在调试时打开。
+  出错线程交给 GDB 断点回调，而不是杀掉线程。出错时的上下文会保存下来，在 reschedule 前装回 CPU，
+  所以 GDB 看到的是执行前的寄存器。没有连上 GDB 时线程会拿到 0 继续跑，所以只在调试时打开。
 
 ## 已有补丁
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
 | --- | --- | --- |
 | `0001-3ds-reloc-trap.patch` | `157e0afdc` | M0 陷阱、参数通道、`MISSED_TLS` |
-| `0002-dyncom-strexd-value.patch` | `157e0afdc` | dyncom STREXD 写入完整 64 位值（通用修复，可提上游） |
+| `0002-dyncom-strexd-value.patch` | `157e0afdc` | dyncom STREXD 写入完整 64 位值（上游 PR EKA2L1#1101，合入后删掉） |
+| `0003-gdbstub-null-thread.patch` | `157e0afdc` | gdbstub 无线程时不崩；陷阱模式下只听本机、不改写低地址 |

@@ -85,6 +85,14 @@ scripts/selftest.sh --expect-trap               # 陷阱关闭时不带 --expect
 
 切换 CPU 后端：`PATCH /v1/config {"cpuBackend":"dyncom"}`，然后重启前端。
 
+## 用 GDB 停在陷阱处
+
+1. 把 `config.yml` 里的 `enable-gdb-stub` 改成 `true`。打开后前端启动时会阻塞，直到 gdb 连上。
+2. 后台运行 `scripts/eka2l1_restart.sh OOT3D_TRAP_ENABLE=1 OOT3D_TRAP_BREAK=1`，等 `127.0.0.1:24689` 开始监听。
+3. `gdb-multiarch -ex 'set architecture arm' -ex 'target remote 127.0.0.1:24689' -ex continue`，然后启动客体程序。
+4. 命中陷阱时 gdb 收到 SIGTRAP，停在出错指令上。这个 gdbstub 不支持 `detach`，用完直接退出 gdb，
+   把 `enable-gdb-stub` 改回 `false`，再重启前端。
+
 ## 着色器校验
 
 `tools/validate_shaders.py DIR`：用 glslangValidator 以 `#version 100` ES 编译，并检查 SPEC 2.4
