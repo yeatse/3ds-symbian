@@ -156,6 +156,7 @@ def render(layout: dict, image_end: int, dis: Disassembly, f: Findings) -> str:
         w(
             f"    {addr:#010x} {'APP_HEAP_BASE' if emitted else 'left alone (not near a ControlMemory call)'}"
         )
+    w(f"  functions that never return: {len(f.noreturn)}")
     w(
         f"  MOV Rd, #imm with an in-image value (informational, not relocated): {len(f.synthesized)}"
     )

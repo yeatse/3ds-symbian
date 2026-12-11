@@ -58,6 +58,7 @@ def svc(number: int, cond: int = 0xE) -> int:
 
 
 # Code pointers stored in data keep bits 8-15 non-zero, as almost all real ones do.
+PIC_LOADER = TEXT + 0x1A0
 MAIN, WRAPPER, TLS_GETTER, LEAF_MRC, TAIL_SVC = (
     TEXT + off for off in (0x000, 0x040, 0x160, 0x070, 0x180)
 )
@@ -100,6 +101,14 @@ CODE = {
     DATA + 0x08: 0x00410042,
     DATA + 0x0C: TEXT + 0x41,  # odd value into ARM code
     DATA + 0x10: TAIL_SVC,
+    DATA + 0x14: PIC_LOADER,
+    # Position-independent load: the literal is an offset from PC.
+    PIC_LOADER + 0x0: 0xE59F4008,  # ldr r4, [pc, #8] -> +0x10
+    PIC_LOADER + 0x4: 0xE08F4004,  # add r4, pc, r4
+    PIC_LOADER + 0x8: 0xE5940000,  # ldr r0, [r4]
+    PIC_LOADER + 0xC: BX_LR,
+    PIC_LOADER + 0x10: WRAPPER,  # looks like a code pointer
+    DATA + 0x18: MAIN + 0x14,  # constant that lands mid-function
 }
 
 
@@ -164,6 +173,7 @@ def test_relocations_skip_text_and_odd_values(synthetic):
             RelocEntry(off(RODATA), RelocType.IMG_DELTA),
             RelocEntry(off(DATA), RelocType.IMG_DELTA),
             RelocEntry(off(DATA + 0x10), RelocType.IMG_DELTA),
+            RelocEntry(off(DATA + 0x14), RelocType.IMG_DELTA),
         ]
     )
 

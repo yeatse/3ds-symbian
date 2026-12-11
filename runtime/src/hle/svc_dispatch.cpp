@@ -1,0 +1,382 @@
+// 3DS SVC entry point. Each SVC arrives on the calling guest thread with its
+// registers in an SvcFrame; results are written back into the frame. Register
+// usage follows the kernel ABI, not the SDK wrappers (the loader runs the
+// original wrapper bodies around the SVC).
+
+#include "hle/svc_dispatch.h"
+
+#include <e32debug.h>
+
+#include "hle/ipc.h"
+#include "hle/kernel.h"
+#include "hle/memory.h"
+#include "runtime.h"
+#include "stack_tls.h"
+
+namespace oot3d {
+
+namespace {
+
+constexpr uint32_t kProcessId = 0x30;
+constexpr uint32_t kInvalidHandle = 0xD8E007F7;
+constexpr uint32_t kOutOfHandles = 0xD8600413;
+
+SvcFrame* gCurrentFrame = nullptr;  // last frame, for Fatal's context dump
+uint32_t gNextThreadId = 1;
+
+int64_t Nanoseconds(uint32_t lo, uint32_t hi) {
+  return static_cast<int64_t>((static_cast<TUint64>(hi) << 32) | lo);
+}
+
+void Dump(const SvcFrame& f) {
+  for (int i = 0; i < 12; i += 4) {
+    RDebug::Printf("OOT3D   r%d=0x%08x r%d=0x%08x r%d=0x%08x r%d=0x%08x", i,
+                   f.r[i], i + 1, f.r[i + 1], i + 2, f.r[i + 2], i + 3,
+                   f.r[i + 3]);
+  }
+  RDebug::Printf("OOT3D   r12=0x%08x lr=0x%08x (orig 0x%08x) tls=0x%08x",
+                 f.r[12], f.lr, HostToOrig(f.lr), CurrentSlotBase());
+}
+
+// svcGetSystemTick: 268,111,856 Hz ARM11 ticks in r0:r1.
+void GetSystemTick(SvcFrame& f) {
+  TTime now;
+  now.UniversalTime();
+  const TUint64 us = static_cast<TUint64>(now.Int64());
+  const TUint64 ticks = us * 268 + us * 111856 / 1000000;
+  f.r[0] = static_cast<uint32_t>(ticks);
+  f.r[1] = static_cast<uint32_t>(ticks >> 32);
+}
+
+void Created(SvcFrame& f, KObject* object) {
+  const uint32_t handle = CreateHandle(object);
+  f.r[0] = handle ? kResultSuccess : kOutOfHandles;
+  f.r[1] = handle;
+  if (!handle) {
+    delete object;
+  }
+}
+
+void ExitCurrentThread() {
+  Lock();
+  KThread* thread = CurrentThread();
+  thread->exited_ = true;
+  RDebug::Printf("OOT3D thread %u exits", thread->id);
+  WakeAll();
+  Unlock();
+  User::Exit(KErrNone);
+}
+
+TInt GuestThreadMain(TAny* arg) {
+  KThread* thread = static_cast<KThread*>(arg);
+  User::SetCritical(User::EProcessCritical);
+  oot3d_call_on_stack(thread->entry, thread->slot.top, thread->arg);
+  ExitCurrentThread();
+  return KErrNone;
+}
+
+TThreadPriority HostPriority(int priority) {
+  if (priority < 0x20) {
+    return EPriorityMore;
+  }
+  return priority < 0x30 ? EPriorityNormal : EPriorityLess;
+}
+
+void CreateThread(SvcFrame& f) {
+  KThread* thread = new KThread;
+  thread->priority = static_cast<int>(f.r[0]);
+  thread->entry = f.r[1];
+  thread->arg = f.r[2];
+  thread->id = gNextThreadId++;
+  if (AllocateSlot(&thread->slot) != KErrNone) {
+    Fatal("no free stack slot", thread->id);
+  }
+  TBuf<16> name;
+  name.Format(_L("guest%u"), thread->id);
+  const TInt err = thread->host.Create(name, GuestThreadMain, 0x4000, nullptr,
+                                       thread);
+  if (err != KErrNone) {
+    Fatal("RThread::Create", static_cast<uint32_t>(err));
+  }
+  thread->host.SetPriority(HostPriority(thread->priority));
+  RDebug::Printf("OOT3D CreateThread id=%u prio=0x%x entry=0x%08x (orig "
+                 "0x%08x) arg=0x%08x core=%d",
+                 thread->id, thread->priority, thread->entry,
+                 HostToOrig(thread->entry), thread->arg, f.r[4]);
+  RegisterThread(thread);
+  Created(f, thread);
+  thread->host.Resume();
+}
+
+void WaitSynchronizationN(SvcFrame& f) {
+  const uint32_t* handles = reinterpret_cast<const uint32_t*>(f.r[1]);
+  const TInt count = static_cast<TInt>(f.r[2]);
+  const bool wait_all = f.r[3] != 0;
+  int64_t remaining = Nanoseconds(f.r[0], f.r[4]);
+  if (count < 0 || count > 64) {
+    Fatal("WaitSynchronizationN count", f.r[2]);
+  }
+  KObject* objects[64];
+  KThread* self = CurrentThread();
+  for (TInt i = 0; i < count; ++i) {
+    objects[i] = GetObject(handles[i]);
+    if (!objects[i]) {
+      f.r[0] = kInvalidHandle;
+      return;
+    }
+  }
+  for (;;) {
+    TInt ready = -1;
+    if (wait_all) {
+      bool all = count > 0;
+      for (TInt i = 0; i < count && all; ++i) {
+        all = !objects[i]->ShouldWait(self);
+      }
+      if (all) {
+        for (TInt i = 0; i < count; ++i) {
+          objects[i]->Acquire(self);
+        }
+        ready = 0;
+      }
+    } else {
+      for (TInt i = 0; i < count; ++i) {
+        if (!objects[i]->ShouldWait(self)) {
+          objects[i]->Acquire(self);
+          ready = i;
+          break;
+        }
+      }
+    }
+    if (ready >= 0) {
+      f.r[0] = kResultSuccess;
+      f.r[1] = static_cast<uint32_t>(ready);
+      return;
+    }
+    if (!Sleep(&remaining)) {
+      f.r[0] = kResultTimeout;
+      f.r[1] = 0xFFFFFFFF;
+      return;
+    }
+  }
+}
+
+// Holds the lock while touching the word, so it is atomic with respect to
+// the other HLE arbiter calls (the 3DS kernel gives the same guarantee).
+void ArbitrateAddress(SvcFrame& f) {
+  if (!Get<KObject>(f.r[0], KType::kArbiter)) {
+    f.r[0] = kInvalidHandle;
+    return;
+  }
+  const uint32_t address = f.r[1];
+  const uint32_t type = f.r[2];
+  const int32_t value = static_cast<int32_t>(f.r[3]);
+  int64_t remaining = type >= 3 ? Nanoseconds(f.r[4], f.r[5]) : -1;
+  volatile int32_t* word = reinterpret_cast<volatile int32_t*>(address);
+  f.r[0] = kResultSuccess;
+  if (type == 0) {  // signal up to `value` waiters, all when negative
+    TInt left = value < 0 ? KMaxTInt : value;
+    // Highest guest priority (lowest number) first.
+    while (left > 0) {
+      KThread* best = nullptr;
+      for (KThread* t : AllThreads()) {
+        if (t && t->arbiter_address == address && !t->arbiter_woken &&
+            (!best || t->priority < best->priority)) {
+          best = t;
+        }
+      }
+      if (!best) {
+        break;
+      }
+      best->arbiter_woken = true;
+      --left;
+    }
+    WakeAll();
+    return;
+  }
+  if (type > 4) {
+    Fatal("ArbitrateAddress type", type);
+  }
+  if (*word >= value) {
+    return;
+  }
+  if (type == 2 || type == 4) {
+    *word = *word - 1;
+  }
+  KThread* self = CurrentThread();
+  self->arbiter_address = address;
+  self->arbiter_woken = false;
+  while (!self->arbiter_woken) {
+    if (!Sleep(&remaining)) {
+      f.r[0] = kResultTimeout;
+      break;
+    }
+  }
+  self->arbiter_address = 0;
+  self->arbiter_woken = false;
+}
+
+// Only the current values; names follow the 3DS ResourceLimitType order.
+void ResourceLimitValues(SvcFrame& f) {
+  if (!Get<KObject>(f.r[1], KType::kResourceLimit)) {
+    f.r[0] = kInvalidHandle;
+    return;
+  }
+  TInt64* values = reinterpret_cast<TInt64*>(f.r[0]);
+  const uint32_t* names = reinterpret_cast<const uint32_t*>(f.r[2]);
+  for (uint32_t i = 0; i < f.r[3]; ++i) {
+    TInt64 value = 0;
+    switch (names[i]) {
+      case 1:  // COMMIT
+        value = CommittedMemory();
+        break;
+      case 2: {  // THREAD
+        for (KThread* t : AllThreads()) {
+          value += t && !t->exited_ ? 1 : 0;
+        }
+        break;
+      }
+      default:
+        Fatal("resource limit name", names[i]);
+    }
+    RDebug::Printf("OOT3D ResourceLimitCurrent name=%u value=0x%x", names[i],
+                   static_cast<uint32_t>(value));
+    values[i] = value;
+  }
+  f.r[0] = kResultSuccess;
+}
+
+void Dispatch(uint32_t number, SvcFrame& f) {
+  switch (number) {
+    case 0x01:
+      Unlock();
+      ControlMemory(f.r);
+      Lock();
+      return;
+    case 0x03:
+      RDebug::Printf("OOT3D ExitProcess");
+      Unlock();
+      RProcess().Kill(KErrNone);
+      return;
+    case 0x08:
+      CreateThread(f);
+      return;
+    case 0x09:
+      Unlock();
+      ExitCurrentThread();
+      return;
+    case 0x0A: {
+      const int64_t ns = Nanoseconds(f.r[0], f.r[1]);
+      Unlock();
+      User::AfterHighRes(static_cast<TInt>(ns > 0 ? ns / 1000 : 0));
+      Lock();
+      return;
+    }
+    case 0x14: {
+      KMutex* mutex = Get<KMutex>(f.r[0], KType::kMutex);
+      f.r[0] = !mutex                          ? kInvalidHandle
+               : mutex->Release(CurrentThread()) ? kResultSuccess
+                                                 : 0xD8E0041F;  // not owner
+      return;
+    }
+    case 0x17:
+      Created(f, new KEvent(f.r[1]));
+      return;
+    case 0x18:
+    case 0x19: {
+      KEvent* event = Get<KEvent>(f.r[0], KType::kEvent);
+      if (!event) {
+        f.r[0] = kInvalidHandle;
+        return;
+      }
+      number == 0x18 ? event->Signal() : event->Clear();
+      f.r[0] = kResultSuccess;
+      return;
+    }
+    case 0x21:
+      Created(f, new KObject(KType::kArbiter));
+      return;
+    case 0x22:
+      ArbitrateAddress(f);
+      return;
+    case 0x23:
+      f.r[0] = CloseHandle(f.r[0]) ? kResultSuccess : kInvalidHandle;
+      return;
+    case 0x25:
+      WaitSynchronizationN(f);
+      return;
+    case 0x27: {
+      KObject* object = GetObject(f.r[1]);
+      if (!object) {
+        f.r[0] = kInvalidHandle;
+        return;
+      }
+      const uint32_t handle = CreateHandle(object);
+      f.r[0] = handle ? kResultSuccess : kOutOfHandles;
+      f.r[1] = handle;
+      return;
+    }
+    case 0x28:
+      GetSystemTick(f);
+      return;
+    case 0x38:
+      Created(f, new KObject(KType::kResourceLimit));
+      return;
+    case 0x3A:
+      ResourceLimitValues(f);
+      return;
+    case 0x2D:
+      ConnectToPort(f.r);
+      return;
+    case 0x32:
+      SendSyncRequest(f.r);
+      return;
+    case 0x35:
+      f.r[0] = kResultSuccess;
+      f.r[1] = kProcessId;
+      return;
+    case 0x3C:
+      Fatal("svcBreak", f.r[0]);
+    default:
+      Fatal("unimplemented SVC", number);
+  }
+}
+
+}  // namespace
+
+void Fatal(const char* what, uint32_t detail) {
+  RDebug::Printf("OOT3D FATAL %s detail=0x%08x", what, detail);
+  if (gCurrentFrame) {
+    Dump(*gCurrentFrame);
+  }
+  _LIT(KCategory, "OOT3D");
+  RProcess().Panic(KCategory, 1);
+  for (;;) {
+  }
+}
+
+[[noreturn]] void StartMainThread(uint32_t entry) {
+  InitKernel();
+  InitMemory();
+  RegisterServices();
+  KThread* thread = new KThread;
+  thread->id = gNextThreadId++;
+  thread->entry = entry;
+  if (AllocateSlot(&thread->slot) != KErrNone) {
+    Fatal("no slot for the main thread", 0);
+  }
+  RegisterThread(thread);
+  RDebug::Printf("OOT3D enter _start=0x%08x sp=0x%08x", entry,
+                 thread->slot.top);
+  const uint32_t result = oot3d_call_on_stack(entry, thread->slot.top, 0);
+  Fatal("_start returned", result);
+}
+
+}  // namespace oot3d
+
+extern "C" void oot3d_svc_dispatch(std::uint32_t number,
+                                   oot3d::SvcFrame* frame) {
+  oot3d::gCurrentFrame = frame;
+  oot3d::Lock();
+  oot3d::Dispatch(number, *frame);
+  oot3d::Unlock();
+}

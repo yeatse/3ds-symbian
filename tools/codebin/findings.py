@@ -12,6 +12,7 @@ from patch_format import (
 )
 
 from .decode import (
+    K_PLAIN,
     K_BRANCH,
     K_CALL,
     K_CALL_INDIRECT,
@@ -20,6 +21,7 @@ from .decode import (
     K_SVC,
     Insn,
 )
+from .noreturn import entries_after_noreturn_calls, noreturn_functions
 from .descent import M_ARM, M_DATA, M_THUMB, M_UNKNOWN, Disassembly
 
 SHARED_CONFIG = 0x1FF80000
@@ -64,6 +66,7 @@ class Findings:
     )  # MOV Rd, #image-address
     relocations: list[RelocEntry] = field(default_factory=list)
     raw_counts: Counter = field(default_factory=Counter)
+    noreturn: set[int] = field(default_factory=set)
     undecoded_sites: list[tuple[int, str]] = field(
         default_factory=list
     )  # (addr, kind)
@@ -237,8 +240,28 @@ def _halfword_pair(value: int) -> bool:
     return value != 0 and (value & 0xFF00FF00) == 0
 
 
+MID_FUNCTION = "code address inside a function (likely a constant)"
+
+
+def _code_targets(dis: Disassembly, f: "Findings") -> set[int]:
+    """Code addresses a real pointer may hold: entries and dispatch targets."""
+    f.noreturn = noreturn_functions(dis)
+    targets = {a & ~1 for a in dis.functions} | dis.adr_targets
+    targets |= entries_after_noreturn_calls(dis, f.noreturn)
+    targets |= {s.wrapper_entry for s in f.svc_sites if s.wrapper_entry}
+    # `mov r0, r0` pads between functions.
+    targets |= {
+        insn.addr + 4
+        for insn in dis.insns.values()
+        if insn.word == 0xE1A00000 and insn.addr + 4 in dis.insns
+    }
+    for entries in dis.jump_tables.values():
+        targets.update(t & ~1 for t in entries)
+    return targets
+
+
 def _classify_target(
-    dis: Disassembly, layout: dict, value: int
+    dis: Disassembly, value: int, code_targets: set[int]
 ) -> tuple[str, str]:
     """Confidence that an in-image value is a real pointer, with the reason if low."""
     if not (dis.text_start <= value & ~1 < dis.text_end):
@@ -252,16 +275,55 @@ def _classify_target(
             else ("low", "odd value into non-Thumb .text")
         )
     if mark == M_ARM:
-        return (
-            ("high", "")
-            if addr in dis.insns
-            else ("low", "inside an ARM instruction")
-        )
+        insn = dis.insns.get(addr)
+        if insn is None:
+            return "low", "inside an ARM instruction"
+        # PUSH {..., LR}: an entry the descent only reached by falling in.
+        if addr in code_targets or (insn.word & 0xFFFF4000) == 0xE92D4000:
+            return "high", ""
+        return "low", MID_FUNCTION
     if mark == M_DATA:
         return "high", ""
     if mark == M_UNKNOWN:
         return "low", UNDECODED
     return "low", "points into Thumb code without the Thumb bit"
+
+
+PC_OFFSET_WINDOW = 8
+PC_RELATIVE = "offset added to PC, not a pointer"
+
+
+def _pc_relative_literals(dis: Disassembly) -> set[int]:
+    """Literals loaded into Rd and then combined with PC (`add Rd, pc, Rd`).
+
+    Position-independent code keeps PC-relative offsets in literal pools;
+    their values can fall inside the image by chance.
+    """
+    found = set()
+    for insn in dis.insns.values():
+        if insn.thumb or insn.literal is None or insn.literal_size != 4:
+            continue
+        if (insn.word & 0x0C500000) != 0x04100000:  # LDR (word), not LDRB
+            continue
+        rd = (insn.word >> 12) & 0xF
+        addr = insn.addr + 4
+        for _ in range(PC_OFFSET_WINDOW):
+            nxt = dis.insns.get(addr)
+            if nxt is None or nxt.thumb:
+                break
+            w = nxt.word
+            rn, rm, dest = (w >> 16) & 0xF, w & 0xF, (w >> 12) & 0xF
+            data_register = (w & 0x0E000010) == 0  # data processing, Rm form
+            load_register = (w & 0x0E000010) == 0x06000000
+            if (data_register or load_register) and {rn, rm} == {15, rd}:
+                found.add(insn.literal)
+                break
+            if nxt.kind not in (K_PLAIN, K_SVC) or (
+                (w & 0x0C000000) in (0, 0x04000000) and dest == rd
+            ):
+                break
+            addr += 4
+    return found
 
 
 def find_relocations(
@@ -301,12 +363,16 @@ def find_relocations(
         if i.kind == K_CALL and i.target in heap_functions
     }
 
+    pc_offsets = _pc_relative_literals(dis)
+    code_targets = _code_targets(dis, f)
     relocs: dict[int, RelocEntry] = {}
     for addr, region in candidates:
         value = word(addr)
         if ORIG_IMAGE_BASE <= value < image_end:
-            confidence, reason = _classify_target(dis, layout, value)
-            if (
+            confidence, reason = _classify_target(dis, value, code_targets)
+            if addr in pc_offsets:
+                confidence, reason = "low", PC_RELATIVE
+            elif (
                 confidence == "high"
                 and region in ("rodata", "data")
                 and _halfword_pair(value)

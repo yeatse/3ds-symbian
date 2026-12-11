@@ -1,0 +1,17 @@
+// Loads code.bin into one local code chunk, applies oot3d.reloc and
+// oot3d.patch, and builds the trampoline area behind the image (SPEC 2.1).
+#pragma once
+
+#include <e32std.h>
+
+namespace oot3d {
+
+struct LoaderConfig {
+  TInt dummy_pad_mb = 0;  // SPEC section 3: shift B_code between runs
+};
+
+TInt ReadConfig(LoaderConfig* config);
+
+TInt LoadImage(const LoaderConfig& config);
+
+}  // namespace oot3d
