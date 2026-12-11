@@ -4,6 +4,8 @@
 #include <e32debug.h>
 #include <e32std.h>
 
+#include "gpu/gpu.h"
+#include "gpu/shader_dump.h"
 #include "hle/memory.h"
 #include "hle/svc_dispatch.h"
 #include "loader.h"
@@ -29,6 +31,7 @@ int main() {
   }
   if (err == KErrNone) {
     InitMemory();
+    gpu::Start();
   }
   if (err == KErrNone) {
     err = LoadImage(config);
@@ -37,5 +40,8 @@ int main() {
     Fatal("startup failed", static_cast<uint32_t>(err));
   }
   SetSvcTrace(config.trace_svc);
+  if (config.dump_shaders) {
+    gpu::EnableShaderDump();
+  }
   StartMainThread(gImage.entry);
 }

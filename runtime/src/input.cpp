@@ -1,0 +1,105 @@
+#include "input.h"
+
+namespace oot3d::input {
+
+namespace {
+
+// Default key map for the EKA2L1 keyboard bindings and Bluetooth keyboards.
+// Arrows drive the circle pad at full deflection.
+enum ScanCode : int {
+  kLeftArrow = 0x0E,
+  kRightArrow = 0x0F,
+  kUpArrow = 0x10,
+  kDownArrow = 0x11,
+  kAsterisk = 0x2A,
+  kHash = 0x7F,
+  kDevice1 = 0xA5,  // right soft key
+  kDevice3 = 0xA7,  // select / Enter
+  kApplication0 = 0xB4,  // call
+  kApplication1 = 0xB5,  // end
+  kEnter = 0x03,
+};
+
+enum Stick : std::uint32_t {
+  kStickLeft = 1u << 0,
+  kStickRight = 1u << 1,
+  kStickUp = 1u << 2,
+  kStickDown = 1u << 3,
+};
+
+struct Mapping {
+  int scan_code;
+  std::uint32_t buttons;
+  std::uint32_t stick;
+};
+
+constexpr Mapping kMap[] = {
+    {kDevice3, kA, 0},       {'1', kB, 0},          {'2', kX, 0},
+    {'3', kY, 0},            {'4', kL, 0},          {'6', kR, 0},
+    {'5', kA, 0},            {'0', kStart, 0},      {kDevice1, kStart, 0},
+    {kAsterisk, kSelect, 0}, {kHash, kSelect, 0},   {kEnter, kA, 0},
+    {'8', kDUp, 0},          {'7', kDLeft, 0},      {'9', kDRight, 0},
+    {kApplication0, kDDown, 0}, {kApplication1, kDUp, 0},
+    {kLeftArrow, 0, kStickLeft},   {kRightArrow, 0, kStickRight},
+    {kUpArrow, 0, kStickUp},       {kDownArrow, 0, kStickDown},
+};
+
+constexpr std::int16_t kCircleMax = 0x9A;
+
+std::uint32_t gButtons = 0;
+std::uint32_t gStick = 0;
+std::uint32_t gTouch = 0;  // bit 31 down, x in bits 0-15, y in 16-30
+
+std::int16_t Axis(std::uint32_t stick, std::uint32_t negative, std::uint32_t positive) {
+  const int value = (stick & positive ? kCircleMax : 0) - (stick & negative ? kCircleMax : 0);
+  return static_cast<std::int16_t>(value);
+}
+
+void Update(std::uint32_t* word, std::uint32_t bits, bool down) {
+  if (down) {
+    __atomic_or_fetch(word, bits, __ATOMIC_SEQ_CST);
+  } else {
+    __atomic_and_fetch(word, ~bits, __ATOMIC_SEQ_CST);
+  }
+}
+
+}  // namespace
+
+bool Key(int scan_code, bool down) {
+  bool known = false;
+  for (const Mapping& m : kMap) {
+    if (m.scan_code == scan_code) {
+      Update(&gButtons, m.buttons, down);
+      Update(&gStick, m.stick, down);
+      known = true;
+    }
+  }
+  return known;
+}
+
+void Touch(bool down, int x, int y) {
+  x = x < 0 ? 0 : x > 319 ? 319 : x;
+  y = y < 0 ? 0 : y > 239 ? 239 : y;
+  const std::uint32_t value =
+      down ? 1u << 31 | static_cast<std::uint32_t>(y) << 16 | static_cast<std::uint32_t>(x) : 0;
+  __atomic_store_n(&gTouch, value, __ATOMIC_SEQ_CST);
+}
+
+State Snapshot() {
+  State s;
+  s.buttons = __atomic_load_n(&gButtons, __ATOMIC_SEQ_CST);
+  const std::uint32_t stick = __atomic_load_n(&gStick, __ATOMIC_SEQ_CST);
+  s.circle_x = Axis(stick, kStickLeft, kStickRight);
+  s.circle_y = Axis(stick, kStickDown, kStickUp);
+  if (s.circle_x && s.circle_y) {  // keep diagonals on the rim
+    s.circle_x = static_cast<std::int16_t>(s.circle_x * 181 / 256);
+    s.circle_y = static_cast<std::int16_t>(s.circle_y * 181 / 256);
+  }
+  const std::uint32_t touch = __atomic_load_n(&gTouch, __ATOMIC_SEQ_CST);
+  s.touch = touch >> 31;
+  s.touch_x = static_cast<std::uint16_t>(touch & 0xFFFF);
+  s.touch_y = static_cast<std::uint16_t>(touch >> 16 & 0x7FFF);
+  return s;
+}
+
+}  // namespace oot3d::input

@@ -52,7 +52,7 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 
 ## 0004-kernel-condvar-mutex-handover
 
-和 0002 一样是正确性修复，不受环境变量控制。runtime 的全局锁（`RMutex` + `RCondVar`）在多线程时
+正确性修复，不受环境变量控制（例外于上面的开关规则）。runtime 的全局锁（`RMutex` + `RCondVar`）在多线程时
 失去互斥，模拟器日志出现 `Calling signal with the caller not being the holder`。
 
 - `condvar::unblock_thread` 先 `dewait` 再 `mutex::wait`。互斥量被别的线程持有时，`scheduler::wait`
@@ -64,7 +64,6 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
 | --- | --- | --- |
-| `0001-3ds-reloc-trap.patch` | `157e0afdc` | M0 陷阱、参数通道、`MISSED_TLS` |
-| `0002-dyncom-strexd-value.patch` | `157e0afdc` | dyncom STREXD 写入完整 64 位值（上游 PR EKA2L1#1101，合入后删掉） |
-| `0003-gdbstub-null-thread.patch` | `157e0afdc` | gdbstub 无线程时不崩；陷阱模式下只听本机、不改写低地址 |
-| `0004-kernel-condvar-mutex-handover.patch` | `157e0afdc` | 条件变量唤醒、互斥量交接的两处内核错误，见下 |
+| `0001-3ds-reloc-trap.patch` | `e23eb7180` | M0 陷阱、参数通道、`MISSED_TLS` |
+| `0003-gdbstub-null-thread.patch` | `e23eb7180` | gdbstub 无线程时不崩；陷阱模式下只听本机、不改写低地址 |
+| `0004-kernel-condvar-mutex-handover.patch` | `e23eb7180` | 条件变量唤醒、互斥量交接的两处内核错误，见下 |

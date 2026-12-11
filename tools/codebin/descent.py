@@ -234,10 +234,11 @@ class Descender:
     ) -> int | None:
         """N from the `cmp Rm, #N` that sets the flags of a table dispatch.
 
-        Walks back straight-line code; gives up at another flag setter, a write
-        to Rm, or anything that is not plain ARM code.
+        Walks back up to 48 instructions of straight-line code; gives up at
+        another flag setter, a write to Rm, or anything that is not plain ARM
+        code.
         """
-        for back in range(4, 4 * 9, 4):
+        for back in range(4, 4 * 49, 4):
             prev = closure.insns.get(addr - back) or self.result.insns.get(
                 addr - back
             )
@@ -252,6 +253,18 @@ class Descender:
                     if rot
                     else imm
                 )
+            if (word & 0x0C000000) == 0x08000000 or (
+                word & 0x0C000000
+            ) == 0x0C000000:
+                if self._transfer_writes(word, reg):
+                    return None
+                continue
+            if (word & 0x0E000090) == 0x00000090:
+                # Multiplies, swaps, exclusives and halfword/doubleword
+                # transfers share the data-processing opcode space.
+                if self._extra_writes(word, reg):
+                    return None
+                continue
             data_processing = (word & 0x0C000000) == 0
             sets_flags = data_processing and (word >> 20) & 1
             writes_reg = (
@@ -266,6 +279,34 @@ class Descender:
             ) == reg:
                 return None
         return None
+
+    @staticmethod
+    def _transfer_writes(word: int, reg: int) -> bool:
+        """Whether a block, coprocessor or VFP instruction may set flags or
+        write `reg`. Branches never get here: their kind is not plain."""
+        rn, rt = (word >> 16) & 0xF, (word >> 12) & 0xF
+        load, writeback = (word >> 20) & 1, (word >> 21) & 1
+        if (word & 0x0E000000) == 0x08000000:  # LDM/STM, PUSH/POP
+            return bool(load and (word >> reg) & 1) or bool(writeback and rn == reg)
+        if (word & 0x0F000000) == 0x0E000000:  # CDP, MCR/MRC, VFP data and moves
+            # MRC and VMOV/VMRS to a core register; Rt 15 sets the flags.
+            return bool((word >> 4) & 1 and load) and rt in (reg, 15)
+        if (word & 0x0FE00000) == 0x0C400000:  # MCRR/MRRC, VMOV of two registers
+            return bool(load) and reg in (rt, rn)
+        return bool(writeback) and rn == reg  # LDC/STC, VLDR/VSTR, VLDM/VSTM
+
+    @staticmethod
+    def _extra_writes(word: int, reg: int) -> bool:
+        """Whether a multiply or extra load/store may set flags or write `reg`."""
+        rn, rt = (word >> 16) & 0xF, (word >> 12) & 0xF
+        load = (word >> 20) & 1
+        if (word >> 5) & 3 == 0:  # multiply, swap or exclusive
+            return bool(load) or reg in (rn, rt)
+        doubleword = not load and (word >> 5) & 3 == 2  # LDRD
+        if (load or doubleword) and (rt == reg or (doubleword and rt + 1 == reg)):
+            return True
+        writeback = not (word >> 24) & 1 or (word >> 21) & 1
+        return bool(writeback) and rn == reg
 
     def _jump_table(
         self, closure: _Closure, insn: Insn, speculative: bool

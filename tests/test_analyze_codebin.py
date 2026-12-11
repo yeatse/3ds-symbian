@@ -74,6 +74,9 @@ IPC_CALL = TEXT + 0x240
 VRAM_BANK = TEXT + 0x260
 # Pointer classification by fixed ranges, and a lone compare left alone.
 RANGE_CHECK = TEXT + 0x280
+# Table dispatch with a halfword store, a VFP store and a push between the
+# compare and the jump.
+JUMP_TABLE = TEXT + 0x2A0
 MAIN, WRAPPER, TLS_GETTER, LEAF_MRC, TAIL_SVC = (
     TEXT + off for off in (0x000, 0x040, 0x160, 0x070, 0x180)
 )
@@ -170,6 +173,17 @@ CODE = {
     RANGE_CHECK + 0x10: 0xE351041C,  # cmp r1, #0x1c000000
     RANGE_CHECK + 0x14: 0xE3520414,  # cmp r2, #0x14000000 (no upper bound)
     RANGE_CHECK + 0x18: POP_R4_PC,
+    DATA + 0x28: JUMP_TABLE,
+    JUMP_TABLE + 0x00: 0xE3510002,  # cmp r1, #2
+    JUMP_TABLE + 0x04: 0xE1C41AB8,  # strh r1, [r4, #0xa8]
+    JUMP_TABLE + 0x08: 0xED8D0A00,  # vstr s0, [sp]
+    JUMP_TABLE + 0x0C: PUSH_R4_LR,
+    JUMP_TABLE + 0x10: 0x379FF101,  # ldrlo pc, [pc, r1, lsl #2]
+    JUMP_TABLE + 0x14: POP_R4_PC,
+    JUMP_TABLE + 0x18: JUMP_TABLE + 0x20,
+    JUMP_TABLE + 0x1C: JUMP_TABLE + 0x24,
+    JUMP_TABLE + 0x20: POP_R4_PC,
+    JUMP_TABLE + 0x24: POP_R4_PC,
 }
 
 
@@ -178,9 +192,9 @@ def synthetic_layout() -> dict:
         return {"address": address, "pages": 1, "size": size}
 
     return {
-        "text": segment(TEXT, 0x2A0),
+        "text": segment(TEXT, 0x2D0),
         "rodata": segment(RODATA, 0x10),
-        "data": segment(DATA, 0x28),
+        "data": segment(DATA, 0x2C),
         "bss_size": 0,
         "image_end": IMAGE_END,
     }
@@ -256,6 +270,9 @@ def test_relocations_skip_text_and_odd_values(synthetic):
             RelocEntry(off(DATA + 0x1C), RelocType.IMG_DELTA),
             RelocEntry(off(DATA + 0x20), RelocType.IMG_DELTA),
             RelocEntry(off(DATA + 0x24), RelocType.IMG_DELTA),
+            RelocEntry(off(DATA + 0x28), RelocType.IMG_DELTA),
+            RelocEntry(off(JUMP_TABLE + 0x18), RelocType.IMG_DELTA),
+            RelocEntry(off(JUMP_TABLE + 0x1C), RelocType.IMG_DELTA),
             RelocEntry(
                 off(VRAM_BANK + 0x14), RelocType.REGION_BASE, 0x180000, Region.VRAM
             ),

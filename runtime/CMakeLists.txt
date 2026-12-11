@@ -3,20 +3,31 @@ project(oot3d LANGUAGES CXX ASM)
 include(SymbianApp)
 symbian_add_executable(oot3d
   src/main_symbian.cpp
+  src/host_thread.cpp
+  src/input.cpp
   src/loader.cpp
   src/stack_tls.cpp
   src/trampolines.S
+  src/gpu/gles2_backend.cpp
+  src/gpu/pica_cmd.cpp
+  src/gpu/renderer.cpp
+  src/gpu/shader_dump.cpp
+  src/gpu/tev_shader_gen.cpp
+  src/gpu/texture.cpp
+  src/gpu/transfer.cpp
+  src/gpu/vshader_trans.cpp
   src/hle/ipc_router.cpp
   src/hle/kernel.cpp
   src/hle/memory.cpp
   src/hle/srv_apt.cpp
-    src/hle/srv_cfg.cpp
-    src/hle/srv_dsp.cpp
-    src/hle/srv_fs.cpp
-    src/hle/srv_gsp.cpp
-    src/hle/srv_hid.cpp
+  src/hle/srv_cfg.cpp
+  src/hle/srv_dsp.cpp
+  src/hle/srv_fs.cpp
+  src/hle/srv_gsp.cpp
+  src/hle/srv_hid.cpp
   src/hle/srv_misc.cpp
   src/hle/svc_dispatch.cpp)
 target_include_directories(oot3d PRIVATE src)
-target_link_libraries(oot3d PRIVATE Symbian::FileServer)
+target_link_libraries(oot3d PRIVATE Symbian::FileServer Symbian::GlesDisplay
+  Symbian::GLES2)
 set_target_properties(oot3d PROPERTIES SYMBIAN_HEAP_MAX 8388608)

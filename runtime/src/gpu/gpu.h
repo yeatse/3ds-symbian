@@ -1,0 +1,62 @@
+// GPU side of gsp::Gpu: one host thread owns the window, the GLES2 context
+// and every GSP command, executed in submission order.
+#pragma once
+
+#include <cstdint>
+
+namespace oot3d::gpu {
+
+using std::uint32_t;
+using std::uint8_t;
+
+// Raises a GSP interrupt; called on the GPU thread without the kernel lock.
+using CompleteFn = void (*)(uint8_t interrupt);
+
+// A screen's current framebuffer as GSP FramebufferInfo describes it.
+struct ScreenSource {
+  uint32_t addr = 0;    // guest address, 0 when the screen is not set up
+  uint32_t stride = 0;  // bytes per 240-pixel column
+  uint32_t format = 0;  // PixelFormat
+};
+
+enum PixelFormat : uint32_t {
+  kRgba8 = 0,
+  kRgb8 = 1,
+  kRgb565 = 2,
+  kRgb5a1 = 3,
+  kRgba4 = 4,
+};
+
+// Opens the window and GL context on the GPU thread; returns once ready.
+void Start();
+
+void SetCompletion(CompleteFn complete);
+
+// Queues one 8-word GSP command. Called with the kernel lock held.
+void Submit(const uint32_t* command);
+
+// Asks for the screens to be shown at the next opportunity.
+void Present(const ScreenSource& top, const ScreenSource& bottom);
+
+// Host pointer for [addr, addr + size) in GPU-visible memory (linear or
+// VRAM, guest virtual addresses). Fatal outside it.
+uint8_t* GuestPointer(uint32_t addr, uint32_t size);
+
+// Host pointer for a PICA physical address. Fatal outside GPU memory.
+uint8_t* PhysicalPointer(uint32_t paddr, uint32_t size);
+
+uint32_t BytesPerPixel(uint32_t format);
+
+// One pixel of a PixelFormat to RGBA bytes.
+void DecodePixel(uint32_t format, const uint8_t* pixel, uint8_t* rgba);
+
+// Software transfer engine, GSP command layouts.
+void MemoryFill(uint32_t start, uint32_t value, uint32_t end,
+                uint32_t control);
+void DisplayTransfer(const uint32_t* command);
+void TextureCopy(const uint32_t* command);
+
+// Walks a PICA command list. Runs on the GPU thread.
+void RunCommandList(uint32_t addr, uint32_t size);
+
+}  // namespace oot3d::gpu

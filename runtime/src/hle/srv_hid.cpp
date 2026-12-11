@@ -1,8 +1,10 @@
-// hid:USER as an M2 shell: the shared memory carries pad and touch samples at
-// the 3DS rate with nothing pressed. Accelerometer and gyroscope are enabled
-// on request but never sampled.
+// hid:USER: the shared memory carries pad and touch samples from host input
+// at the 3DS rate. Accelerometer and gyroscope are enabled on request but
+// never sampled.
 
 #include "hle/ipc.h"
+#include "host_thread.h"
+#include "input.h"
 #include "runtime.h"
 
 namespace oot3d {
@@ -85,13 +87,7 @@ class Hid : public Service {
       event->AddRef();
     }
     _LIT(KName, "hid-pad");
-    RThread thread;
-    if (thread.Create(KName, PadThread, 0x2000, nullptr, this) != KErrNone) {
-      Fatal("HID pad thread", 0);
-    }
-    thread.SetPriority(EPriorityMore);
-    thread.Resume();
-    thread.Close();
+    StartHostThread(KName, PadThread, this);
   }
 
   // Called with the kernel lock held; the block may not be mapped yet.
@@ -101,19 +97,49 @@ class Hid : public Service {
       return;
     }
     const uint64_t ticks = SystemTicks();
+    const input::State in = input::Snapshot();
+    const uint32_t state = in.buttons | Directions(in.circle_x, in.circle_y);
     pad_index_ = (pad_index_ + 1) % kEntries;
-    Mem::FillZ(mem + kPadEntries + 0x10 * pad_index_, 0x10);
+    uint8_t* entry = mem + kPadEntries + 0x10 * pad_index_;
+    Write32(entry, state);
+    Write32(entry + 4, state & ~pad_state_);
+    Write32(entry + 8, pad_state_ & ~state);
+    Write32(entry + 12, static_cast<uint16_t>(in.circle_x) |
+                            static_cast<uint32_t>(static_cast<uint16_t>(in.circle_y)) << 16);
+    pad_state_ = state;
+    Write32(mem + kPad + 0x1C, state);
     Write32(mem + kPad + 0x10, pad_index_);
     if (pad_index_ == 0) {
       StampReset(mem + kPad, ticks);
     }
-    Mem::FillZ(mem + kTouchEntries + 8 * pad_index_, 8);
+    uint8_t* touch = mem + kTouchEntries + 8 * pad_index_;
+    Write32(touch, in.touch ? static_cast<uint32_t>(in.touch_x) | in.touch_y << 16 : 0);
+    Write32(touch + 4, in.touch ? 1 : 0);
     Write32(mem + kTouch + 0x10, pad_index_);
     if (pad_index_ == 0) {
       StampReset(mem + kTouch, ticks);
     }
     events_[kPadOrTouch1]->Signal();
     events_[kPadOrTouch2]->Signal();
+  }
+
+  // Circle pad direction bits 28-31 (right, left, up, down), with the
+  // hardware's 30/60 degree sectors and dead zone.
+  static uint32_t Directions(int x, int y) {
+    if (x * x + y * y <= 40 * 40) {
+      return 0;
+    }
+    const int ax = x < 0 ? -x : x;
+    const int ay = y < 0 ? -y : y;
+    uint32_t bits = 0;
+    // tan 60 = 1.732, tan 30 = 0.577
+    if (x != 0 && ay * 1000 < ax * 1732) {
+      bits |= x > 0 ? 1u << 28 : 1u << 29;
+    }
+    if (y != 0 && (x == 0 || ay * 1000 > ax * 577)) {
+      bits |= y > 0 ? 1u << 30 : 1u << 31;
+    }
+    return bits;
   }
 
   static void Write32(uint8_t* at, uint32_t value) {
@@ -138,6 +164,7 @@ class Hid : public Service {
   KMemoryBlock* block_ = nullptr;
   KEvent* events_[kEventCount] = {};
   uint32_t pad_index_ = kEntries - 1;
+  uint32_t pad_state_ = 0;
 };
 
 }  // namespace

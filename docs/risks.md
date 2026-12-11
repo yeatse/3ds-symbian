@@ -76,7 +76,7 @@
 ## R8 独占访存指令（M0）
 
 - 粗扫约有 33 处 LDREX/STREX、5 处 LDREXB/H/D、8 处 CLREX。ARM1176 支持这些指令。
-- M0 自检：dynarmic 全部正确；dyncom 的 STREXD 丢高 32 位，已由 `eka2l1-patch/0002` 修复，
+- M0 自检：dynarmic 全部正确；dyncom 的 STREXD 丢高 32 位，已由上游 EKA2L1#1101 修复（2026-12 合入），
   其余变体和 CLREX 正确。
 
 ## R9 存在少量 Thumb 代码（M1）

@@ -58,6 +58,7 @@ tools/analyze_codebin.py --game local_assets/game --output local_assets/generate
 scripts/run_runtime.sh 60                      # 构建、打 SIS、装进 EKA2L1、启动，打印 OOT3D 日志
 tools/validate_shaders.py path/to/shaders      # 严格校验 GLSL ES 1.00
 scripts/eka2l1_restart.sh OOT3D_TRAP_ENABLE=1  # 带环境变量重启模拟器
+scripts/runtime_ctl.sh start                   # 后台运行，之后 key/touch/shot/frames/stop 交互驱动
 ```
 
 `scripts/run_runtime.sh` 每次运行的证据都放在 `runtime/.symbian/runs/attached-*/`：`launch.json`、

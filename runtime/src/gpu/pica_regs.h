@@ -1,0 +1,98 @@
+// PICA200 internal register ids (GPUREG_*, 3dbrew) and the state the command
+// list walker accumulates.
+#pragma once
+
+#include <cstdint>
+
+namespace oot3d::gpu {
+
+inline constexpr std::uint32_t kRegCount = 0x300;
+
+enum Reg : std::uint32_t {
+  kRegFinalize = 0x010,
+  kRegCullMode = 0x040,
+  kRegViewportWidth = 0x041,
+  kRegViewportHeight = 0x043,
+  kRegDepthScale = 0x04D,
+  kRegDepthOffset = 0x04E,
+  kRegOutmapTotal = 0x04F,
+  kRegOutmap0 = 0x050,
+  kRegScissorMode = 0x065,
+  kRegScissorPos = 0x066,
+  kRegScissorDim = 0x067,
+  kRegViewportXY = 0x068,
+  kRegTexUnitConfig = 0x080,
+  kRegTexUnit0Param = 0x083,
+  kRegLightingEnable0 = 0x08F,
+  kRegTexEnvUpdateBuffer = 0x0E0,
+  kRegTexEnvBufferColor = 0x0FD,
+  kRegColorOperation = 0x100,
+  kRegBlendFunc = 0x101,
+  kRegLogicOp = 0x102,
+  kRegBlendColor = 0x103,
+  kRegAlphaTest = 0x104,
+  kRegStencilTest = 0x105,
+  kRegStencilOp = 0x106,
+  kRegDepthColorMask = 0x107,
+  kRegColorBufferWrite = 0x113,
+  kRegDepthBufferWrite = 0x115,
+  kRegDepthBufferFormat = 0x116,
+  kRegColorBufferFormat = 0x117,
+  kRegDepthBufferLoc = 0x11C,
+  kRegColorBufferLoc = 0x11D,
+  kRegFramebufferDims = 0x11E,
+  kRegAttribBufferBase = 0x200,
+  kRegAttribFormatLow = 0x201,
+  kRegAttribFormatHigh = 0x202,
+  kRegAttribLoader0 = 0x203,  // 3 words each, 12 loaders
+  kRegIndexBuffer = 0x227,
+  kRegNumVertices = 0x228,
+  kRegGeostageConfig = 0x229,
+  kRegVertexOffset = 0x22A,
+  kRegDrawArrays = 0x22E,
+  kRegDrawElements = 0x22F,
+  kRegFixedAttribIndex = 0x232,
+  kRegFixedAttribData0 = 0x233,
+  kRegFixedAttribData2 = 0x235,
+  kRegCmdBufSize0 = 0x238,
+  kRegCmdBufAddr0 = 0x23A,
+  kRegCmdBufJump0 = 0x23C,
+  kRegCmdBufJump1 = 0x23D,
+  kRegPrimitiveConfig = 0x25E,
+  kRegVsBoolUniform = 0x2B0,
+  kRegVsIntUniform0 = 0x2B1,
+  kRegVsEntryPoint = 0x2BA,
+  kRegVsAttribMapLow = 0x2BB,
+  kRegVsAttribMapHigh = 0x2BC,
+  kRegVsOutputMask = 0x2BD,
+  kRegVsFloatUniformIndex = 0x2C0,
+  kRegVsFloatUniformData0 = 0x2C1,
+  kRegVsFloatUniformData7 = 0x2C8,
+  kRegVsCodeOffset = 0x2CB,
+  kRegVsCodeData0 = 0x2CC,
+  kRegVsCodeData7 = 0x2D3,
+  kRegVsSwizzleOffset = 0x2D5,
+  kRegVsSwizzleData0 = 0x2D6,
+  kRegVsSwizzleData7 = 0x2DD,
+};
+
+// Texture unit register bases: border, dim, param, lod, addr; format below.
+inline constexpr std::uint32_t kTexUnitBase[3] = {0x081, 0x091, 0x099};
+inline constexpr std::uint32_t kTexUnitFormat[3] = {0x08E, 0x096, 0x09E};
+
+struct PicaState {
+  std::uint32_t regs[kRegCount];
+  std::uint32_t code[4096];
+  std::uint32_t swizzle[128];
+  float uniforms[96][4];  // x, y, z, w
+  float fixed[16][4];     // default attribute values
+  std::uint32_t code_generation;     // bumped on program or swizzle upload
+  std::uint32_t uniform_generation;  // bumped on float uniform upload
+};
+
+const PicaState& State();
+
+// float1.7.16 to float.
+float Float24(std::uint32_t value);
+
+}  // namespace oot3d::gpu

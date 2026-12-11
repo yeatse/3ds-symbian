@@ -449,9 +449,13 @@ TInt ReadConfig(LoaderConfig* config) {
   }
   _LIT8(KPad, "dummy_pad_mb=");
   _LIT8(KTrace, "trace_svc=");
+  _LIT8(KDump, "dump_shaders=");
   err = ReadKey(text, KPad, &config->dummy_pad_mb);
   if (err == KErrNone) {
     err = ReadKey(text, KTrace, &config->trace_svc);
+  }
+  if (err == KErrNone) {
+    err = ReadKey(text, KDump, &config->dump_shaders);
   }
   return err;
 }

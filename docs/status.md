@@ -8,7 +8,7 @@
 | M0 工具链与 EKA2L1 陷阱基座 | 完成 | 见下方日志 2026-12-11 M0、M0 GDB |
 | M1 离线分析器 | 完成 | 见下方日志 2026-12-11 M1 |
 | M2 加载器 + 最小 HLE，跑到首帧提交 | 完成 | 见下方日志 2026-12-11 M2 门禁 |
-| M3 PICA200 → GLES2 与输入 | 未开始 | — |
+| M3 PICA200 → GLES2 与输入 | 进行中 | 见下方日志 2026-12-12 M3 |
 | M4 音频、存档、全流程回归 | 未开始 | — |
 | M5 真机诊断与发布打包 | 未开始 | — |
 
@@ -41,6 +41,21 @@ SPEC M0 按 D2、D6 修订后的内容：
    `hid:USER`、`dsp::DSP`。
 4. [x] 陷阱循环：`dummy_pad_mb` 取 0、4、12 各跑一遍，`MISSED_RELOC` 为 0。
 5. [x] 门禁：稳定的 `gsp::Gpu` 帧提交循环（≥60 帧）。
+
+## M3 任务拆解
+
+1. [x] GSP 命令进 GPU 线程按序执行：DMA、MemoryFill、DisplayTransfer、TextureCopy、命令列表，完成中断从 GPU 线程发出。
+2. [x] PICA 命令列表解析：寄存器写、uniform/着色器代码/swizzle/固定属性上传、CMDBUF_JUMP、
+   顶点属性和索引缓冲（客户端数组，直接读客体内存）。
+3. [x] 顶点着色器转译（bool/int uniform 进程序键，LOOP/CALL 展开）和 6 级 TEV 片元着色器生成；
+   渲染目标用 FBO，DisplayTransfer 出渲染目标时直接引用 FBO 纹理。
+4. [x] 640×360 横屏布局：窗口为竖屏时把画面转 90° 铺满（D14）；左软键切换下屏浮层，浮层上的触摸映射到下屏坐标。
+5. [x] `hid:USER` 按键、摇杆和触摸采样（D14 的默认键位）。
+6. [x] 软键盘小程序 HLE，新建存档时直接返回默认名字（D14）。
+7. [ ] 门禁：进入科奇里森林，移动、视角、下屏装备菜单。
+8. [ ] 门禁：运行中收集到的全部 GLSL 通过 `validate_shaders.py`（目前已收集的 76 个全部通过）。
+9. [ ] 片元光照（LUT）、雾、几何着色器、立方体贴图；遇到的场景缺什么补什么。
+10. [ ] 已知外观问题：月亮和娜薇的加法混合光晕显出方框边缘。
 
 ## 日志
 
@@ -78,7 +93,7 @@ SPEC M0 按 D2、D6 修订后的内容：
 
   dynarmic 报出的 PC 在这个用例里也是精确的，但 MISSED_TLS 只有 dyncom 有钩子。
 - 自检发现 dyncom 的 `STREXD` 只写入低 32 位（传了 `RM` 而不是拼好的 64 位值），高字被清零。
-  修复是 `eka2l1-patch/0002-dyncom-strexd-value.patch`，属于通用模拟器缺陷，已提交上游 PR EKA2L1#1101（带 difftest 用例）。
+  属于通用模拟器缺陷，已由上游 PR EKA2L1#1101（带 difftest 用例）修复并合入，原诊断补丁 0002 已删除。
 - 另外两处 EKA2L1 与真机不一致，暂不处理，自检绕开了它们：
   - 访问错误杀线程用的是 `terminate`（`ExitType()==1`），真机是 `KERN-EXEC 3` panic。退出原因 3 本身正确，
     可以从 logon 的完成码拿到。
@@ -217,3 +232,27 @@ SPEC M0 按 D2、D6 修订后的内容：
   （都是 VRAM），共 34,294；补丁 406 个，其中 `REGION_BASE_SITE` 4、`REGION_IMM_SITE` 11。
 - `pytest tests` 26 项通过。
 - 下一步 M3：PICA200 命令翻译到 GLES2，GPU 地址按 D13 换算。
+
+### 2026-12-12 M3
+
+- 渲染：标题画面、底屏"按START键"、文件选择、命名确认、开场噩梦过场、德库树对话、标题演示场景都能正确显示。
+  服务器上 dynarmic 约 7 帧/秒（runtime 仍是 -O0 构建）。
+- 3D 模型的 draw 全部用 topology 3（shader 拓扑）。不开几何着色器时它按三角形列表装配（与 Citra/Azahar 一致），
+  之前当成几何着色器图元跳过，画面只剩月亮。
+- TEV 第 0 级的 Previous 改为全零，与 Citra/Azahar 一致；纹理的 clamp-to-border 在片元着色器里模拟。
+- GPU 物理地址按 D13 换算：VRAM 为宿主地址 − `0x07000000`，线性内存为宿主地址 + `0x0C000000`。
+- 宿主线程（GPU、VBlank、HID）统一由 `StartHostThread` 创建：带清理栈（SDK 显示库会 leave，没有清理栈时
+  GPU 线程 panic E32USER-CBase 69），并设为进程关键线程。
+- 新增服务和 SVC：APT `ReplySleepQuery`、`PreloadLibraryApplet`、`FinishPreloadingLibraryApplet`、
+  `PrepareToStartLibraryApplet`、`StartLibraryApplet`、`SendParameter`、`GetAppletInfo`、`IsRegistered`、
+  `SendCaptureBufferInfo`；`svcCreateMemoryBlock`；`MapMemoryBlock` 接受 0 字节的块（软键盘的截图缓冲区）。
+  存档创建、写入、读回正常，文件选择页显示存档。
+- 分析器缺陷：`ldr pc, [pc, Rm, lsl #2]` 跳转表往回找 `cmp` 时，把 `strh` 当成写 Rm 的数据处理指令，
+  遇到 `push`、VFP 访存直接放弃，而且只看 8 条。结果 11 张跳转表没有重定位，点"开始"后主线程跳到
+  原始地址 `0x0029DD3C` 访问违例。现在按指令类别判断是否写 Rm 或标志位，窗口 48 条，镜像里所有
+  `ldrlo/ldrls pc` 表都已识别：跳转表 433 → 444，未解析的间接跳转 511 → 500，指向未解码 .text 的
+  低置信度值 130 → 16。重定位共 34,442（`IMG_DELTA` 34,428）。新增单元测试，`pytest tests` 26 项通过。
+- 剩下 4 个未重定位的 .text 内的值位于整段未解码的代码里（如 `0x0012F738` → `0x0012F6C4`），留给陷阱运行发现。
+- 交互驱动：`scripts/runtime_ctl.sh`（后台启动、按键、触摸、截图）。
+- 系统时间还没提供，存档日期显示 1900/01/01。
+

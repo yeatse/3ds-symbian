@@ -1,0 +1,365 @@
+// TEV fragment shader generation. Stage semantics follow 3dbrew's
+// GPU/Internal Registers; Previous starts as zero, as in Citra/Azahar.
+
+#include "gpu/tev_shader_gen.h"
+
+#include <e32debug.h>
+
+#include <cstring>
+
+#include "gpu/pica_regs.h"
+#include "runtime.h"
+
+namespace oot3d::gpu {
+
+namespace {
+
+using std::string;
+using std::uint32_t;
+
+constexpr uint32_t kStageBase[6] = {0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8};
+
+enum Source : uint32_t {
+  kPrimaryColor = 0,
+  kPrimaryFragment = 1,
+  kSecondaryFragment = 2,
+  kTexture0 = 3,
+  kTexture1 = 4,
+  kTexture2 = 5,
+  kTexture3 = 6,
+  kPreviousBuffer = 0xD,
+  kConstant = 0xE,
+  kPrevious = 0xF,
+};
+
+uint32_t Bits(uint32_t v, uint32_t pos, uint32_t len) {
+  return (v >> pos) & ((1u << len) - 1);
+}
+
+string Num(uint32_t v) { return std::to_string(v); }
+
+class Generator {
+ public:
+  explicit Generator(const FragmentKey& key) : key_(key) {}
+
+  string Run() {
+    out_ =
+        "precision mediump float;\n"
+        "uniform vec4 u_const[6];\nuniform vec4 u_buffer_color;\n"
+        "uniform float u_alpha_ref;\nuniform vec4 u_border[3];\n"
+        "uniform sampler2D u_tex0;\nuniform sampler2D u_tex1;\n"
+        "uniform sampler2D u_tex2;\n"
+        "varying vec4 v_color;\nvarying vec4 v_tc0;\nvarying vec4 v_tc12;\n"
+        "varying vec4 v_quat;\nvarying vec3 v_view;\n"
+        "void main() {\n";
+    if (key_.alpha_func == 0) {  // never
+      out_ += "  discard;\n}\n";
+      return out_;
+    }
+    Textures();
+    out_ +=
+        "  vec4 primary_fragment = vec4(0.0);\n"
+        "  vec4 secondary_fragment = vec4(0.0);\n"
+        "  vec4 buffer = vec4(0.0);\n"
+        "  vec4 next_buffer = u_buffer_color;\n"
+        "  vec4 previous = vec4(0.0);\n"
+        "  vec3 c1, c2, c3;\n"
+        "  float a1, a2, a3;\n";
+    for (uint32_t i = 0; i < 6; ++i) {
+      Stage(i);
+    }
+    AlphaTest();
+    out_ += "  gl_FragColor = previous;\n}\n";
+    return out_;
+  }
+
+ private:
+  bool Uses(uint32_t source) const {
+    for (uint32_t i = 0; i < 6; ++i) {
+      const uint32_t s = key_.stage[i][0];
+      for (uint32_t n = 0; n < 3; ++n) {
+        if (Bits(s, 4 * n, 4) == source || Bits(s, 16 + 4 * n, 4) == source) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  void Textures() {
+    const uint32_t enabled = key_.texture_config & 7;
+    if (Uses(kTexture0)) {
+      if (!(enabled & 1)) {
+        out_ += "  vec4 tex0 = vec4(0.0);\n";
+      } else if (key_.tex0_type == 3) {  // projection
+        out_ += "  vec4 tex0 = texture2DProj(u_tex0, v_tc0.xyz);\n";
+        Border(0, "(v_tc0.xy / v_tc0.z)");
+      } else {
+        if (key_.tex0_type != 0) {
+          RDebug::Printf("OOT3D gpu texture 0 type %u sampled as 2D", key_.tex0_type);
+        }
+        out_ += "  vec4 tex0 = texture2D(u_tex0, v_tc0.xy);\n";
+        Border(0, "v_tc0.xy");
+      }
+    }
+    if (Uses(kTexture1)) {
+      out_ += enabled & 2 ? "  vec4 tex1 = texture2D(u_tex1, v_tc12.xy);\n"
+                          : "  vec4 tex1 = vec4(0.0);\n";
+      if (enabled & 2) {
+        Border(1, "v_tc12.xy");
+      }
+    }
+    if (Uses(kTexture2)) {
+      const char* coords = key_.texture_config & (1u << 13) ? "xy" : "zw";
+      out_ += enabled & 4 ? string("  vec4 tex2 = texture2D(u_tex2, v_tc12.") + coords + ");\n"
+                          : "  vec4 tex2 = vec4(0.0);\n";
+      if (enabled & 4) {
+        Border(2, string("v_tc12.") + coords);
+      }
+    }
+  }
+
+  // GLES2 has no border clamp: coordinates outside [0, 1] on a border axis
+  // read the border color instead.
+  void Border(uint32_t unit, const string& uv) {
+    const uint32_t axes = Bits(key_.border, 2 * unit, 2);
+    if (!axes) {
+      return;
+    }
+    string test;
+    if (axes & 1) {
+      test = "c.x < 0.0 || c.x > 1.0";
+    }
+    if (axes & 2) {
+      test += string(test.empty() ? "" : " || ") + "c.y < 0.0 || c.y > 1.0";
+    }
+    const string n = Num(unit);
+    out_ += "  {\n    vec2 c = " + uv + ";\n    if (" + test + ") tex" + n + " = u_border[" + n +
+            "];\n  }\n";
+  }
+
+  string Get(uint32_t source, uint32_t stage) {
+    switch (source) {
+      case kPrimaryColor:
+        return "v_color";
+      case kPrimaryFragment:
+        return "primary_fragment";
+      case kSecondaryFragment:
+        return "secondary_fragment";
+      case kTexture0:
+        return "tex0";
+      case kTexture1:
+        return "tex1";
+      case kTexture2:
+        return "tex2";
+      case kPreviousBuffer:
+        return "buffer";
+      case kConstant:
+        return "u_const[" + Num(stage) + "]";
+      case kPrevious:
+        return "previous";
+      default:
+        RDebug::Printf("OOT3D gpu TEV source %u in stage %u", source, stage);
+        Fatal("unsupported TEV source", source);
+    }
+  }
+
+  string Color(uint32_t modifier, uint32_t source, uint32_t stage) {
+    const string s = Get(source, stage);
+    static const char* const kChannel[] = {".rgb", ".aaa", ".rrr", nullptr, ".ggg",
+                                           nullptr, ".bbb"};
+    // 0/1 color, 2/3 alpha, 4/5 red, 8/9 green, 12/13 blue; odd = 1 - x.
+    const uint32_t channel = modifier >> 1;
+    const char* swz = nullptr;
+    switch (channel) {
+      case 0:
+        swz = kChannel[0];
+        break;
+      case 1:
+        swz = kChannel[1];
+        break;
+      case 2:
+        swz = kChannel[2];
+        break;
+      case 4:
+        swz = kChannel[4];
+        break;
+      case 6:
+        swz = kChannel[6];
+        break;
+      default:
+        Fatal("unknown TEV color modifier", modifier);
+    }
+    return modifier & 1 ? "vec3(1.0) - " + s + swz : s + swz;
+  }
+
+  string Alpha(uint32_t modifier, uint32_t source, uint32_t stage) {
+    static const char* const kChannel[] = {".a", ".r", ".g", ".b"};
+    const string s = Get(source, stage) + kChannel[modifier >> 1];
+    return modifier & 1 ? "1.0 - " + s : s;
+  }
+
+  static string Combine(uint32_t op, const char* x1, const char* x2, const char* x3,
+                        const char* half, const char* one) {
+    const string a = x1, b = x2, c = x3;
+    switch (op) {
+      case 0:
+        return a;
+      case 1:
+        return a + " * " + b;
+      case 2:
+        return a + " + " + b;
+      case 3:
+        return a + " + " + b + " - " + half;
+      case 4:
+        return "mix(" + b + ", " + a + ", " + c + ")";
+      case 5:
+        return a + " - " + b;
+      case 8:
+        return a + " * " + b + " + " + c;
+      case 9:
+        return "min(" + a + " + " + b + ", " + one + ") * " + c;
+      default:
+        Fatal("unknown TEV operation", op);
+    }
+  }
+
+  static bool PassThrough(const uint32_t* s) {
+    // Replace(Previous) for both color and alpha, scale 1.
+    return Bits(s[0], 0, 4) == kPrevious && Bits(s[0], 16, 4) == kPrevious &&
+           Bits(s[1], 0, 4) == 0 && Bits(s[1], 12, 3) == 0 && Bits(s[2], 0, 4) == 0 &&
+           Bits(s[2], 16, 4) == 0 && Bits(s[3], 0, 2) == 0 && Bits(s[3], 16, 2) == 0;
+  }
+
+  void Stage(uint32_t i) {
+    const uint32_t* s = key_.stage[i];
+    if (!PassThrough(s)) {
+      uint32_t color_src[3], alpha_src[3];
+      for (uint32_t n = 0; n < 3; ++n) {
+        color_src[n] = Bits(s[0], 4 * n, 4);
+        alpha_src[n] = Bits(s[0], 16 + 4 * n, 4);
+      }
+      const uint32_t color_op = Bits(s[2], 0, 4);
+      const uint32_t alpha_op = Bits(s[2], 16, 4);
+      for (uint32_t n = 0; n < 3; ++n) {
+        out_ += "  c" + Num(n + 1) + " = " + Color(Bits(s[1], 4 * n, 4), color_src[n], i) +
+                ";\n";
+      }
+      string color;
+      if (color_op == 6 || color_op == 7) {  // Dot3_RGB(A)
+        color = "vec3(dot(c1 - vec3(0.5), c2 - vec3(0.5)) * 4.0)";
+      } else {
+        color = Combine(color_op, "c1", "c2", "c3", "vec3(0.5)", "vec3(1.0)");
+      }
+      out_ += "  vec3 color" + Num(i) + " = clamp(" + color + ", 0.0, 1.0);\n";
+      if (color_op == 7) {
+        out_ += "  float alpha" + Num(i) + " = color" + Num(i) + ".r;\n";
+      } else {
+        for (uint32_t n = 0; n < 3; ++n) {
+          out_ += "  a" + Num(n + 1) + " = " +
+                  Alpha(Bits(s[1], 12 + 4 * n, 3), alpha_src[n], i) + ";\n";
+        }
+        if (alpha_op == 6 || alpha_op == 7) {
+          Fatal("TEV alpha dot product", alpha_op);
+        }
+        out_ += "  float alpha" + Num(i) + " = clamp(" +
+                Combine(alpha_op, "a1", "a2", "a3", "0.5", "1.0") + ", 0.0, 1.0);\n";
+      }
+      const uint32_t color_scale = 1u << Bits(s[3], 0, 2);
+      const uint32_t alpha_scale = 1u << Bits(s[3], 16, 2);
+      out_ += "  previous = vec4(";
+      out_ += color_scale == 1 ? "color" + Num(i)
+                               : "min(color" + Num(i) + " * " + Num(color_scale) + ".0, 1.0)";
+      out_ += ", ";
+      out_ += alpha_scale == 1 ? "alpha" + Num(i)
+                               : "min(alpha" + Num(i) + " * " + Num(alpha_scale) + ".0, 1.0)";
+      out_ += ");\n";
+    }
+    out_ += "  buffer = next_buffer;\n";
+    if (i < 4) {
+      if (key_.buffer_update & (1u << (8 + i))) {
+        out_ += "  next_buffer.rgb = previous.rgb;\n";
+      }
+      if (key_.buffer_update & (1u << (12 + i))) {
+        out_ += "  next_buffer.a = previous.a;\n";
+      }
+    }
+  }
+
+  void AlphaTest() {
+    // Discard when the comparison fails.
+    static const char* const kFail[] = {nullptr, nullptr, "!=", "==", ">=", ">", "<=", "<"};
+    if (key_.alpha_func == 1) {
+      return;
+    }
+    if (key_.alpha_func > 7) {
+      Fatal("unknown alpha test function", key_.alpha_func);
+    }
+    out_ += string("  if (floor(previous.a * 255.0 + 0.5) ") + kFail[key_.alpha_func] +
+            " u_alpha_ref) discard;\n";
+  }
+
+  const FragmentKey& key_;
+  string out_;
+};
+
+}  // namespace
+
+bool FragmentKey::operator==(const FragmentKey& other) const {
+  return std::memcmp(this, &other, sizeof(*this)) == 0;
+}
+
+FragmentKey MakeFragmentKey(const uint32_t* regs) {
+  FragmentKey key;
+  std::memset(&key, 0, sizeof(key));
+  for (uint32_t i = 0; i < 6; ++i) {
+    key.stage[i][0] = regs[kStageBase[i]];
+    key.stage[i][1] = regs[kStageBase[i] + 1];
+    key.stage[i][2] = regs[kStageBase[i] + 2];
+    key.stage[i][3] = regs[kStageBase[i] + 4];
+  }
+  key.buffer_update = regs[kRegTexEnvUpdateBuffer] & 0xFF00;
+  const uint32_t alpha = regs[kRegAlphaTest];
+  key.alpha_func = alpha & 1 ? Bits(alpha, 4, 3) : 1;
+  key.texture_config = regs[kRegTexUnitConfig] & 0x2007;
+  key.tex0_type = Bits(regs[kRegTexUnit0Param], 28, 3);
+  key.lighting = regs[kRegLightingEnable0] & 1;
+  for (uint32_t unit = 0; unit < 3; ++unit) {
+    if (key.texture_config & (1u << unit)) {
+      const uint32_t param = regs[kTexUnitBase[unit] + 2];
+      key.border |= (Bits(param, 12, 3) == 1 ? 1u : 0u) << (2 * unit);
+      key.border |= (Bits(param, 8, 3) == 1 ? 2u : 0u) << (2 * unit);
+    }
+  }
+  if ((regs[kRegTexEnvUpdateBuffer] & 7) != 0) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      RDebug::Printf("OOT3D gpu fog mode %u not rendered",
+                     regs[kRegTexEnvUpdateBuffer] & 7);
+    }
+  }
+  return key;
+}
+
+uint32_t HashFragmentKey(const FragmentKey& key) {
+  const auto* p = reinterpret_cast<const uint8_t*>(&key);
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < sizeof(key); ++i) {
+    h = (h ^ p[i]) * 16777619u;
+  }
+  return h;
+}
+
+std::string GenerateFragmentShader(const FragmentKey& key) {
+  if (key.lighting) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      RDebug::Printf("OOT3D gpu fragment lighting not rendered");
+    }
+  }
+  return Generator(key).Run();
+}
+
+}  // namespace oot3d::gpu

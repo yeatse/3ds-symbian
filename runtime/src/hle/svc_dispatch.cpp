@@ -268,7 +268,9 @@ void MapMemoryBlock(SvcFrame& f) {
     Fatal("memory block mapped at a second address", f.r[1]);
   }
   if (!block->host) {
-    CommitWindow(f.r[1], (block->size + 0xFFF) & ~0xFFFu);
+    if (block->size) {
+      CommitWindow(f.r[1], (block->size + 0xFFF) & ~0xFFFu);
+    }
     block->host = addr;
   }
   f.r[0] = kResultSuccess;
@@ -351,6 +353,16 @@ void Dispatch(uint32_t number, SvcFrame& f) {
       }
       number == 0x18 ? event->Signal() : event->Clear();
       f.r[0] = kResultSuccess;
+      return;
+    }
+    case 0x1E: {  // CreateMemoryBlock(other perm, addr, size, my perm)
+      if (!f.r[1]) {
+        Fatal("memory block without backing memory", f.r[2]);
+      }
+      RDebug::Printf("OOT3D CreateMemoryBlock addr=0x%08x size=0x%x", f.r[1], f.r[2]);
+      auto* block = new KMemoryBlock(f.r[2]);
+      block->host = reinterpret_cast<uint8_t*>(f.r[1]);
+      Created(f, block);
       return;
     }
     case 0x1F:

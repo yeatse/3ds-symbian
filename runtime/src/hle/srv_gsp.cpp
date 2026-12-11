@@ -1,11 +1,12 @@
-// gsp::Gpu as an M2 shell (SPEC M2 task 3): GPU commands are acknowledged
-// with the interrupts the game waits for, nothing is drawn. Host threads
-// raise VBlank at 60 Hz and, like the real GPU, signal completions only
-// after the request that queued the work has returned.
+// gsp::Gpu: shared memory, interrupt relay and the command queue. GX
+// commands run on the GPU thread (gpu/gpu.h), which raises their completion
+// interrupts; a host thread raises VBlank at 60 Hz.
 
 #include <e32debug.h>
 
+#include "gpu/gpu.h"
 #include "hle/ipc.h"
+#include "host_thread.h"
 #include "runtime.h"
 #include "stack_tls.h"
 
@@ -21,8 +22,6 @@ constexpr uint32_t kQueueSlots = 0x34;
 constexpr uint32_t kPdcQueueLimit = 0x20;
 constexpr uint32_t kCommandSlots = 0xF;
 constexpr TInt kVBlankUs = 16667;
-constexpr TInt kGpuLatencyUs = 500;
-constexpr uint32_t kMaxPending = 64;
 
 enum Interrupt : uint8_t {
   kPsc0 = 0,
@@ -50,6 +49,19 @@ uint8_t* FramebufferUpdate(uint8_t* shared, uint32_t id, uint32_t screen) {
   return shared + 0x200 + 0x40 * (2 * id + screen);
 }
 
+// FramebufferInfo: active (0/1), address 0, address 1, stride, format, ...
+gpu::ScreenSource Source(const uint32_t* info) {
+  gpu::ScreenSource source;
+  source.addr = info[0] & 1 ? info[2] : info[1];
+  source.stride = info[3];
+  source.format = info[4] & 7;
+  return source;
+}
+
+class Gsp;
+Gsp* gGsp = nullptr;
+void CompleteOnGpu(uint8_t interrupt);
+
 class Gsp : public Service {
  public:
   Gsp() : Service("gsp::Gpu") {}
@@ -70,7 +82,7 @@ class Gsp : public Service {
       case 0x001A:  // RestoreVramSysArea
       case 0x001E:  // SetInternalPriorities(a, b)
         if (id == 0x0005) {
-          CountSwap(cmd[1]);
+          SetScreen(cmd[1], Source(&cmd[2]));
         }
         cmd[0] = Header(id, 1, 0);
         cmd[1] = kResultSuccess;
@@ -90,9 +102,6 @@ class Gsp : public Service {
       }
       case 0x000C:  // TriggerCmdReqQueue
         RunCommands();
-        if (pending_count_) {
-          gpu_work_.Signal();
-        }
         cmd[0] = Header(0xC, 1, 0);
         cmd[1] = kResultSuccess;
         return;
@@ -162,7 +171,9 @@ class Gsp : public Service {
     event_->AddRef();
     block_ = new KMemoryBlock(kSharedSize);
     block_->AddRef();
-    StartThreads();
+    gGsp = this;
+    gpu::SetCompletion(CompleteOnGpu);
+    StartHostThread(_L("gsp-vblank"), VBlankThread, this);
     cmd[0] = Header(0x13, 2, 2);
     cmd[1] = kResultFirstInit;
     cmd[2] = 0;  // thread index
@@ -204,24 +215,14 @@ class Gsp : public Service {
           command[1], command[2], command[3], command[4], command[5]);
     }
     switch (type) {
-      case 0:  // RequestDma(src, dst, size)
-        Complete(kDma);
-        return;
-      case 1:  // SubmitGpuCommandList(addr, size, ...)
+      case 1:  // SubmitGpuCommandList
         ++command_lists_;
-        Complete(kP3d);
-        return;
-      case 2:  // MemoryFill(buf0 start/value/end, buf1 ...)
-        if (command[1]) {
-          Complete(kPsc0);
-        }
-        if (command[4]) {
-          Complete(kPsc1);
-        }
-        return;
+        [[fallthrough]];
+      case 0:  // RequestDma
+      case 2:  // MemoryFill
       case 3:  // DisplayTransfer
       case 4:  // TextureCopy
-        Complete(kPpf);
+        gpu::Submit(command);
         return;
       case 5:  // FlushCacheRegions
         return;
@@ -234,11 +235,10 @@ class Gsp : public Service {
     const uint8_t* queue = RelayQueue(block_->host, 0);
     RDebug::Printf(
         "OOT3D gsp relay index=%u count=%u error=%u config=%u missed=%u/%u "
-        "pending=%u commands=%u",
+        "commands=%u",
         queue[0], queue[1], queue[2], queue[3],
         *reinterpret_cast<const uint32_t*>(queue + 4),
-        *reinterpret_cast<const uint32_t*>(queue + 8), pending_count_,
-        recent_next_);
+        *reinterpret_cast<const uint32_t*>(queue + 8), recent_next_);
     const uint32_t start = recent_next_ > kRecent ? recent_next_ - kRecent : 0;
     for (uint32_t i = start; i < recent_next_; ++i) {
       const uint32_t* c = recent_[i % kRecent];
@@ -247,46 +247,31 @@ class Gsp : public Service {
     }
   }
 
-  // Called with the kernel lock held.
-  void Complete(uint8_t interrupt) {
-    if (pending_count_ == kMaxPending) {
-      Fatal("too many pending GPU completions", interrupt);
+  void SetScreen(uint32_t screen, const gpu::ScreenSource& source) {
+    if (screen > 1) {
+      Fatal("framebuffer update for an unknown screen", screen);
     }
-    pending_[pending_count_++] = interrupt;
-  }
-
-  static TInt GpuThread(TAny* self) {
-    auto* gsp = static_cast<Gsp*>(self);
-    for (;;) {
-      gsp->gpu_work_.Wait();
-      User::AfterHighRes(kGpuLatencyUs);
-      Lock();
-      for (uint32_t i = 0; i < gsp->pending_count_; ++i) {
-        gsp->Raise(gsp->pending_[i]);
-      }
-      gsp->pending_count_ = 0;
-      Unlock();
-    }
-  }
-
-  void CountSwap(uint32_t screen) {
-    if (screen != 0) {
-      return;
-    }
-    if (++swaps_ % 60 == 0) {
-      RDebug::Printf("OOT3D gsp frames=%u command_lists=%u", swaps_,
-                     command_lists_);
+    screens_[screen] = source;
+    screens_dirty_ = true;
+    if (screen == 0) {
+      ++swaps_;
     }
   }
 
   // Called with the kernel lock held.
   void VBlank() {
-    for (uint32_t screen = 0; screen < 2; ++screen) {
+    for (uint32_t screen = 0; block_->host && screen < 2; ++screen) {
       uint8_t* update = FramebufferUpdate(block_->host, 0, screen);
-      if (block_->host && update[1]) {
+      if (update[1]) {
+        const auto* info =
+            reinterpret_cast<const uint32_t*>(update + 4 + 0x1C * (update[0] & 1));
+        SetScreen(screen, Source(info));
         update[1] = 0;
-        CountSwap(screen);
       }
+    }
+    if (screens_dirty_) {
+      screens_dirty_ = false;
+      gpu::Present(screens_[0], screens_[1]);
     }
     Raise(kPdc0);
     Raise(kPdc1);
@@ -315,28 +300,9 @@ class Gsp : public Service {
     }
   }
 
-  void StartThreads() {
-    if (gpu_work_.CreateLocal(0) != KErrNone) {
-      Fatal("GPU work semaphore", 0);
-    }
-    StartThread(_L("gsp-vblank"), VBlankThread);
-    StartThread(_L("gsp-gpu"), GpuThread);
-  }
-
-  void StartThread(const TDesC& name, TThreadFunction function) {
-    RThread thread;
-    if (thread.Create(name, function, 0x2000, nullptr, this) != KErrNone) {
-      Fatal("GSP host thread", 0);
-    }
-    thread.SetPriority(EPriorityMore);
-    thread.Resume();
-    thread.Close();
-  }
-
   KMemoryBlock* block_ = nullptr;
-  RSemaphore gpu_work_;
-  uint8_t pending_[kMaxPending] = {};
-  uint32_t pending_count_ = 0;
+  gpu::ScreenSource screens_[2];
+  bool screens_dirty_ = false;
   static constexpr uint32_t kRecent = 16;
   uint32_t recent_[kRecent][8] = {};
   uint32_t recent_next_ = 0;
@@ -348,6 +314,12 @@ class Gsp : public Service {
   bool dumped_ = false;
   uint32_t command_lists_ = 0;
 };
+
+void CompleteOnGpu(uint8_t interrupt) {
+  Lock();
+  gGsp->Raise(interrupt);
+  Unlock();
+}
 
 }  // namespace
 
