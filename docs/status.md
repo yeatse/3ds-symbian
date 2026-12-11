@@ -41,3 +41,10 @@ SPEC M0 按 D2、D6 修订后的内容：
 - 用 `symbian init` 生成 `runtime/`，构建成功，并通过 `symbian app run` 装进 EKA2L1 启动成功，
   证据在 `runtime/.symbian/runs/` 里。
 - 工具测试 `pytest tests` 全部通过。
+
+### 2026-12-11 远端与迁移
+
+- 建立 GitHub 私有仓库 `yeatse/oot3d-symbian`，evoxt 用自己的 deploy key 推送（D7）。
+- 新增 `scripts/bootstrap.sh`（整机准备，可重复执行）和 `scripts/migrate.sh`（在 Mac 上编排迁移）。
+  bootstrap 已在 evoxt 上实跑通过，migrate 做过 dry-run，目标端 deploy key 那一段也实跑过。
+  完整迁移到另一台服务器还没实际做过。

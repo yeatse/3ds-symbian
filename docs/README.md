@@ -7,4 +7,5 @@
 | 2026-12-11 | [风险与待验证假设](./risks.md) |
 | 2026-12-11 | [开发环境](./environment.md) |
 | 2026-12-11 | [目标版本事实：CTR-P-AQEW](./title-aqew.md) |
+| 2026-12-11 | [迁移到新服务器](./migration.md) |
 | 2026-12-11 | [参考：CTR2Belle 可行性方案](./reference/CTR2Belle-feasibility.md) |

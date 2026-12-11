@@ -30,7 +30,7 @@
 - 由环境变量 `OOT3D_TRAP_ENABLE=1` 开启，默认关闭，平时使用不受影响。
 - 这是诊断工具，不往 EKA2L1 上游提交。
 
-## D4 仓库只放服务器本地（2026-12-11，用户确认）
+## D4 仓库只放服务器本地（2026-12-11，用户确认；已被 D7 取代）
 
 - `/root/oot3d-symbian`，只有本地 git，没有远端。以后需要远端再定。
 
@@ -48,3 +48,11 @@
 - 这种方式不能用 `sdk-debug` 起带 GDB 的独占实例。需要 GDB 时，在 EKA2L1 的 `config.yml`
   里打开 `enable-gdb-stub`，用 `scripts/eka2l1_restart.sh` 重启，再用
   `gdb-multiarch` 连接 `localhost:24689`（M0 时验证这条路能不能走通）。
+
+## D7 GitHub 私有仓库，开发留在服务器，可一键迁移（2026-12-11，用户确认）
+
+- 远端：`yeatse/oot3d-symbian`（private）。每台开发服务器有自己的 deploy key（只对本仓库可写，
+  私钥在 `/root/.ssh/oot3d_deploy`），通过 `~/.ssh/config` 里的 `github-oot3d` 别名推送。
+  服务器上不存放用户账号的通用 GitHub 凭据。
+- 开发尽量都在服务器上进行。换服务器用 `scripts/migrate.sh`，见 `docs/migration.md`。
+- 游戏数据和 EKA2L1 数据只在服务器之间直接复制，不经过 GitHub。

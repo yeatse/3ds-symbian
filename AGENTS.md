@@ -14,6 +14,7 @@ Symbian HLE 运行时）移植成 Nokia 808 PureView（Symbian Belle FP2）上�
 4. `docs/risks.md`：对规格做技术审查时发现的风险和待验证假设。动手实现相关模块前先读对应条目。
 5. `docs/environment.md`：服务器路径、工具和常用命令。
 6. `docs/title-aqew.md`：目标版本的二进制事实（布局、哈希、指令普查）。
+7. `docs/migration.md`：换服务器时看。
 
 ## 硬性规则
 
@@ -36,7 +37,7 @@ Symbian HLE 运行时）移植成 Nokia 808 PureView（Symbian Belle FP2）上�
 
 | 项 | 位置 |
 | --- | --- |
-| 仓库 | `/root/oot3d-symbian`（只有本地 git，没有远端） |
+| 仓库 | `/root/oot3d-symbian`，远端是 GitHub 私有仓库 `yeatse/oot3d-symbian`（`origin` = `git@github-oot3d:…`，用本机专属的 deploy key） |
 | 游戏文件 | `/root/oot3d-local/game/{code.bin,exheader.bin,romfs/,title.json}` |
 | 原始 CIA | `/root/oot3d-local/input/b-zeldaoot3dc.cia`（已解密，不需要任何密钥） |
 | 分析用 Python | `/root/.venvs/oot3d`（capstone、pyctr、pytest） |
@@ -54,15 +55,15 @@ source scripts/env.sh
 pytest tests                                   # 工具单元测试
 tools/analyze_codebin.py --game local_assets/game --output local_assets/generated --layout-only
 (cd runtime && symbian app build --project .)  # 只构建 runtime
-(cd runtime && SYMBIAN_ATTACHED_TIMEOUT=60 symbian app run --project .)  # 构建、打 SIS、装进 EKA2L1、启动、截图
+(cd runtime && SYMBIAN_ATTACHED_TIMEOUT=60 ./run.sh)  # 构建、打 SIS、装进 EKA2L1、启动、截图
 tools/validate_shaders.py path/to/shaders      # 严格校验 GLSL ES 1.00
 scripts/eka2l1_restart.sh OOT3D_TRAP_ENABLE=1  # 带环境变量重启模拟器
 ```
 
-`symbian app run` 每次运行的证据都放在 `runtime/.symbian/runs/attached-*/`：`launch.json`、
+`run.sh` 每次运行的证据都放在 `runtime/.symbian/runs/attached-*/`：`launch.json`、
 `screenshot.png`，以及只截取这一次运行的 `emulator.log`。客体 panic 时退出码非零。
 验收时要看截图，并在日志里扫一遍 panic、access violation 和 `MISSED_RELOC`。
-新启动的应用要等大约 20 秒画面才稳定，`symbian app run` 已经内置了这段等待。
+新启动的应用要等大约 20 秒画面才稳定，`run.sh` 已经内置了这段等待。
 
 服务器只有 1 核 2GB 内存。EKA2L1 增量编译几个文件可以接受，全量重编要很久，尽量避免。
 不要在服务器上同时跑多个重编译任务。
@@ -85,5 +86,7 @@ scripts/eka2l1_restart.sh OOT3D_TRAP_ENABLE=1  # 带环境变量重启模拟器
 - 需要用户之外的资源：其他游戏版本、固件、SDK、付费工具。
 - 计划改动 `/root/EKA2L1` 里诊断开关以外的行为，或者需要整体重编 EKA2L1。
 - 磁盘剩余空间低于 3GB，或者要删除 `/root/oot3d-local` 里的任何东西。
+
+提交可以在服务器上直接推送到 `origin`。不要推送游戏数据，也不要改仓库的可见性。
 
 能从代码、文档或实测中得出结论的，自己判断，并把理由记进 `docs/decisions.md`。
