@@ -49,15 +49,6 @@ uint8_t* FramebufferUpdate(uint8_t* shared, uint32_t id, uint32_t screen) {
   return shared + 0x200 + 0x40 * (2 * id + screen);
 }
 
-// FramebufferInfo: active (0/1), address 0, address 1, stride, format, ...
-gpu::ScreenSource Source(const uint32_t* info) {
-  gpu::ScreenSource source;
-  source.addr = info[0] & 1 ? info[2] : info[1];
-  source.stride = info[3];
-  source.format = info[4] & 7;
-  return source;
-}
-
 class Gsp;
 Gsp* gGsp = nullptr;
 void CompleteOnGpu(uint8_t interrupt);
@@ -82,7 +73,7 @@ class Gsp : public Service {
       case 0x001A:  // RestoreVramSysArea
       case 0x001E:  // SetInternalPriorities(a, b)
         if (id == 0x0005) {
-          SetScreen(cmd[1], Source(&cmd[2]));
+          SetScreen(cmd[1], &cmd[2]);
         }
         cmd[0] = Header(id, 1, 0);
         cmd[1] = kResultSuccess;
@@ -247,11 +238,18 @@ class Gsp : public Service {
     }
   }
 
-  void SetScreen(uint32_t screen, const gpu::ScreenSource& source) {
+  // info: active_fb, left, right, stride, format, shown_fb. active_fb picks the
+  // register set the addresses go to, shown_fb the set the LCD scans (as in
+  // Azahar). The right-eye address is unused: the bottom screen leaves it 0.
+  void SetScreen(uint32_t screen, const uint32_t* info) {
     if (screen > 1) {
       Fatal("framebuffer update for an unknown screen", screen);
     }
-    screens_[screen] = source;
+    left_[screen][info[0] & 1] = info[1];
+    gpu::ScreenSource& source = screens_[screen];
+    source.addr = left_[screen][info[5] & 1];
+    source.stride = info[3];
+    source.format = info[4] & 7;
     screens_dirty_ = true;
     if (screen == 0) {
       ++swaps_;
@@ -265,7 +263,7 @@ class Gsp : public Service {
       if (update[1]) {
         const auto* info =
             reinterpret_cast<const uint32_t*>(update + 4 + 0x1C * (update[0] & 1));
-        SetScreen(screen, Source(info));
+        SetScreen(screen, info);
         update[1] = 0;
       }
     }
@@ -302,6 +300,7 @@ class Gsp : public Service {
 
   KMemoryBlock* block_ = nullptr;
   gpu::ScreenSource screens_[2];
+  uint32_t left_[2][2] = {};  // [screen][register set]
   bool screens_dirty_ = false;
   static constexpr uint32_t kRecent = 16;
   uint32_t recent_[kRecent][8] = {};
