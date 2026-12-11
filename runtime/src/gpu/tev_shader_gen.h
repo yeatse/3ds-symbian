@@ -16,6 +16,7 @@ struct FragmentKey {
   std::uint32_t tex0_type;       // TEXUNIT0_PARAM bits 28-30
   std::uint32_t lighting;        // LIGHTING_ENABLE0 bit 0
   std::uint32_t border;          // bit 2u: unit u clamps s to border, 2u + 1: t
+  std::uint32_t fog;             // 1: fog on, 3: fog on with flipped depth
 
   bool operator==(const FragmentKey& other) const;
 };
@@ -25,7 +26,7 @@ FragmentKey MakeFragmentKey(const std::uint32_t* regs);
 std::uint32_t HashFragmentKey(const FragmentKey& key);
 
 // Uniforms: vec4 u_const[6], vec4 u_buffer_color, float u_alpha_ref, vec4 u_border[3],
-// sampler2D u_tex0-u_tex2. Varyings as written by TranslateVertexShader.
+// sampler2D u_tex0-u_tex2, sampler2D u_fog and vec3 u_fog_color. Varyings as written by TranslateVertexShader.
 std::string GenerateFragmentShader(const FragmentKey& key);
 
 }  // namespace oot3d::gpu

@@ -48,7 +48,7 @@ class Generator {
         "uniform vec4 u_const[6];\nuniform vec4 u_buffer_color;\n"
         "uniform float u_alpha_ref;\nuniform vec4 u_border[3];\n"
         "uniform sampler2D u_tex0;\nuniform sampler2D u_tex1;\n"
-        "uniform sampler2D u_tex2;\n"
+        "uniform sampler2D u_tex2;\nuniform sampler2D u_fog;\nuniform vec3 u_fog_color;\n"
         "varying vec4 v_color;\nvarying vec4 v_tc0;\nvarying vec4 v_tc12;\n"
         "varying vec4 v_quat;\nvarying vec3 v_view;\n"
         "void main() {\n";
@@ -69,6 +69,7 @@ class Generator {
       Stage(i);
     }
     AlphaTest();
+    Fog();
     out_ += "  gl_FragColor = previous;\n}\n";
     return out_;
   }
@@ -286,6 +287,17 @@ class Generator {
     }
   }
 
+  // gl_FragCoord.z is the PICA depth (see TranslateVertexShader). u_fog holds
+  // the fog factor over depth, evaluated from the LUT.
+  void Fog() {
+    if (!key_.fog) {
+      return;
+    }
+    const string depth = key_.fog & 2 ? "1.0 - gl_FragCoord.z" : "gl_FragCoord.z";
+    out_ += "  float fog = texture2D(u_fog, vec2(" + depth + ", 0.5)).r;\n"
+            "  previous.rgb = mix(u_fog_color, previous.rgb, fog);\n";
+  }
+
   void AlphaTest() {
     // Discard when the comparison fails.
     static const char* const kFail[] = {nullptr, nullptr, "!=", "==", ">=", ">", "<=", "<"};
@@ -331,7 +343,10 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
       key.border |= (Bits(param, 8, 3) == 1 ? 2u : 0u) << (2 * unit);
     }
   }
-  if ((regs[kRegTexEnvUpdateBuffer] & 7) != 0) {
+  const uint32_t fog_mode = regs[kRegTexEnvUpdateBuffer] & 7;
+  if (fog_mode == 5) {
+    key.fog = 1 | (Bits(regs[kRegTexEnvUpdateBuffer], 16, 1) << 1);
+  } else if (fog_mode != 0) {
     static bool logged = false;
     if (!logged) {
       logged = true;

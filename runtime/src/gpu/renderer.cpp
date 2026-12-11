@@ -52,10 +52,14 @@ struct Alias {
   bool flipped;
 };
 
+constexpr GLint kFogUnit = 3;
+constexpr uint32_t kFogTexels = 256;
+
 struct Program {
   GLuint id = 0;
   GLint c = -1, depth = -1, constant = -1, buffer_color = -1, alpha_ref = -1, border = -1;
   GLint tex[3] = {-1, -1, -1};
+  GLint fog_color = -1;
   int location[16];  // GL attribute location of each input register, -1 if unused
   uint32_t uniform_generation = ~0u;
 };
@@ -234,6 +238,8 @@ const Program& GetProgram(const PicaState& state) {
     p.tex[i] = glGetUniformLocation(p.id, name.c_str());
     glUniform1i(p.tex[i], i);
   }
+  glUniform1i(glGetUniformLocation(p.id, "u_fog"), kFogUnit);
+  p.fog_color = glGetUniformLocation(p.id, "u_fog_color");
   RDebug::Printf("OOT3D gpu program %u: key %08x%08x", static_cast<uint32_t>(gPrograms.size()),
                  static_cast<uint32_t>(key >> 32), static_cast<uint32_t>(key));
   return gPrograms.emplace(key, p).first->second;
@@ -267,6 +273,41 @@ void SetUniforms(Program& p, const PicaState& state) {
     Rgba(regs[kTexUnitBase[i]], border[i]);
   }
   glUniform4fv(p.border, 3, &border[0][0]);
+  GLfloat fog[4];
+  Rgba(regs[kRegFogColor], fog);
+  glUniform3fv(p.fog_color, 1, fog);
+}
+
+// Fog LUT entry: bits 0-12 signed difference, 13-23 value, both / 2047.
+void BindFog(const PicaState& state) {
+  static GLuint texture = 0;
+  static uint32_t generation = ~0u;
+  if (!texture) {
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
+  glActiveTexture(GL_TEXTURE0 + kFogUnit);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  if (generation == state.fog_generation) {
+    return;
+  }
+  generation = state.fog_generation;
+  uint8_t factors[kFogTexels];
+  for (uint32_t i = 0; i < kFogTexels; ++i) {
+    const float index = (i + 0.5f) * 128.0f / kFogTexels;
+    const uint32_t entry = state.fog_lut[static_cast<uint32_t>(index)];
+    const float value = Bits(entry, 13, 11) / 2047.0f;
+    const float diff = static_cast<int32_t>(entry << 19) / 524288 / 2047.0f;
+    float f = value + diff * (index - static_cast<uint32_t>(index));
+    f = f < 0 ? 0 : (f > 1 ? 1 : f);
+    factors[i] = static_cast<uint8_t>(f * 255.0f + 0.5f);
+  }
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, kFogTexels, 1, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE,
+               factors);
 }
 
 GLenum Compare(uint32_t func) {
@@ -512,6 +553,9 @@ void Draw(const PicaState& state, bool indexed) {
     if (regs[kRegTexUnitConfig] & (1u << unit)) {
       BindTexture(unit, regs);
     }
+  }
+  if ((regs[kRegTexEnvUpdateBuffer] & 7) == 5) {
+    BindFog(state);
   }
   SetFixedFunction(regs, target);
   const uint32_t count = regs[kRegNumVertices];

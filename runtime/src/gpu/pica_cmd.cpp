@@ -109,6 +109,12 @@ void Write(uint32_t id, uint32_t value, uint32_t mask) {
     ++gState.code_generation;
     return;
   }
+  if (id >= kRegFogLutData0 && id <= kRegFogLutData7) {
+    uint32_t& index = gState.regs[kRegFogLutIndex];
+    gState.fog_lut[index++ & 0x7F] = value;
+    ++gState.fog_generation;
+    return;
+  }
   switch (id) {
     case kRegVsFloatUniformIndex:
       gUniformCount = 0;

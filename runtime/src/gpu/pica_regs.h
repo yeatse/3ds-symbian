@@ -25,6 +25,10 @@ enum Reg : std::uint32_t {
   kRegTexUnit0Param = 0x083,
   kRegLightingEnable0 = 0x08F,
   kRegTexEnvUpdateBuffer = 0x0E0,
+  kRegFogColor = 0x0E1,
+  kRegFogLutIndex = 0x0E6,
+  kRegFogLutData0 = 0x0E8,
+  kRegFogLutData7 = 0x0EF,
   kRegTexEnvBufferColor = 0x0FD,
   kRegColorOperation = 0x100,
   kRegBlendFunc = 0x101,
@@ -86,8 +90,10 @@ struct PicaState {
   std::uint32_t swizzle[128];
   float uniforms[96][4];  // x, y, z, w
   float fixed[16][4];     // default attribute values
+  std::uint32_t fog_lut[128];
   std::uint32_t code_generation;     // bumped on program or swizzle upload
   std::uint32_t uniform_generation;  // bumped on float uniform upload
+  std::uint32_t fog_generation;      // bumped on fog LUT upload
 };
 
 const PicaState& State();
