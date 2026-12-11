@@ -1,5 +1,6 @@
-// fs:USER. Only the SelfNCCH RomFS exists: E:\oot3d\romfs.bin holds the
-// image from IVFC level 3 on, which is what archive 3 serves on a 3DS.
+// fs:USER. Archive 3 (SelfNCCH) serves E:\oot3d\romfs.bin, the RomFS image
+// from IVFC level 3 on. Archive 4 (SaveData) is the directory E:\oot3d\save;
+// while it does not exist the archive reads as not formatted.
 
 #include <e32debug.h>
 #include <f32file.h>
@@ -12,11 +13,27 @@ namespace oot3d {
 namespace {
 
 constexpr uint32_t kArchiveSelfNcch = 3;
+constexpr uint32_t kArchiveSaveData = 4;
+constexpr uint32_t kPathEmpty = 1;
 constexpr uint32_t kPathBinary = 2;
+constexpr uint32_t kPathAscii = 3;
+constexpr uint32_t kPathUtf16 = 4;
 constexpr uint32_t kNcchFileRomFs = 0;
 constexpr uint64_t kSelfNcchArchiveHandle = 0x5E1F0003;
+constexpr uint64_t kSaveDataArchiveHandle = 0x5E1F0004;
+
+constexpr uint32_t kOpenRead = 1;
+constexpr uint32_t kOpenWrite = 2;
+constexpr uint32_t kOpenCreate = 4;
+
+constexpr uint32_t kResultNotFormatted = 0xC8A04554;
+constexpr uint32_t kResultFileNotFound = 0xC8804470;
+constexpr uint32_t kResultPathNotFound = 0xC8804471;
+constexpr uint32_t kResultFileAlreadyExists = 0xC82044B4;
+constexpr uint32_t kResultDirectoryAlreadyExists = 0xC82044B9;
 
 _LIT(KRomFsPath, "E:\\oot3d\\romfs.bin");
+_LIT(KSaveRoot, "E:\\oot3d\\save\\");
 
 RFs gFs;
 RFile gRomFs;
@@ -96,6 +113,136 @@ class RomFsFile : public Service {
 
 RomFsFile gRomFsFile;
 
+bool SaveFormatted() {
+  TEntry entry;
+  const TPtrC dir = KSaveRoot().Left(KSaveRoot().Length() - 1);
+  return gFs.Entry(dir, entry) == KErrNone && entry.IsDir();
+}
+
+// Maps an archive path ("/a/b") to E:\oot3d\save\a\b.
+void SavePath(uint32_t type, uint32_t size, uint32_t address, TFileName& out) {
+  out = KSaveRoot;
+  const uint32_t unit = type == kPathAscii ? 1 : 2;
+  if ((type != kPathAscii && type != kPathUtf16) || size < unit ||
+      size / unit > static_cast<uint32_t>(out.MaxLength() - out.Length())) {
+    Fatal("unsupported SaveData path type", type);
+  }
+  const auto* bytes = reinterpret_cast<const TUint8*>(address);
+  TUint16 previous = 0;
+  for (uint32_t i = 0; i + unit <= size; i += unit) {
+    TUint16 c = unit == 1 ? bytes[i] : bytes[i] | bytes[i + 1] << 8;
+    if (c == 0) {
+      break;
+    }
+    if (c == '\\' || c == ':' || (c == '.' && previous == '.')) {
+      Fatal("SaveData path escapes the archive", c);
+    }
+    if (c == '/') {
+      if (out.Length() == KSaveRoot().Length()) {
+        continue;  // leading slash
+      }
+      c = '\\';
+    }
+    out.Append(c);
+    previous = c;
+  }
+  RDebug::Print(_L("OOT3D fs save path %S"), &out);
+}
+
+uint32_t ResultFor(TInt error) {
+  switch (error) {
+    case KErrNone:
+      return kResultSuccess;
+    case KErrNotFound:
+      return kResultFileNotFound;
+    case KErrPathNotFound:
+      return kResultPathNotFound;
+    default:
+      Fatal("SaveData file server error", error);
+  }
+}
+
+class SaveFile : public Service {
+ public:
+  SaveFile() : Service("fs:save-file") {}
+
+  ~SaveFile() override { file_.Close(); }
+
+  RFile& file() { return file_; }
+
+  void Handle(uint32_t* cmd) override {
+    const uint32_t id = cmd[0] >> 16;
+    switch (id) {
+      case 0x0802:    // Read(offset64, size, mapped buffer)
+      case 0x0803: {  // Write(offset64, size, flush, mapped buffer)
+        const TInt64 offset =
+            static_cast<TInt64>(cmd[1]) | static_cast<TInt64>(cmd[2]) << 32;
+        const uint32_t size = cmd[3];
+        const uint32_t descriptor = id == 0x0802 ? cmd[4] : cmd[5];
+        auto* buffer =
+            reinterpret_cast<TUint8*>(id == 0x0802 ? cmd[5] : cmd[6]);
+        const uint32_t expected = id == 0x0802 ? 0xC : 0xA;
+        if ((descriptor & 0xF) != expected || descriptor >> 4 != size ||
+            offset < 0 || offset + size > KMaxTInt) {
+          Fatal("bad SaveData file request", descriptor);
+        }
+        TInt error;
+        uint32_t done = size;
+        if (id == 0x0802) {
+          TPtr8 target(buffer, size);
+          error = file_.Read(static_cast<TInt>(offset), target, size);
+          done = target.Length();
+        } else {
+          error = file_.Write(static_cast<TInt>(offset), TPtrC8(buffer, size));
+        }
+        if (error != KErrNone) {
+          Fatal("SaveData file I/O failed", error);
+        }
+        cmd[0] = Header(id, 2, 2);
+        cmd[1] = kResultSuccess;
+        cmd[2] = done;
+        cmd[3] = descriptor;
+        cmd[4] = reinterpret_cast<uint32_t>(buffer);
+        return;
+      }
+      case 0x0804: {  // GetSize
+        TInt size = 0;
+        if (const TInt error = file_.Size(size); error != KErrNone) {
+          Fatal("SaveData GetSize failed", error);
+        }
+        cmd[0] = Header(0x804, 3, 0);
+        cmd[1] = kResultSuccess;
+        cmd[2] = size;
+        cmd[3] = 0;
+        return;
+      }
+      case 0x0805:  // SetSize(size64)
+        if (cmd[2] != 0 || cmd[1] > KMaxTInt) {
+          Fatal("SaveData SetSize too large", cmd[1]);
+        }
+        if (const TInt error = file_.SetSize(cmd[1]); error != KErrNone) {
+          Fatal("SaveData SetSize failed", error);
+        }
+        cmd[0] = Header(0x805, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      case 0x0808:  // Close
+      case 0x0809:  // Flush
+        if (const TInt error = file_.Flush(); error != KErrNone) {
+          Fatal("SaveData Flush failed", error);
+        }
+        cmd[0] = Header(id, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      default:
+        Unknown(cmd);
+    }
+  }
+
+ private:
+  RFile file_;
+};
+
 void CheckRomFsPath(uint32_t type, uint32_t size, const uint32_t* path) {
   if (type != kPathBinary || size != 12 || path[0] != kNcchFileRomFs) {
     RDebug::Printf("OOT3D fs SelfNCCH file path type=%u size=%u first=0x%x",
@@ -138,19 +285,91 @@ class FsUser : public Service {
         cmd[3] = CreateHandle(new KSession(&gRomFsFile));
         return;
       }
-      case 0x080C:  // OpenArchive(id, path type, path size, path)
-        if (cmd[1] != kArchiveSelfNcch) {
-          RDebug::Printf("OOT3D fs OpenArchive archive=0x%x", cmd[1]);
+      case 0x080C: {  // OpenArchive(id, path type, path size, path)
+        uint64_t handle = kSelfNcchArchiveHandle;
+        if (cmd[1] == kArchiveSaveData && cmd[2] == kPathEmpty) {
+          if (!SaveFormatted()) {
+            cmd[0] = Header(0x80C, 1, 0);
+            cmd[1] = kResultNotFormatted;
+            return;
+          }
+          handle = kSaveDataArchiveHandle;
+        } else if (cmd[1] != kArchiveSelfNcch) {
+          RDebug::Printf("OOT3D fs OpenArchive archive=0x%x path type=%u",
+                         cmd[1], cmd[2]);
           Fatal("unsupported archive", cmd[1]);
         }
         cmd[0] = Header(0x80C, 3, 0);
         cmd[1] = kResultSuccess;
-        cmd[2] = static_cast<uint32_t>(kSelfNcchArchiveHandle);
-        cmd[3] = static_cast<uint32_t>(kSelfNcchArchiveHandle >> 32);
+        cmd[2] = static_cast<uint32_t>(handle);
+        cmd[3] = static_cast<uint32_t>(handle >> 32);
         return;
-      case 0x0802: {  // OpenFile(transaction, archive64, path...)
+      }
+      case 0x080F:  // FormatThisUserSaveData(format info)
+      case 0x084C:  // FormatSaveData(archive id, path, format info)
+        if (cmd[0] >> 16 == 0x084C &&
+            (cmd[1] != kArchiveSaveData || cmd[2] != kPathEmpty)) {
+          Fatal("FormatSaveData on another archive", cmd[1]);
+        }
+        if (SaveFormatted()) {
+          Fatal("formatting an existing SaveData directory", 0);
+        }
+        if (const TInt error = gFs.MkDirAll(KSaveRoot); error != KErrNone) {
+          Fatal("cannot create E:\\oot3d\\save", error);
+        }
+        RDebug::Printf("OOT3D fs SaveData formatted");
+        cmd[0] = Header(cmd[0] >> 16, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      case 0x080D:  // ControlArchive(archive64, action, ...): commit
+        CheckSaveArchive(cmd[1], cmd[2]);
+        cmd[0] = Header(0x80D, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      case 0x0804: {  // DeleteFile(transaction, archive64, path type, size)
+        CheckSaveArchive(cmd[2], cmd[3]);
+        TFileName path;
+        SavePath(cmd[4], cmd[5], cmd[7], path);
+        cmd[0] = Header(0x804, 1, 0);
+        cmd[1] = ResultFor(gFs.Delete(path));
+        return;
+      }
+      case 0x0808: {  // CreateFile(transaction, archive64, path, attr, size64)
+        CheckSaveArchive(cmd[2], cmd[3]);
+        TFileName path;
+        SavePath(cmd[4], cmd[5], cmd[10], path);
+        if (cmd[8] != 0 || cmd[7] > KMaxTInt) {
+          Fatal("SaveData CreateFile too large", cmd[7]);
+        }
+        RFile file;
+        TInt error = file.Create(gFs, path, EFileWrite);
+        if (error == KErrNone) {
+          error = file.SetSize(cmd[7]);
+          file.Close();
+        }
+        cmd[0] = Header(0x808, 1, 0);
+        cmd[1] = error == KErrAlreadyExists ? kResultFileAlreadyExists
+                                            : ResultFor(error);
+        return;
+      }
+      case 0x0809: {  // CreateDirectory(transaction, archive64, path, attr)
+        CheckSaveArchive(cmd[2], cmd[3]);
+        TFileName path;
+        SavePath(cmd[4], cmd[5], cmd[8], path);
+        path.Append('\\');
+        const TInt error = gFs.MkDir(path);
+        cmd[0] = Header(0x809, 1, 0);
+        cmd[1] = error == KErrAlreadyExists ? kResultDirectoryAlreadyExists
+                                            : ResultFor(error);
+        return;
+      }
+      case 0x0802: {  // OpenFile(transaction, archive64, path, flags, attr)
         const uint64_t archive =
             static_cast<uint64_t>(cmd[2]) | static_cast<uint64_t>(cmd[3]) << 32;
+        if (archive == kSaveDataArchiveHandle) {
+          OpenSaveFile(cmd);
+          return;
+        }
         if (archive != kSelfNcchArchiveHandle) {
           Fatal("OpenFile on an unknown archive", cmd[2]);
         }
@@ -172,6 +391,41 @@ class FsUser : public Service {
   }
 
  private:
+  static void CheckSaveArchive(uint32_t low, uint32_t high) {
+    const uint64_t archive =
+        static_cast<uint64_t>(low) | static_cast<uint64_t>(high) << 32;
+    if (archive != kSaveDataArchiveHandle) {
+      Fatal("SaveData request on another archive", low);
+    }
+  }
+
+  static void OpenSaveFile(uint32_t* cmd) {
+    const uint32_t flags = cmd[6];
+    if (!(flags & (kOpenRead | kOpenWrite)) ||
+        flags & ~(kOpenRead | kOpenWrite | kOpenCreate)) {
+      Fatal("unsupported SaveData open flags", flags);
+    }
+    TFileName path;
+    SavePath(cmd[4], cmd[5], cmd[9], path);
+    auto* save = new SaveFile;
+    const TUint mode = EFileShareAny | EFileRead |
+                       (flags & kOpenWrite ? EFileWrite : 0);
+    TInt error = save->file().Open(gFs, path, mode);
+    if (error == KErrNotFound && flags & kOpenCreate) {
+      error = save->file().Create(gFs, path, mode);
+    }
+    if (error != KErrNone) {
+      delete save;
+      cmd[0] = Header(0x802, 1, 0);
+      cmd[1] = ResultFor(error);
+      return;
+    }
+    cmd[0] = Header(0x802, 1, 2);
+    cmd[1] = kResultSuccess;
+    cmd[2] = kMoveHandleDesc;
+    cmd[3] = CreateHandle(new KOwningSession(save));
+  }
+
   uint32_t priority_ = 0;
 };
 

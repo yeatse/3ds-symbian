@@ -16,7 +16,8 @@ _REGION = {
     PatchType.TLS_INLINE_BL: 0x1000,
     PatchType.TLS_TAIL_B: 0x1000,  # the same per-register stub serves both
     PatchType.TLS_SITE_B: 0x2000,  # one stub per site, in img_offset order
-    PatchType.HEAP_BASE_SITE: 0x2000,
+    PatchType.REGION_BASE_SITE: 0x2000,
+    PatchType.REGION_IMM_SITE: 0x2000,
 }
 _LINK = {
     PatchType.SVC_INLINE_BL: True,
@@ -24,20 +25,28 @@ _LINK = {
     PatchType.TLS_INLINE_BL: True,
     PatchType.TLS_TAIL_B: False,
     PatchType.TLS_SITE_B: False,
-    PatchType.HEAP_BASE_SITE: False,
+    PatchType.REGION_BASE_SITE: False,
+    PatchType.REGION_IMM_SITE: False,
 }
-PER_SITE = (PatchType.TLS_SITE_B, PatchType.HEAP_BASE_SITE)
+PER_SITE = (
+    PatchType.TLS_SITE_B,
+    PatchType.REGION_BASE_SITE,
+    PatchType.REGION_IMM_SITE,
+)
+_SITE_SIZE = {PatchType.REGION_IMM_SITE: 32}
 
 
 def trampoline_address(
     image_end: int, entry: PatchEntry, entries: list[PatchEntry]
 ) -> int:
     if entry.type in PER_SITE:
-        sites = sorted(e.img_offset for e in entries if e.type in PER_SITE)
-        index = sites.index(entry.img_offset)
-    else:
-        index = entry.arg0
-    return image_end + _REGION[entry.type] + index * _SLOT
+        offset = sum(
+            _SITE_SIZE.get(e.type, _SLOT)
+            for e in entries
+            if e.type in PER_SITE and e.img_offset < entry.img_offset
+        )
+        return image_end + _REGION[entry.type] + offset
+    return image_end + _REGION[entry.type] + entry.arg0 * _SLOT
 
 
 def tls_site_stub(site: int, stub: int, rd: int) -> list[int]:
@@ -49,13 +58,41 @@ def tls_site_stub(site: int, stub: int, rd: int) -> list[int]:
     ]
 
 
-def heap_base_stub(site: int, stub: int, rd: int, heap_base: int) -> list[int]:
-    """Rd = heap base from the literal after the branch back."""
+def region_base_stub(site: int, stub: int, rd: int, base: int) -> list[int]:
+    """Rd = host region base from the literal after the branch back."""
     return [
         0xE59F0000 | rd << 12,  # ldr rd, [pc]  (stub + 8)
         encode_branch(stub + 4, site + 4, link=False),
-        heap_base,
+        base,
     ]
+
+
+def region_imm_stub(
+    site: int, stub: int, word: int, scratch: int, value: int
+) -> list[int]:
+    """The data-processing instruction at `site` with its immediate replaced
+    by `value`, loaded into a scratch register saved around it."""
+    return [
+        0xE92D0000 | 1 << scratch,  # push {scratch}
+        0xE59F0008 | scratch << 12,  # ldr scratch, [pc, #8]  (stub + 20)
+        0xE0000000 | (word & 0x0DFFF000) | scratch,  # op ..., scratch
+        0xE8BD0000 | 1 << scratch,  # pop {scratch}; flags untouched
+        encode_branch(stub + 16, site + 4, link=False),
+        value,
+    ]
+
+
+def region_imm_value(word: int, base: int, size: int, host_base: int) -> int:
+    """The immediate of `word` moved from the original region to the host one."""
+    rotate = ((word >> 8) & 0xF) * 2
+    imm = word & 0xFF
+    value = ((imm >> rotate) | (imm << (32 - rotate))) & 0xFFFFFFFF if rotate else imm
+    delta = host_base - base
+    if (value - base) & 0xFFFFFFFF <= size:
+        return (value + delta) & 0xFFFFFFFF
+    if (-value - base) & 0xFFFFFFFF <= size:
+        return (value - delta) & 0xFFFFFFFF
+    raise ValueError(f"{value:#x} is not a region constant")
 
 
 def encode_branch(site: int, target: int, link: bool, cond: int = 0xE) -> int:

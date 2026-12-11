@@ -45,6 +45,13 @@ class KSession : public KObject {
   Service* service;
 };
 
+// A session that owns its service, such as one open file.
+class KOwningSession : public KSession {
+ public:
+  using KSession::KSession;
+  ~KOwningSession() override { delete service; }
+};
+
 // Looks a service up by its 3DS name ("fs:USER", ...).
 Service* FindService(const char* name, uint32_t length);
 

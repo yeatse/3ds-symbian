@@ -104,6 +104,17 @@ class KMutex : public KObject {
   TInt count_ = 0;
 };
 
+// Memory shared with an HLE service. It has no storage until the guest maps
+// it; then `host` is the mapped address and stays there.
+class KMemoryBlock : public KObject {
+ public:
+  explicit KMemoryBlock(uint32_t size)
+      : KObject(KType::kMemoryBlock), size(size) {}
+
+  uint8_t* host = nullptr;
+  uint32_t size;
+};
+
 class KThread : public KObject {
  public:
   KThread() : KObject(KType::kThread) {}
@@ -120,6 +131,11 @@ class KThread : public KObject {
   // Address arbitration.
   uint32_t arbiter_address = 0;
   bool arbiter_woken = false;
+  // Last SVC other than GetSystemTick, for DumpThreads().
+  uint32_t last_svc = 0;
+  uint32_t last_args[4] = {};
+  uint32_t last_lr = 0;
+  uint32_t last_sp = 0;  // guest SP at that SVC
 };
 
 // Kernel lock and wake-ups.
@@ -128,6 +144,12 @@ void InitKernel();
 void Lock();
 
 void Unlock();
+
+// svcGetSystemTick's clock: 268,111,856 Hz ARM11 ticks.
+uint64_t SystemTicks();
+
+// Prints every live guest thread's last SVC; caller holds the lock.
+void DumpThreads();
 
 // Wakes every blocked thread so it can re-check; caller holds the lock.
 void WakeAll();

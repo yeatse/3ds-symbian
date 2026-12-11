@@ -1,5 +1,7 @@
 #pragma once
 
+#include <e32std.h>
+
 #include <cstdint>
 
 namespace oot3d {
@@ -8,8 +10,12 @@ void InitMemory();
 
 std::uint32_t LinearBase();
 
-// Host address standing in for the guest's 0x08000000.
-std::uint32_t HeapBase();
+// Host address standing in for a fixed 3DS region (patch_format.h Region).
+std::uint32_t RegionBase(TInt region);
+
+// Commits [addr, addr + size) inside a region window; the range must lie in
+// one window and be page aligned. Fatal on failure.
+void CommitWindow(std::uint32_t addr, std::uint32_t size);
 
 // Heap and linear memory handed out so far, in bytes.
 std::uint32_t CommittedMemory();

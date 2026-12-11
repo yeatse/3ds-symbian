@@ -6,8 +6,11 @@ from dataclasses import dataclass, field
 
 from patch_format import (
     ORIG_IMAGE_BASE,
+    REGION_BASES,
+    REGION_SIZES,
     PatchEntry,
     PatchType,
+    Region,
     RelocEntry,
     RelocType,
 )
@@ -31,9 +34,17 @@ SHARED_PAGE = 0x1FF81000
 SHARED_END = 0x1FF82000
 APP_HEAP_BASE = 0x08000000
 HEAP_CALL_WINDOW = 0x40
+# SDK address-region allocators are set up as `mov r1, #base; mov r2, #size`
+# around a call to the region init function.
+VRAM_BASE = REGION_BASES[Region.VRAM]
+VRAM_SIZE = REGION_SIZES[Region.VRAM]
+# Regions whose pointers SDK code classifies with immediate range checks.
+CHECKED_REGIONS = (Region.LINEAR, Region.VRAM)
+RANGE_PAIR_WINDOW = 4  # instructions from `cmp x, #base` to `cmp y, #end`
 SVC_CONTROL_MEMORY = 0x01
 WRAPPER_MAX_INSNS = 16
 UNDECODED = "points into undecoded .text"
+TEXT_DATA = "points into data inside .text"
 
 
 @dataclass
@@ -64,9 +75,13 @@ class Findings:
     heap_literals: list[tuple[int, bool]] = field(
         default_factory=list
     )  # (addr, emitted)
-    heap_immediates: list[tuple[int, bool]] = field(
+    vram_literals: list[RelocEntry] = field(default_factory=list)
+    region_checks: list[tuple[int, int, Region, bool]] = field(
         default_factory=list
-    )  # (addr, patched): MOV Rd, #0x08000000
+    )  # (addr, immediate, region, patched): range checks on fixed regions
+    region_immediates: list[tuple[int, int, Region | None]] = field(
+        default_factory=list
+    )  # (addr, value, region patched or None): MOV Rd, #region base
     synthesized: list[Insn] = field(
         default_factory=list
     )  # MOV Rd, #image-address
@@ -289,13 +304,17 @@ def _classify_target(
             return "high", ""
         return "low", MID_FUNCTION
     if mark == M_DATA:
-        return "high", ""
+        # Code takes no addresses of literal pool words; these are constants
+        # such as IPC headers. A missed pointer still traps as MISSED_RELOC.
+        if addr in dis.pointer_tables:
+            return "high", ""
+        return "low", TEXT_DATA
     if mark == M_UNKNOWN:
         return "low", UNDECODED
     return "low", "points into Thumb code without the Thumb bit"
 
 
-PC_OFFSET_WINDOW = 8
+PC_OFFSET_WINDOW = 16
 PC_RELATIVE = "offset added to PC, not a pointer"
 
 
@@ -330,6 +349,60 @@ def _pc_relative_literals(dis: Disassembly) -> set[int]:
                 break
             addr += 4
     return found
+
+
+IPC_HEADER = "IPC header stored to the TLS command buffer"
+IPC_WINDOW = 8
+
+
+def _ipc_header_literals(dis: Disassembly) -> set[int]:
+    """Literals stored as word 0 of the IPC command buffer (TLS + 0x80).
+
+    Headers `0x00CCxxyy` fall inside the image for some command ids.
+    """
+    found = set()
+    for insn in dis.insns.values():
+        if insn.thumb or insn.literal is None or insn.literal_size != 4:
+            continue
+        if (insn.word & 0x0C500000) != 0x04100000:
+            continue
+        rd = (insn.word >> 12) & 0xF
+        addr = insn.addr + 4
+        for _ in range(IPC_WINDOW):
+            nxt = dis.insns.get(addr)
+            if nxt is None or nxt.thumb:
+                break
+            w = nxt.word
+            # STR Rd, [Rn, #0x80] or [Rn, #0x80]!, immediate, pre-indexed, up.
+            if (w & 0x0FD00FFF) == 0x05800080 and (w >> 12) & 0xF == rd:
+                if _tls_base(dis, nxt.addr, (w >> 16) & 0xF):
+                    found.add(insn.literal)
+                break
+            if nxt.kind not in (K_PLAIN, K_SVC) or (
+                (w & 0x0C000000) in (0, 0x04000000) and (w >> 12) & 0xF == rd
+            ):
+                break
+            addr += 4
+    return found
+
+
+def _tls_base(dis: Disassembly, addr: int, rn: int) -> bool:
+    """Whether Rn was last written by `mrc p15, 0, Rn, c13, c0, 3` shortly before addr."""
+    for back in range(1, 2 * IPC_WINDOW + 1):
+        prev = dis.insns.get(addr - 4 * back)
+        if prev is None or prev.thumb:
+            return False
+        if prev.mrc_tls_rd is not None:
+            if prev.mrc_tls_rd == rn:
+                return True
+            continue
+        w = prev.word
+        if prev.kind not in (K_PLAIN, K_SVC):
+            return False
+        is_store = (w & 0x0C100000) == 0x04000000
+        if (w & 0x0C000000) in (0, 0x04000000) and not is_store and (w >> 12) & 0xF == rn:
+            return False
+    return False
 
 
 def find_relocations(
@@ -370,6 +443,7 @@ def find_relocations(
     }
 
     pc_offsets = _pc_relative_literals(dis)
+    ipc_headers = _ipc_header_literals(dis)
     code_targets = _code_targets(dis, f)
     relocs: dict[int, RelocEntry] = {}
     for addr, region in candidates:
@@ -378,6 +452,8 @@ def find_relocations(
             confidence, reason = _classify_target(dis, value, code_targets)
             if addr in pc_offsets:
                 confidence, reason = "low", PC_RELATIVE
+            elif addr in ipc_headers:
+                confidence, reason = "low", IPC_HEADER
             elif (
                 confidence == "high"
                 and region in ("rodata", "data")
@@ -416,8 +492,18 @@ def find_relocations(
             f.heap_literals.append((addr, emitted))
             if emitted:
                 relocs[addr] = RelocEntry(
-                    _offset(addr), RelocType.APP_HEAP_BASE, 0
+                    _offset(addr), RelocType.REGION_BASE, 0, Region.APP_HEAP
                 )
+        elif (
+            VRAM_BASE <= value < VRAM_BASE + VRAM_SIZE
+            and addr in literal_set
+            and (value & 0xFFFF) in (0, 0xFFFF)
+        ):
+            entry = RelocEntry(
+                _offset(addr), RelocType.REGION_BASE, value - VRAM_BASE, Region.VRAM
+            )
+            relocs[addr] = entry
+            f.vram_literals.append(entry)
 
     for insn in dis.insns.values():
         if insn.thumb or (insn.word & 0x0FEF0000) != 0x03A00000:  # MOV Rd, #imm
@@ -430,14 +516,17 @@ def find_relocations(
         if ORIG_IMAGE_BASE <= value < image_end:
             f.synthesized.append(insn)
     f.relocations = sorted(relocs.values())
-    _find_heap_immediates(dis, heap_functions, heap_callers, f)
+    _find_region_immediates(dis, heap_functions, heap_callers, f)
+    _find_region_checks(dis, f)
 
 
-def _find_heap_immediates(
+def _find_region_immediates(
     dis: Disassembly, heap_functions: set, heap_callers: set, f: Findings
 ):
-    """MOV Rd, #0x08000000 next to a call that grows the heap is the heap
-    base handed to the allocator; it becomes PATCH_HEAP_BASE_SITE."""
+    """MOV Rd, #base of a fixed 3DS region, where the SDK takes it as the
+    region's start, becomes PATCH_REGION_BASE_SITE:
+    - the application heap: next to a call that grows the heap;
+    - an address-region allocator: next to `mov Rx, #size` and a call."""
     entries = sorted(dis.functions)
 
     def owner(addr: int) -> int | None:
@@ -445,27 +534,139 @@ def _find_heap_immediates(
         return entries[index] if index >= 0 else None
 
     related = set(heap_functions) | {owner(c) for c in heap_callers}
-    calls = [
+    heap_calls = [
         i.addr
         for i in dis.insns.values()
         if i.kind == K_CALL and i.target in related
     ]
+
+    def mov_imm(insn: Insn | None) -> int | None:
+        if insn is None or insn.thumb or insn.conditional:
+            return None
+        if (insn.word & 0x0FFF0000) != 0x03A00000:  # MOV, no S
+            return None
+        return _rotated_imm(insn.word)
+
+    def heap_site(insn: Insn) -> bool:
+        return any(
+            0 < abs(c - insn.addr) <= HEAP_CALL_WINDOW
+            and owner(c) == owner(insn.addr)
+            for c in heap_calls
+        )
+
+    def allocator_site(insn: Insn, region: Region) -> bool:
+        near = [dis.insns.get(insn.addr + d) for d in (-8, -4, 4, 8)]
+        sized = any(mov_imm(n) == REGION_SIZES[region] for n in near)
+        call = any(
+            n is not None and n.kind in (K_CALL, K_BRANCH) and not n.conditional
+            for n in (dis.insns.get(insn.addr + 4), dis.insns.get(insn.addr + 8))
+        )
+        return sized and call
+
+    by_base = {base: region for region, base in REGION_BASES.items()}
     for insn in sorted(dis.insns.values(), key=lambda i: i.addr):
         if insn.thumb or (insn.word & 0x0FFF0000) != 0x03A00000:  # MOV, no S
             continue
-        if _rotated_imm(insn.word) != APP_HEAP_BASE:
+        value = _rotated_imm(insn.word)
+        region = by_base.get(value)
+        if region is None:
             continue
         rd = (insn.word >> 12) & 0xF
-        near = rd <= 12 and any(
-            0 < abs(c - insn.addr) <= HEAP_CALL_WINDOW
-            and owner(c) == owner(insn.addr)
-            for c in calls
-        )
-        f.heap_immediates.append((insn.addr, near))
-        if near:
+        if region == Region.APP_HEAP:
+            hit = heap_site(insn)
+        elif region == Region.VRAM:
+            hit = True  # no constant shares this value
+        else:
+            hit = not insn.conditional and allocator_site(insn, region)
+        hit = hit and rd <= 12
+        f.region_immediates.append((insn.addr, value, region if hit else None))
+        if hit:
             f.patches.append(
                 PatchEntry(
-                    _offset(insn.addr), PatchType.HEAP_BASE_SITE, rd, insn.cond
+                    _offset(insn.addr),
+                    PatchType.REGION_BASE_SITE,
+                    rd,
+                    insn.cond,
+                    region,
                 )
             )
+    f.patches.sort()
+
+
+_DP_ADD, _DP_SUB, _DP_CMP, _DP_CMN = 4, 2, 10, 11
+
+
+def _region_constant(value: int) -> tuple[Region, int] | None:
+    """(region, sign) when value is +-(base + k), 0 <= k <= size."""
+    for region in CHECKED_REGIONS:
+        base, size = REGION_BASES[region], REGION_SIZES[region]
+        if (value - base) & 0xFFFFFFFF <= size:
+            return region, 1
+        if (-value - base) & 0xFFFFFFFF <= size:
+            return region, -1
+    return None
+
+
+def _find_region_checks(dis: Disassembly, f: Findings):
+    """Pointer classification by fixed 3DS ranges becomes REGION_IMM_SITE:
+    - offset form: `add/sub Rd, Rn, #-base` then `cmp Rd, #size`;
+    - bounds: `cmp x, #base` then, within a few insns, `cmp y, #base + size`.
+    Other uses of these constants are reported, not patched."""
+
+    def dp_imm(addr: int):
+        insn = dis.insns.get(addr)
+        if insn is None or insn.thumb or (insn.word & 0x0E000000) != 0x02000000:
+            return None
+        return insn, (insn.word >> 21) & 0xF, _rotated_imm(insn.word)
+
+    found: dict[int, tuple[Insn, int, Region, bool]] = {}
+    for insn in sorted(dis.insns.values(), key=lambda i: i.addr):
+        decoded = dp_imm(insn.addr)
+        if decoded is None:
+            continue
+        _, op, value = decoded
+        if op not in (_DP_ADD, _DP_SUB, _DP_CMP, _DP_CMN):
+            continue
+        match = _region_constant(value)
+        if match is None:
+            continue
+        region, sign = match
+        base, size = REGION_BASES[region], REGION_SIZES[region]
+        w = insn.word
+        rd, rn = (w >> 12) & 0xF, (w >> 16) & 0xF
+        hit = found.get(insn.addr, (None, None, None, False))[3]
+        if op in (_DP_ADD, _DP_SUB) and rn != 15 and rd != 15:
+            offset = value if op == _DP_SUB else -value & 0xFFFFFFFF
+            if offset == base:
+                for step in (4, 8):
+                    nxt = dp_imm(insn.addr + step)
+                    if nxt and nxt[1] == _DP_CMP and nxt[2] == size and (
+                        (nxt[0].word >> 16) & 0xF
+                    ) == rd:
+                        hit = True
+                        break
+        elif op == _DP_CMP and value == base and rn != 15:
+            for step in range(1, RANGE_PAIR_WINDOW + 1):
+                nxt = dp_imm(insn.addr + 4 * step)
+                if nxt and nxt[1] == _DP_CMP and nxt[2] == base + size:
+                    hit = True
+                    upper = nxt[0]
+                    found[upper.addr] = (upper, nxt[2], region, True)
+                    break
+        if insn.addr not in found or hit:
+            found[insn.addr] = (insn, value, region, hit)
+
+    for addr in sorted(found):
+        insn, value, region, hit = found[addr]
+        f.region_checks.append((addr, value, region, hit))
+        if not hit:
+            continue
+        w = insn.word
+        used = {(w >> 12) & 0xF, (w >> 16) & 0xF}
+        scratch = next(r for r in range(13) if r not in used)
+        f.patches.append(
+            PatchEntry(
+                _offset(addr), PatchType.REGION_IMM_SITE, scratch, insn.cond, region
+            )
+        )
     f.patches.sort()

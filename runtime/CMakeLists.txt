@@ -10,7 +10,11 @@ symbian_add_executable(oot3d
   src/hle/kernel.cpp
   src/hle/memory.cpp
   src/hle/srv_apt.cpp
+    src/hle/srv_cfg.cpp
+    src/hle/srv_dsp.cpp
     src/hle/srv_fs.cpp
+    src/hle/srv_gsp.cpp
+    src/hle/srv_hid.cpp
   src/hle/srv_misc.cpp
   src/hle/svc_dispatch.cpp)
 target_include_directories(oot3d PRIVATE src)

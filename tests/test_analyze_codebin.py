@@ -22,7 +22,9 @@ from capstone.arm import (
 from codebin.patching import (
     TRAMPOLINE_AREA_SIZE,
     apply_patches,
-    heap_base_stub,
+    region_base_stub,
+    region_imm_stub,
+    region_imm_value,
     tls_site_stub,
     trampoline_address,
 )
@@ -30,6 +32,7 @@ from patch_format import (
     ORIG_IMAGE_BASE,
     PatchEntry,
     PatchType,
+    Region,
     RelocEntry,
     RelocType,
 )
@@ -61,10 +64,16 @@ def svc(number: int, cond: int = 0xE) -> int:
 # Code pointers stored in data keep bits 8-15 non-zero, as almost all real ones do.
 PIC_LOADER = TEXT + 0x1A0
 # Startup grows the heap, then hands the allocator MOV-immediate 0x08000000.
-HEAP_INIT, HEAP_GROW, CONTROL_MEMORY, FLAG_TEST = (
-    TEXT + off for off in (0x1C0, 0x1E0, 0x200, 0x220)
+HEAP_INIT, HEAP_GROW, CONTROL_MEMORY, FLAG_TEST, REGION_INIT = (
+    TEXT + off for off in (0x1C0, 0x1E0, 0x200, 0x220, 0x230)
 )
 MOV_R0_HEAP = 0xE3A00302  # mov r0, #0x8000000
+# IPC request: the header literal happens to fall inside .rodata.
+IPC_CALL = TEXT + 0x240
+# VRAM bank lookup: a bank address literal, or the VRAM base as an immediate.
+VRAM_BANK = TEXT + 0x260
+# Pointer classification by fixed ranges, and a lone compare left alone.
+RANGE_CHECK = TEXT + 0x280
 MAIN, WRAPPER, TLS_GETTER, LEAF_MRC, TAIL_SVC = (
     TEXT + off for off in (0x000, 0x040, 0x160, 0x070, 0x180)
 )
@@ -102,6 +111,7 @@ CODE = {
     TAIL_SVC + 0x0C: svc(0x09),
     TAIL_SVC + 0x10: BX_LR,
     RODATA + 0x0: DATA + 4,
+    RODATA + 0x4: MAIN + 0x30,  # IPC-header-like constant: a literal pool word
     DATA + 0x00: TLS_GETTER,  # code pointer
     DATA + 0x04: TEXT + 0x30,  # 16-bit pair run: text, not a pointer
     DATA + 0x08: 0x00410042,
@@ -118,7 +128,7 @@ CODE = {
     HEAP_INIT + 0x00: PUSH_R4_LR,
     HEAP_INIT + 0x04: bl(HEAP_INIT + 0x04, HEAP_GROW),
     HEAP_INIT + 0x08: MOV_R0_HEAP,
-    HEAP_INIT + 0x0C: bl(HEAP_INIT + 0x0C, TLS_GETTER),
+    HEAP_INIT + 0x0C: bl(HEAP_INIT + 0x0C, REGION_INIT),
     HEAP_INIT + 0x10: POP_R4_PC,
     HEAP_GROW + 0x0: PUSH_R4_LR,
     HEAP_GROW + 0x4: bl(HEAP_GROW + 0x4, CONTROL_MEMORY),
@@ -134,6 +144,32 @@ CODE = {
     FLAG_TEST + 0x4: MOV_R0_HEAP,
     FLAG_TEST + 0x8: bl(FLAG_TEST + 0x8, TLS_GETTER),
     FLAG_TEST + 0xC: POP_R4_PC,
+    # SDK region allocator set-up: base and size, then the init call.
+    REGION_INIT + 0x0: 0xE3A02301,  # mov r2, #0x4000000
+    REGION_INIT + 0x4: 0xE3A01201,  # mov r1, #0x10000000
+    REGION_INIT + 0x8: 0xEAFFFFC8,  # b TLS_GETTER (0x100160)
+    DATA + 0x1C: IPC_CALL,
+    IPC_CALL + 0x00: PUSH_R4_LR,
+    IPC_CALL + 0x04: mrc_tls(4),
+    IPC_CALL + 0x08: 0xE59F1008,  # ldr r1, [pc, #8] -> +0x18
+    IPC_CALL + 0x0C: 0xE5A41080,  # str r1, [r4, #0x80]!
+    IPC_CALL + 0x10: POP_R4_PC,
+    IPC_CALL + 0x18: RODATA + 0x8,
+    DATA + 0x20: VRAM_BANK,
+    VRAM_BANK + 0x00: PUSH_R4_LR,
+    VRAM_BANK + 0x04: 0xE3500000,  # cmp r0, #0
+    VRAM_BANK + 0x08: 0x159F0004,  # ldrne r0, [pc, #4] -> +0x14
+    VRAM_BANK + 0x0C: 0x03A0041F,  # moveq r0, #0x1F000000
+    VRAM_BANK + 0x10: POP_R4_PC,
+    VRAM_BANK + 0x14: 0x1F180000,
+    DATA + 0x24: RANGE_CHECK,
+    RANGE_CHECK + 0x00: PUSH_R4_LR,
+    RANGE_CHECK + 0x04: 0xE280C4E1,  # add ip, r0, #0xe1000000
+    RANGE_CHECK + 0x08: 0xE35C0606,  # cmp ip, #0x600000
+    RANGE_CHECK + 0x0C: 0xE3510414,  # cmp r1, #0x14000000
+    RANGE_CHECK + 0x10: 0xE351041C,  # cmp r1, #0x1c000000
+    RANGE_CHECK + 0x14: 0xE3520414,  # cmp r2, #0x14000000 (no upper bound)
+    RANGE_CHECK + 0x18: POP_R4_PC,
 }
 
 
@@ -142,9 +178,9 @@ def synthetic_layout() -> dict:
         return {"address": address, "pages": 1, "size": size}
 
     return {
-        "text": segment(TEXT, 0x240),
+        "text": segment(TEXT, 0x2A0),
         "rodata": segment(RODATA, 0x10),
-        "data": segment(DATA, 0x20),
+        "data": segment(DATA, 0x28),
         "bss_size": 0,
         "image_end": IMAGE_END,
     }
@@ -180,7 +216,23 @@ def test_patches_follow_lr_liveness(synthetic):
             PatchEntry(off(TAIL_SVC + 0x0C), PatchType.SVC_WRAPPER_B, 0x09),
             PatchEntry(off(LEAF_MRC), PatchType.TLS_SITE_B, 0),
             PatchEntry(off(CONTROL_MEMORY), PatchType.SVC_WRAPPER_B, 0x01),
-            PatchEntry(off(HEAP_INIT + 0x08), PatchType.HEAP_BASE_SITE, 0),
+            PatchEntry(off(HEAP_INIT + 0x08), PatchType.REGION_BASE_SITE, 0),
+            PatchEntry(off(IPC_CALL + 0x04), PatchType.TLS_INLINE_BL, 4),
+            PatchEntry(
+                off(VRAM_BANK + 0x0C), PatchType.REGION_BASE_SITE, 0, 0x0, Region.VRAM
+            ),
+            PatchEntry(
+                off(RANGE_CHECK + 0x04), PatchType.REGION_IMM_SITE, 1, 0xE, Region.VRAM
+            ),
+            PatchEntry(
+                off(RANGE_CHECK + 0x0C), PatchType.REGION_IMM_SITE, 2, 0xE, Region.LINEAR
+            ),
+            PatchEntry(
+                off(RANGE_CHECK + 0x10), PatchType.REGION_IMM_SITE, 2, 0xE, Region.LINEAR
+            ),
+            PatchEntry(
+                off(REGION_INIT + 0x4), PatchType.REGION_BASE_SITE, 1, arg1=Region.MAP
+            ),
         ]
     )
     problems = [
@@ -201,8 +253,26 @@ def test_relocations_skip_text_and_odd_values(synthetic):
             RelocEntry(off(DATA), RelocType.IMG_DELTA),
             RelocEntry(off(DATA + 0x10), RelocType.IMG_DELTA),
             RelocEntry(off(DATA + 0x14), RelocType.IMG_DELTA),
+            RelocEntry(off(DATA + 0x1C), RelocType.IMG_DELTA),
+            RelocEntry(off(DATA + 0x20), RelocType.IMG_DELTA),
+            RelocEntry(off(DATA + 0x24), RelocType.IMG_DELTA),
+            RelocEntry(
+                off(VRAM_BANK + 0x14), RelocType.REGION_BASE, 0x180000, Region.VRAM
+            ),
         ]
     )
+
+
+def test_values_into_text_literals_are_constants(synthetic):
+    _, _, found = synthetic
+    reasons = {p.addr: p.reason for p in found.pointers}
+    assert reasons[RODATA + 0x4] == "points into data inside .text"
+
+
+def test_ipc_header_literals_are_constants(synthetic):
+    _, _, found = synthetic
+    reasons = {p.addr: p.reason for p in found.pointers}
+    assert reasons[IPC_CALL + 0x18] == "IPC header stored to the TLS command buffer"
 
 
 def test_undecoded_scan_is_clean(synthetic):
@@ -238,8 +308,11 @@ def check_patched(image: bytes, image_end: int, patches: list[PatchEntry]):
         stub = trampoline_address(image_end, entry, patches)
         if entry.type == PatchType.TLS_SITE_B:
             check_site_stub(cs, site, stub, entry.arg0)
-        elif entry.type == PatchType.HEAP_BASE_SITE:
-            check_heap_stub(cs, site, stub, entry.arg0)
+        elif entry.type == PatchType.REGION_BASE_SITE:
+            check_region_stub(cs, site, stub, entry.arg0)
+        elif entry.type == PatchType.REGION_IMM_SITE:
+            word = int.from_bytes(image[entry.img_offset : entry.img_offset + 4], "little")
+            check_region_imm_stub(cs, site, stub, word, entry.arg0)
     changed = [i for i in range(len(image)) if image[i] != patched[i]]
     assert {i & ~3 for i in changed} <= {e.img_offset for e in patches}
 
@@ -257,8 +330,8 @@ def check_site_stub(cs: Cs, site: int, stub: int, rd: int):
     assert back.operands[0].imm == site + 4 and words[2] >> 28 == 0xE
 
 
-def check_heap_stub(cs: Cs, site: int, stub: int, rd: int):
-    words = heap_base_stub(site, stub, rd, 0x0BADF000)
+def check_region_stub(cs: Cs, site: int, stub: int, rd: int):
+    words = region_base_stub(site, stub, rd, 0x0BADF000)
     code = b"".join(w.to_bytes(4, "little") for w in words[:2])
     load, back = cs.disasm(code, stub)
     assert load.mnemonic == "ldr" and load.operands[0].reg == ARM_REG_R0 + rd
@@ -267,9 +340,45 @@ def check_heap_stub(cs: Cs, site: int, stub: int, rd: int):
     assert words[1] >> 28 == 0xE and words[2] == 0x0BADF000
 
 
-def test_heap_immediates(synthetic):
+def test_region_checks(synthetic):
     _, _, found = synthetic
-    assert found.heap_immediates == [(HEAP_INIT + 0x08, True), (FLAG_TEST + 0x4, False)]
+    assert found.region_checks == [
+        (RANGE_CHECK + 0x04, 0xE1000000, Region.VRAM, True),
+        (RANGE_CHECK + 0x0C, 0x14000000, Region.LINEAR, True),
+        (RANGE_CHECK + 0x10, 0x1C000000, Region.LINEAR, True),
+        (RANGE_CHECK + 0x14, 0x14000000, Region.LINEAR, False),
+    ]
+
+
+def test_region_imm_values():
+    host = 0x0DE4A000
+    # add ip, r0, #-0x1F000000 -> add ip, r0, #-host
+    assert region_imm_value(0xE280C4E1, 0x1F000000, 0x600000, host) == -host & 0xFFFFFFFF
+    # cmp r1, #0x1C000000 -> cmp r1, #host + 0x8000000
+    assert region_imm_value(0xE351041C, 0x14000000, 0x8000000, host) == host + 0x8000000
+
+
+def check_region_imm_stub(cs: Cs, site: int, stub: int, word: int, scratch: int):
+    words = region_imm_stub(site, stub, word, scratch, 0x0BADF000)
+    code = b"".join(w.to_bytes(4, "little") for w in words[:5])
+    push, load, op, pop, back = cs.disasm(code, stub)
+    assert (push.mnemonic, pop.mnemonic) in (("push", "pop"), ("stmdb", "ldm"))
+    assert push.writeback and pop.writeback
+    assert load.mnemonic == "ldr" and load.operands[1].mem.disp == 8
+    assert op.mnemonic == next(cs.disasm(word.to_bytes(4, "little"), site)).mnemonic
+    assert op.operands[-1].reg == ARM_REG_R0 + scratch
+    assert back.mnemonic == "b" and back.operands[0].imm == site + 4
+    assert words[5] == 0x0BADF000
+
+
+def test_region_immediates(synthetic):
+    _, _, found = synthetic
+    assert found.region_immediates == [
+        (HEAP_INIT + 0x08, 0x08000000, Region.APP_HEAP),
+        (FLAG_TEST + 0x4, 0x08000000, None),
+        (REGION_INIT + 0x4, 0x10000000, Region.MAP),
+        (VRAM_BANK + 0x0C, 0x1F000000, Region.VRAM),
+    ]
 
 
 def test_gate_synthetic(synthetic):

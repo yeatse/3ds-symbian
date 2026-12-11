@@ -30,7 +30,7 @@ bool SameName(const char* a, const char* b, uint32_t length) {
       return true;
     }
   }
-  return a[length] == 0;
+  return b[length] == 0;
 }
 
 void LogFirst(const Service* service, const uint32_t* cmd) {

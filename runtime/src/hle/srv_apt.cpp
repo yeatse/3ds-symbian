@@ -63,6 +63,16 @@ class Apt : public Service {
         cmd[0] = Header(0x43, 1, 0);
         cmd[1] = kResultSuccess;
         return;
+      case 0x004F:  // SetApplicationCpuTimeLimit(1, percent)
+        cpu_time_limit_ = cmd[2];
+        cmd[0] = Header(0x4F, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      case 0x0050:  // GetApplicationCpuTimeLimit(1)
+        cmd[0] = Header(0x50, 2, 0);
+        cmd[1] = kResultSuccess;
+        cmd[2] = cpu_time_limit_;
+        return;
       case 0x000D:    // ReceiveParameter(app id, size)
       case 0x000E: {  // GlanceParameter(app id, size)
         const uint32_t id = cmd[0] >> 16;
@@ -99,6 +109,7 @@ class Apt : public Service {
   KEvent* notification_;
   KEvent* parameter_;
   bool pending_wakeup_ = false;
+  uint32_t cpu_time_limit_ = 0;
 };
 
 }  // namespace

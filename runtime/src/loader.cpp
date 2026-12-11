@@ -25,7 +25,6 @@ _LIT(KConfigFile, "E:\\oot3d\\config.ini");
 constexpr uint32_t kSvcStubs = 0x0000;  // 16 bytes per SVC number < 0x80
 constexpr uint32_t kTlsStubs = 0x0800;  // 16 bytes per register r0-r12
 constexpr uint32_t kSiteStubs = 0x1000;
-constexpr uint32_t kOrigHeapBase = 0x08000000;
 constexpr uint32_t kWrappers = 0x4000;
 constexpr uint32_t kMaxSvc = 0x80;
 constexpr uint32_t kMaxWrapperWords = 24;
@@ -151,6 +150,23 @@ uint32_t EmitWrapper(uint32_t* cursor_offset, const PatchEntry& entry) {
   Fatal("wrapper does not end in BX LR", entry.img_offset);
 }
 
+// The immediate of a data-processing `word`, +-(region base + k), moved to
+// the host region.
+uint32_t RegionImmediate(uint32_t word, TInt region) {
+  const uint32_t rotate = ((word >> 8) & 0xF) * 2;
+  const uint32_t imm = word & 0xFF;
+  const uint32_t value = rotate ? (imm >> rotate) | (imm << (32 - rotate)) : imm;
+  const uint32_t base = kRegionOrigBase[region];
+  const uint32_t delta = RegionBase(region) - base;
+  if (value - base <= kRegionOrigSize[region]) {
+    return value + delta;
+  }
+  if (0u - value - base <= kRegionOrigSize[region]) {
+    return value - delta;
+  }
+  Fatal("immediate is not a region bound", value);
+}
+
 void CheckSite(const PatchEntry& entry) {
   const uint32_t word = *Word(kOrigImageBase + entry.img_offset);
   const uint32_t cond = word >> 28;
@@ -169,15 +185,33 @@ void CheckSite(const PatchEntry& entry) {
         Fatal("MRC patch does not match code.bin", entry.img_offset);
       }
       return;
-    case PATCH_HEAP_BASE_SITE: {
+    case PATCH_REGION_BASE_SITE: {
       const uint32_t rotate = ((word >> 8) & 0xF) * 2;
       const uint32_t imm = word & 0xFF;
       const uint32_t value =
           rotate ? (imm >> rotate) | (imm << (32 - rotate)) : imm;
-      if ((word & 0x0FFF0000) != 0x03A00000 || value != kOrigHeapBase ||
+      if (entry.arg1 >= REGION_COUNT ||
+          (word & 0x0FFF0000) != 0x03A00000 ||
+          value != kRegionOrigBase[entry.arg1] ||
           ((word >> 12) & 0xF) != entry.arg0 || cond != entry.cond) {
-        Fatal("heap base patch does not match code.bin", entry.img_offset);
+        Fatal("region base patch does not match code.bin", entry.img_offset);
       }
+      return;
+    }
+    case PATCH_REGION_IMM_SITE: {
+      const uint32_t op = (word >> 21) & 0xF;
+      const uint32_t rd = (word >> 12) & 0xF;
+      const uint32_t rn = (word >> 16) & 0xF;
+      const bool compare = op == 10 || op == 11;  // CMP, CMN
+      if (entry.arg1 >= REGION_COUNT || !kRegionOrigSize[entry.arg1] ||
+          (word & 0x0E000000) != 0x02000000 ||
+          !(op == 2 || op == 4 || compare) || rn == 15 ||
+          (!compare && rd == 15) || entry.arg0 > 12 || entry.arg0 == rn ||
+          (!compare && entry.arg0 == rd) || cond != entry.cond) {
+        Fatal("region immediate patch does not match code.bin",
+              entry.img_offset);
+      }
+      RegionImmediate(word, entry.arg1);  // stops unless a region bound
       return;
     }
     case PATCH_SVC_WRAPPER_B:
@@ -261,8 +295,11 @@ TInt ApplyRelocations(RFile& file, TInt count, const PatchEntry* patches,
         case REL_SHARED_PAGE:
           *word = reinterpret_cast<uint32_t>(gSharedPage) + r.addend;
           break;
-        case REL_APP_HEAP_BASE:
-          *word = HeapBase() + r.addend;
+        case REL_REGION_BASE:
+          if (r.region >= REGION_COUNT) {
+            Fatal("relocation to an unknown region", r.img_offset);
+          }
+          *word = RegionBase(r.region) + r.addend;
           break;
         default:
           Fatal("unsupported relocation type", r.type);
@@ -322,14 +359,32 @@ void ApplyPatches(const PatchEntry* entries, TInt count) {
         }
         break;
       }
-      case PATCH_HEAP_BASE_SITE: {
+      case PATCH_REGION_BASE_SITE: {
         uint32_t* stub = reinterpret_cast<uint32_t*>(Tramp(site_offset));
         stub[0] = 0xE59F0000 | e.arg0 << 12;  // ldr rd, [pc] -> stub[2]
         stub[1] = Branch(reinterpret_cast<uint32_t>(&stub[1]), site + 4,
                          false, 0xE);
-        stub[2] = HeapBase();
+        stub[2] = RegionBase(e.arg1);
         word = Branch(site, reinterpret_cast<uint32_t>(stub), false, e.cond);
         site_offset += 16;
+        if (site_offset > kWrappers) {
+          Fatal("too many per-site stubs", site_offset);
+        }
+        break;
+      }
+      case PATCH_REGION_IMM_SITE: {
+        const uint32_t original = *Word(orig);
+        const uint32_t scratch = e.arg0;
+        uint32_t* stub = reinterpret_cast<uint32_t*>(Tramp(site_offset));
+        stub[0] = 0xE92D0000 | 1u << scratch;            // push {scratch}
+        stub[1] = 0xE59F0008 | scratch << 12;            // ldr scratch, stub[5]
+        stub[2] = 0xE0000000 | (original & 0x0DFFF000) | scratch;
+        stub[3] = 0xE8BD0000 | 1u << scratch;            // pop {scratch}
+        stub[4] = Branch(reinterpret_cast<uint32_t>(&stub[4]), site + 4,
+                         false, 0xE);
+        stub[5] = RegionImmediate(original, e.arg1);
+        word = Branch(site, reinterpret_cast<uint32_t>(stub), false, e.cond);
+        site_offset += 32;
         if (site_offset > kWrappers) {
           Fatal("too many per-site stubs", site_offset);
         }

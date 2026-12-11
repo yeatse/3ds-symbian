@@ -10,6 +10,7 @@
 #include "hle/ipc.h"
 #include "hle/kernel.h"
 #include "hle/memory.h"
+#include "patch_format.h"
 #include "runtime.h"
 #include "stack_tls.h"
 
@@ -38,12 +39,19 @@ void Dump(const SvcFrame& f) {
                  f.r[12], f.lr, HostToOrig(f.lr), CurrentSlotBase());
 }
 
-// svcGetSystemTick: 268,111,856 Hz ARM11 ticks in r0:r1.
-void GetSystemTick(SvcFrame& f) {
+}  // namespace
+
+uint64_t SystemTicks() {
   TTime now;
   now.UniversalTime();
   const TUint64 us = static_cast<TUint64>(now.Int64());
-  const TUint64 ticks = us * 268 + us * 111856 / 1000000;
+  return us * 268 + us * 111856 / 1000000;
+}
+
+namespace {
+
+void GetSystemTick(SvcFrame& f) {
+  const uint64_t ticks = SystemTicks();
   f.r[0] = static_cast<uint32_t>(ticks);
   f.r[1] = static_cast<uint32_t>(ticks >> 32);
 }
@@ -245,7 +253,36 @@ void ResourceLimitValues(SvcFrame& f) {
   f.r[0] = kResultSuccess;
 }
 
+// MapMemoryBlock(handle, addr, my perm, other perm). The guest picks addr
+// from its region allocator, whose base the loader moved into a window.
+void MapMemoryBlock(SvcFrame& f) {
+  KMemoryBlock* block = Get<KMemoryBlock>(f.r[0], KType::kMemoryBlock);
+  if (!block) {
+    f.r[0] = kInvalidHandle;
+    return;
+  }
+  auto* addr = reinterpret_cast<uint8_t*>(f.r[1]);
+  RDebug::Printf("OOT3D MapMemoryBlock handle=0x%x addr=0x%08x size=0x%x",
+                 f.r[0], f.r[1], block->size);
+  if (block->host && block->host != addr) {
+    Fatal("memory block mapped at a second address", f.r[1]);
+  }
+  if (!block->host) {
+    CommitWindow(f.r[1], (block->size + 0xFFF) & ~0xFFFu);
+    block->host = addr;
+  }
+  f.r[0] = kResultSuccess;
+}
+
 TInt gTraceLeft = 0;
+
+// The most recent SVCs, printed by DumpThreads().
+struct RecentSvc {
+  uint32_t thread, number, r[4], lr;
+};
+constexpr TInt kRecent = 256;
+RecentSvc gRecent[kRecent];
+TInt gRecentNext = 0;
 
 void Trace(uint32_t number, const SvcFrame& f) {
   --gTraceLeft;
@@ -257,8 +294,18 @@ void Trace(uint32_t number, const SvcFrame& f) {
 }
 
 void Dispatch(uint32_t number, SvcFrame& f) {
-  if (gTraceLeft > 0 && number != 0x28) {
-    Trace(number, f);
+  if (number != 0x28) {
+    if (gTraceLeft > 0) {
+      Trace(number, f);
+    }
+    if (KThread* self = CurrentThread()) {
+      RecentSvc& recent = gRecent[gRecentNext++ % kRecent];
+      recent = {self->id, number, {f.r[0], f.r[1], f.r[2], f.r[3]}, f.lr};
+      self->last_svc = number;
+      Mem::Copy(self->last_args, f.r, sizeof self->last_args);
+      self->last_lr = f.lr;
+      self->last_sp = reinterpret_cast<uint32_t>(&f + 1);
+    }
   }
   switch (number) {
     case 0x01:
@@ -306,6 +353,14 @@ void Dispatch(uint32_t number, SvcFrame& f) {
       f.r[0] = kResultSuccess;
       return;
     }
+    case 0x1F:
+      MapMemoryBlock(f);
+      return;
+    case 0x20:  // UnmapMemoryBlock: blocks stay where they are
+      f.r[0] = Get<KMemoryBlock>(f.r[0], KType::kMemoryBlock)
+                   ? kResultSuccess
+                   : kInvalidHandle;
+      return;
     case 0x21:
       Created(f, new KObject(KType::kArbiter));
       return;
@@ -359,6 +414,38 @@ void Dispatch(uint32_t number, SvcFrame& f) {
 
 void SetSvcTrace(int count) { gTraceLeft = count; }
 
+void DumpThreads() {
+  const TInt start = gRecentNext > kRecent ? gRecentNext - kRecent : 0;
+  for (TInt i = start; i < gRecentNext; ++i) {
+    const RecentSvc& r = gRecent[i % kRecent];
+    RDebug::Printf("OOT3D recent t=%u n=0x%02x r0=0x%x r1=0x%x r2=0x%x r3=0x%x lr=0x%08x",
+                   r.thread, r.number, r.r[0], r.r[1], r.r[2], r.r[3],
+                   HostToOrig(r.lr));
+  }
+  for (const KThread* t : AllThreads()) {
+    if (!t || t->exited_) {
+      continue;
+    }
+    RDebug::Printf(
+        "OOT3D thread %u prio=0x%x last svc=0x%02x r0=0x%x r1=0x%x r2=0x%x "
+        "r3=0x%x lr=0x%08x (orig 0x%08x)",
+        t->id, t->priority, t->last_svc, t->last_args[0], t->last_args[1],
+        t->last_args[2], t->last_args[3], t->last_lr, HostToOrig(t->last_lr));
+    // Stack words that look like return addresses into the image.
+    const auto* stack = reinterpret_cast<const uint32_t*>(t->last_sp);
+    TBuf8<160> chain;
+    for (TInt i = 0, found = 0; i < 128 && found < 10 && t->last_sp; ++i) {
+      const uint32_t orig = HostToOrig(stack[i]);
+      if (orig >= kOrigImageBase && orig < gImage.orig_end && (orig & 3) == 0) {
+        chain.AppendFormat(_L8(" %x"), orig);
+        ++found;
+      }
+    }
+    chain.Append('\0');
+    RDebug::Printf("OOT3D   stack:%s", chain.Ptr());
+  }
+}
+
 void Fatal(const char* what, uint32_t detail) {
   RDebug::Printf("OOT3D FATAL %s detail=0x%08x", what, detail);
   if (gCurrentFrame) {
@@ -390,8 +477,8 @@ void Fatal(const char* what, uint32_t detail) {
 
 extern "C" void oot3d_svc_dispatch(std::uint32_t number,
                                    oot3d::SvcFrame* frame) {
-  oot3d::gCurrentFrame = frame;
   oot3d::Lock();
+  oot3d::gCurrentFrame = frame;
   oot3d::Dispatch(number, *frame);
   oot3d::Unlock();
 }

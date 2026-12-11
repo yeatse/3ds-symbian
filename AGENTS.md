@@ -65,6 +65,8 @@ scripts/eka2l1_restart.sh OOT3D_TRAP_ENABLE=1  # 带环境变量重启模拟器
 验收时要看截图，并在日志里扫一遍 panic、access violation 和 `MISSED_RELOC`。
 新启动的应用要等大约 20 秒画面才稳定。脚本只摘出 `OOT3D`、`MISSED_`、panic 和 access violation
 几类行，模拟器自己的错误（比如内核报的互斥量错误）要直接看 `emulator.log`。
+运行目录里的 `emulator.log` 可能没刷完，看起来像卡死；以常驻日志 `/.local/share/EKA2L1/EKA2L1.log` 里最后一次 `OOT3D runtime start` 之后的内容为准。
+`OOT3D_LINES` 是先 `head` 截断再过滤，行数不够也会看起来像卡死。IPC 日志每个（服务, 命令）只打第一次。
 
 服务器只有 1 核 2GB 内存。EKA2L1 增量编译几个文件可以接受，全量重编要很久，尽量避免。
 不要在服务器上同时跑多个重编译任务。

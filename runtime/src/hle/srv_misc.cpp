@@ -95,11 +95,19 @@ class ResultOnly : public Service {
 
 Service* NewAptService();
 Service* NewFsService();
+Service* NewGspService();
+Service* NewDspService();
+Service* NewCfgService();
+Service* NewHidService();
 
 void RegisterServices() {
   RegisterService(new Srv);
   RegisterService(NewAptService());
   RegisterService(NewFsService());
+  RegisterService(NewGspService());
+  RegisterService(NewDspService());
+  RegisterService(NewCfgService());
+  RegisterService(NewHidService());
   // Enter/LeaveExclusiveState, Suspend/ResumeDaemons, Suspend/ResumeScheduler,
   // OverrideDefaultDaemons.
   RegisterService(new ResultOnly("ndm:u", {0x1, 0x2, 0x6, 0x7, 0x8, 0x9, 0x14}));

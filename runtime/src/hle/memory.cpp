@@ -7,6 +7,7 @@
 #include <e32debug.h>
 
 #include "hle/kernel.h"
+#include "patch_format.h"
 #include "runtime.h"
 
 namespace oot3d {
@@ -15,10 +16,15 @@ namespace {
 
 constexpr uint32_t kHeapBase = 0x08000000;  // original application heap
 constexpr TInt kHeapMax = 128 << 20;
-constexpr TInt kLinearMax = 96 << 20;
+constexpr TInt kLinearMax = 128 << 20;  // the whole 3DS linear range
 constexpr uint32_t kPage = 0x1000;
+// Reservations for the SDK address regions whose base the loader patches;
+// pages are committed when a memory block is mapped there. VRAM is committed
+// whole.
+constexpr TInt kWindowSize[REGION_COUNT] = {0, 0x04000000, 0x02000000,
+                                            0x00600000, 0};
 
-struct Region {
+struct Arena {
   RChunk chunk;
   TInt max = 0;
 
@@ -32,8 +38,9 @@ struct Region {
   TInt Size() { return chunk.Size(); }
 };
 
-Region gHeap;
-Region gLinear;
+Arena gHeap;
+Arena gLinear;
+RChunk gWindow[REGION_COUNT];
 
 enum MemOp : uint32_t {
   kOpFree = 1,
@@ -42,7 +49,7 @@ enum MemOp : uint32_t {
   kOpLinear = 0x10000,
 };
 
-uint32_t Grow(Region& region, uint32_t offset, uint32_t size, uint32_t* out) {
+uint32_t Grow(Arena& region, uint32_t offset, uint32_t size, uint32_t* out) {
   const TInt end = static_cast<TInt>(offset + size);
   if (offset != static_cast<uint32_t>(region.Size()) || end > region.max) {
     return 0xE0E01BF5;  // invalid address
@@ -63,11 +70,54 @@ void InitMemory() {
       gLinear.Init(kLinearMax) != KErrNone) {
     Fatal("reserve heap chunks", 0);
   }
+  for (TInt i = 0; i < REGION_COUNT; ++i) {
+    if (kWindowSize[i] &&
+        gWindow[i].CreateDisconnectedLocal(0, 0, kWindowSize[i]) != KErrNone) {
+      Fatal("reserve region window", i);
+    }
+  }
+  CommitWindow(RegionBase(REGION_VRAM), kWindowSize[REGION_VRAM]);
+}
+
+uint32_t RegionBase(TInt region) {
+  if (region == REGION_APP_HEAP) {
+    return gHeap.Base();
+  }
+  if (region == REGION_LINEAR) {
+    return gLinear.Base();
+  }
+  if (region < 0 || region >= REGION_COUNT) {
+    Fatal("unknown region", region);
+  }
+  return reinterpret_cast<uint32_t>(gWindow[region].Base());
+}
+
+void CommitWindow(uint32_t addr, uint32_t size) {
+  for (TInt i = 0; i < REGION_COUNT; ++i) {
+    if (!kWindowSize[i]) {
+      continue;
+    }
+    const uint32_t base = reinterpret_cast<uint32_t>(gWindow[i].Base());
+    if (addr < base || addr - base >= static_cast<uint32_t>(kWindowSize[i])) {
+      continue;
+    }
+    const uint32_t offset = addr - base;
+    if (offset % kPage || size % kPage || size > kWindowSize[i] - offset) {
+      Fatal("unaligned window commit", addr);
+    }
+    const TInt err = gWindow[i].Commit(offset, size);
+    if (err != KErrNone) {
+      RDebug::Printf("OOT3D window commit addr=0x%08x size=0x%x err=%d", addr,
+                     size, err);
+      Fatal("window commit", addr);
+    }
+    Mem::FillZ(reinterpret_cast<TAny*>(addr), size);
+    return;
+  }
+  Fatal("address outside every region window", addr);
 }
 
 uint32_t LinearBase() { return gLinear.Base(); }
-
-uint32_t HeapBase() { return gHeap.Base(); }
 
 uint32_t CommittedMemory() {
   return static_cast<uint32_t>(gHeap.Size() + gLinear.Size());

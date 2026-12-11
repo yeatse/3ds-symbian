@@ -149,20 +149,32 @@ def render(layout: dict, image_end: int, dis: Disassembly, f: Findings) -> str:
     if len(notable) > MAX_LISTED:
         w(f"    ... {len(notable) - MAX_LISTED} more")
     w(
-        f"  0x08000000 literals: {len(f.heap_literals)}, relocated as APP_HEAP_BASE: "
+        f"  0x08000000 literals: {len(f.heap_literals)}, relocated as REGION_BASE APP_HEAP: "
         f"{sum(1 for _, e in f.heap_literals if e)}"
     )
     for addr, emitted in f.heap_literals:
         w(
-            f"    {addr:#010x} {'APP_HEAP_BASE' if emitted else 'left alone (not near a ControlMemory call)'}"
+            f"    {addr:#010x} {'REGION_BASE APP_HEAP' if emitted else 'left alone (not near a ControlMemory call)'}"
         )
+    w(f"  VRAM bank literals, relocated as REGION_BASE VRAM: {len(f.vram_literals)}")
+    for e in f.vram_literals:
+        w(f"    {e.img_offset + ORIG_IMAGE_BASE:#010x} VRAM + {e.addend:#x}")
     w(
-        f"  MOV Rd, #0x08000000: {len(f.heap_immediates)}, patched as HEAP_BASE_SITE: "
-        f"{sum(1 for _, p in f.heap_immediates if p)}"
+        f"  MOV Rd, #region base: {len(f.region_immediates)}, patched as REGION_BASE_SITE: "
+        f"{sum(1 for *_, r in f.region_immediates if r is not None)}"
     )
-    for addr, patched in f.heap_immediates:
-        if patched:
-            w(f"    {addr:#010x} HEAP_BASE_SITE")
+    for addr, value, region in f.region_immediates:
+        if region is not None:
+            w(f"    {addr:#010x} {value:#010x} REGION_BASE_SITE {region.name}")
+    w(
+        f"  fixed-region range checks: {len(f.region_checks)}, patched as REGION_IMM_SITE: "
+        f"{sum(1 for *_, hit in f.region_checks if hit)}"
+    )
+    for addr, value, region, hit in f.region_checks:
+        w(
+            f"    {addr:#010x} #{value:#010x} {region.name} "
+            f"{'REGION_IMM_SITE' if hit else 'left alone (not a recognised range check)'}"
+        )
     w(f"  functions that never return: {len(f.noreturn)}")
     w(
         f"  MOV Rd, #imm with an in-image value (informational, not relocated): {len(f.synthesized)}"

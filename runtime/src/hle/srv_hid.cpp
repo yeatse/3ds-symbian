@@ -1,0 +1,147 @@
+// hid:USER as an M2 shell: the shared memory carries pad and touch samples at
+// the 3DS rate with nothing pressed. Accelerometer and gyroscope are enabled
+// on request but never sampled.
+
+#include "hle/ipc.h"
+#include "runtime.h"
+
+namespace oot3d {
+
+namespace {
+
+constexpr uint32_t kSharedSize = 0x1000;
+constexpr TInt kPadUs = 4273;  // 268,111,856 / 234 ticks
+constexpr uint32_t kEntries = 8;
+
+// Shared memory layout (3dbrew "HID Shared Memory").
+constexpr uint32_t kPad = 0x00;
+constexpr uint32_t kPadEntries = kPad + 0x28;  // 0x10 bytes each
+constexpr uint32_t kTouch = 0xA8;
+constexpr uint32_t kTouchEntries = kTouch + 0x20;  // 8 bytes each
+
+enum Event { kPadOrTouch1, kPadOrTouch2, kAccelerometer, kGyroscope,
+             kDebugPad, kEventCount };
+
+class Hid : public Service {
+ public:
+  Hid() : Service("hid:USER") {}
+
+  void Handle(uint32_t* cmd) override {
+    const uint32_t id = cmd[0] >> 16;
+    switch (id) {
+      case 0x000A:  // GetIPCHandles
+        Start();
+        cmd[0] = Header(0xA, 1, 7);
+        cmd[1] = kResultSuccess;
+        cmd[2] = kEventCount << 26;  // copy kEventCount + 1 handles
+        cmd[3] = CreateHandle(block_);
+        for (int i = 0; i < kEventCount; ++i) {
+          cmd[4 + i] = CreateHandle(events_[i]);
+        }
+        return;
+      case 0x0011:  // EnableAccelerometer
+      case 0x0012:  // DisableAccelerometer
+      case 0x0013:  // EnableGyroscopeLow
+      case 0x0014:  // DisableGyroscopeLow
+        cmd[0] = Header(id, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      case 0x0015: {  // GetGyroscopeLowRawToDpsCoefficient
+        const float coefficient = 14.375f;
+        cmd[0] = Header(0x15, 2, 0);
+        cmd[1] = kResultSuccess;
+        Mem::Copy(&cmd[2], &coefficient, sizeof coefficient);
+        return;
+      }
+      case 0x0016:  // GetGyroscopeLowCalibrateParam: zero offsets, unit scale
+        cmd[0] = Header(0x16, 6, 0);
+        cmd[1] = kResultSuccess;
+        for (int axis = 0; axis < 3; ++axis) {
+          // {s16 zero, s16 positive, s16 negative} per axis
+          reinterpret_cast<int16_t*>(&cmd[2])[axis * 3 + 0] = 0;
+          reinterpret_cast<int16_t*>(&cmd[2])[axis * 3 + 1] = 6700;
+          reinterpret_cast<int16_t*>(&cmd[2])[axis * 3 + 2] = -6700;
+        }
+        return;
+      case 0x0017:  // GetSoundVolume
+        cmd[0] = Header(0x17, 2, 0);
+        cmd[1] = kResultSuccess;
+        cmd[2] = 0x3F;
+        return;
+      default:
+        Unknown(cmd);
+    }
+  }
+
+ private:
+  void Start() {
+    if (block_) {
+      return;
+    }
+    block_ = new KMemoryBlock(kSharedSize);
+    block_->AddRef();
+    for (auto& event : events_) {
+      event = new KEvent(KEvent::kOneShot);
+      event->AddRef();
+    }
+    _LIT(KName, "hid-pad");
+    RThread thread;
+    if (thread.Create(KName, PadThread, 0x2000, nullptr, this) != KErrNone) {
+      Fatal("HID pad thread", 0);
+    }
+    thread.SetPriority(EPriorityMore);
+    thread.Resume();
+    thread.Close();
+  }
+
+  // Called with the kernel lock held; the block may not be mapped yet.
+  void Sample() {
+    uint8_t* mem = block_->host;
+    if (!mem) {
+      return;
+    }
+    const uint64_t ticks = SystemTicks();
+    pad_index_ = (pad_index_ + 1) % kEntries;
+    Mem::FillZ(mem + kPadEntries + 0x10 * pad_index_, 0x10);
+    Write32(mem + kPad + 0x10, pad_index_);
+    if (pad_index_ == 0) {
+      StampReset(mem + kPad, ticks);
+    }
+    Mem::FillZ(mem + kTouchEntries + 8 * pad_index_, 8);
+    Write32(mem + kTouch + 0x10, pad_index_);
+    if (pad_index_ == 0) {
+      StampReset(mem + kTouch, ticks);
+    }
+    events_[kPadOrTouch1]->Signal();
+    events_[kPadOrTouch2]->Signal();
+  }
+
+  static void Write32(uint8_t* at, uint32_t value) {
+    Mem::Copy(at, &value, sizeof value);
+  }
+
+  static void StampReset(uint8_t* section, uint64_t ticks) {
+    Mem::Copy(section + 8, section, 8);
+    Mem::Copy(section, &ticks, 8);
+  }
+
+  static TInt PadThread(TAny* self) {
+    auto* hid = static_cast<Hid*>(self);
+    for (;;) {
+      User::AfterHighRes(kPadUs);
+      Lock();
+      hid->Sample();
+      Unlock();
+    }
+  }
+
+  KMemoryBlock* block_ = nullptr;
+  KEvent* events_[kEventCount] = {};
+  uint32_t pad_index_ = kEntries - 1;
+};
+
+}  // namespace
+
+Service* NewHidService() { return new Hid; }
+
+}  // namespace oot3d

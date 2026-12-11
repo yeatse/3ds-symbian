@@ -7,7 +7,7 @@
 | 环境搭建 | 完成 | 见下方日志 2026-12-11 |
 | M0 工具链与 EKA2L1 陷阱基座 | 完成 | 见下方日志 2026-12-11 M0、M0 GDB |
 | M1 离线分析器 | 完成 | 见下方日志 2026-12-11 M1 |
-| M2 加载器 + 最小 HLE，跑到首帧提交 | **进行中** | — |
+| M2 加载器 + 最小 HLE，跑到首帧提交 | 完成 | 见下方日志 2026-12-11 M2 门禁 |
 | M3 PICA200 → GLES2 与输入 | 未开始 | — |
 | M4 音频、存档、全流程回归 | 未开始 | — |
 | M5 真机诊断与发布打包 | 未开始 | — |
@@ -35,12 +35,12 @@ SPEC M0 按 D2、D6 修订后的内容：
 
 1. [x] `loader.cpp`、`trampolines.S`、`stack_tls.cpp`：镜像和跳板区放进一个 `CreateLocalCode`
    chunk，主线程切到 256KB 对齐的槽位栈。
-2. [ ] 核心 SVC：内存、线程、mutex/semaphore/event/timer、`WaitSynchronization1/N`、
+2. [x] 核心 SVC：内存、线程、mutex/semaphore/event/timer、`WaitSynchronization1/N`、
    `ArbitrateAddress`、`SendSyncRequest`。已实现启动用到的部分，其余遇到再补，未实现的一律报错退出。
-3. [ ] 服务：`srv:`、`fs:USER`（只读 SelfNCCH RomFS）、`APT:U`、`ndm:u` 已有；下一步 `gsp::Gpu`，
-   之后 `cfg:u`、`hid`、`dsp::DSP`。
-4. [ ] 陷阱循环：`dummy_pad_mb` 取 0、4、12 各跑一遍，`MISSED_RELOC` 为 0。
-5. [ ] 门禁：稳定的 `gsp::Gpu` 帧提交循环（≥60 帧）。
+3. [x] 服务：`srv:`、`fs:USER`（SelfNCCH RomFS + SaveData）、`APT:U`、`ndm:u`、`gsp::Gpu`、`cfg:u`、
+   `hid:USER`、`dsp::DSP`。
+4. [x] 陷阱循环：`dummy_pad_mb` 取 0、4、12 各跑一遍，`MISSED_RELOC` 为 0。
+5. [x] 门禁：稳定的 `gsp::Gpu` 帧提交循环（≥60 帧）。
 
 ## 日志
 
@@ -173,3 +173,47 @@ SPEC M0 按 D2、D6 修订后的内容：
   （GetLockHandle、Initialize、Enable、Glance/ReceiveParameter、NotifyToWait、AppletUtility 7）
   都通过，停在 `srv: GetServiceHandle gsp::Gpu`。
 - `pytest tests` 19 项通过。
+
+### 2026-12-11 M2 续：服务和区域
+
+- `ipc_router.cpp` 的 `SameName` 比较错了一侧的结尾，`gsp::Gpu` 这类名字会和前缀相同的服务混淆。
+- 新服务：
+  - `gsp::Gpu`：共享内存、中断转发队列（PDC 中断按 Azahar 语义：计数 ≥ 0x20 后只加
+    `missed_PDC0/1`，头部 byte 3 bit 0 表示忽略 PDC，队列满置错误字节）、命令队列（CAS 出队）、
+    `gsp-gpu` 宿主线程延迟 500µs 发完成中断、VBlank 线程按帧缓冲更新标志计帧。
+    每 300 个 VBlank 打一行 `OOT3D gsp vblanks= frames= command_lists=`；帧数第一次停涨时
+    看门狗打印全部线程最近的 SVC、栈上落在镜像里的返回地址和 GSP 最近 16 条命令。
+  - `cfg:u`、`dsp::DSP`（DSP RAM 布局按 Azahar，音频目前未启动）、`hid:USER`（GetIPCHandles、
+    陀螺仪/加速度计开关和参数，宿主线程每 4273µs 写空的按键和触摸条目）。
+  - `APT:U` 补 0x43、0x4B、0x4F/0x50（CPU 时间限制）。
+  - `fs:USER` SaveData（归档 4），落在 `E:\oot3d\save\`：未格式化时 OpenArchive 返回
+    NotFormatted，FormatSaveData（0x080F/0x084C）建目录，支持 CreateFile/DeleteFile/CreateDirectory，
+    OpenFile 返回独立会话，支持 Read/Write/GetSize/SetSize/Flush/Close。
+- 分析器：
+  - IPC 头字面量：`ldr Rd, =lit` 之后 `str Rd, [Rn, #0x80]`、Rn 来自 TLS 的 `mrc`，算常量（35 个）。
+    APT 的 `0x004F0080` 曾被当指针重定位。
+  - PC 相对偏移的窗口从 8 条放宽到 16 条：`0x002D04D0` 的 sin/cos 表偏移隔 10 条才 `add pc`，
+    被重定位后在 `0x002D0408` 访问违例。
+  - 区域相关的规则见 D11–D13。
+- 补丁格式 v4–v6（D11–D13）：MAP/AUX 窗口、VRAM 区域和 `REL_REGION_BASE`、LINEAR 区域和
+  `REGION_IMM_SITE`。修 VRAM 之前，CPU 在 `0x00141068` 读帧缓冲 `0x1F548314` 访问违例。
+- 帧循环在第 84 帧左右停住：nngx 状态显示当前命令列表里 3 个 DMA 已发出、0 个完成。GX RequestDma
+  的 VRAM 区间判断跳过了重定位后的目标地址，见 D13。PDC 语义、CAS 出队、延迟完成这几项是排查时
+  一起做的，单独都不能解决。
+
+### 2026-12-11 M2 门禁
+
+每次运行前删掉 `E:\oot3d\save\`，`dummy_pad_mb` 写进 `config.ini`，跑完删掉 `config.ini`。
+
+| `dummy_pad_mb` | 时长 | vblanks | frames | MISSED_RELOC / 访问违例 / panic |
+| --- | --- | --- | --- | --- |
+| 0 | 90s | 3900 | 1801（command lists 9013） | 0 |
+| 4 | 60s | 3900 | 1918 | 0 |
+| 12 | 60s | 4500 | 2217 | 0 |
+
+- 服务器上约 25 帧/秒。启动经过 APT 握手、GSP、DSP、cfg、hid、ndm、SaveData 格式化和
+  `system.dat`（34 字节）的创建、写入、读回、DMA 写入 VRAM 窗口，进入稳定帧循环。
+- 分析器输出：重定位 `IMG_DELTA` 34,280、`SHARED_CONFIG` 2、`SHARED_PAGE` 7、`REGION_BASE` 5
+  （都是 VRAM），共 34,294；补丁 406 个，其中 `REGION_BASE_SITE` 4、`REGION_IMM_SITE` 11。
+- `pytest tests` 26 项通过。
+- 下一步 M3：PICA200 命令翻译到 GLES2，GPU 地址按 D13 换算。

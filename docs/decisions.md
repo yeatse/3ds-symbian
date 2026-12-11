@@ -82,6 +82,8 @@
 
 ## D10 补丁格式 v3：新增 `PATCH_HEAP_BASE_SITE`（2026-12-11，用户确认）
 
+> v4 起改名为 `PATCH_REGION_BASE_SITE`，见 D11；`REL_APP_HEAP_BASE` 在 v5 并入 `REL_REGION_BASE`，见 D12。
+
 - M2 实测：启动代码 `0x00100250` 用 `mov r0, #0x8000000` 把应用堆基址交给分配器初始化，
   不读 ControlMemory 的出参；堆增长时按 `0x08000000 + 偏移` 算 ControlMemory 的地址参数。
   runtime 的 ControlMemory 按偏移处理地址参数，所以只剩这一条立即数要改。不改的话分配器
@@ -93,3 +95,44 @@
 - 分析器规则：ARM 的 `mov Rd, #0x08000000`，前后 0x40 字节内、同一函数里有对"堆相关函数"的调用
   （ControlMemory 包装函数，以及直接调用它们的函数）。本版本 4 处这样的立即数里只有这一处命中，
   另外 3 处是条件执行的位标志。报告列出命中的站点，合成测试同时覆盖命中和不命中两种情况。
+
+## D11 补丁格式 v4：`PATCH_REGION_BASE_SITE`（2026-12-11，用户确认）
+
+- 除了应用堆，启动代码还用立即数指定另外两段固定地址的内存：`0x10000000`（64MB，下称 MAP）和
+  `0x0E000000`（32MB，下称 AUX），用 ControlMemory 在里面按需提交。
+- `PATCH_HEAP_BASE_SITE = 6` 改名为 `PATCH_REGION_BASE_SITE`，编号和桩不变，`arg1` 是区域：
+  0 APP_HEAP、1 MAP、2 AUX。`FORMAT_VERSION` 升到 4。
+- runtime 给 MAP、AUX 各建一个 disconnected chunk 当窗口，ControlMemory 落在窗口里的地址按
+  页提交。区域原地址和大小在 `patch_format.h` / `tools/patch_format.py` 里各有一份，门禁测试比对。
+
+## D12 补丁格式 v5：`REL_REGION_BASE`，新增 VRAM 区域（2026-12-11，用户确认）
+
+- 游戏的 CPU 代码直接读写 VRAM（`0x1F000000`，6MB），比如读帧缓冲。原样保留这些地址会在宿主上
+  访问违例。
+- RelocType 4 `REL_APP_HEAP_BASE` 改为 `REL_REGION_BASE`：`RelocEntry` 多一个 `region` 字节
+  （偏移 9），结果是 `RegionBase(region) + addend`。区域新增 3 VRAM。`FORMAT_VERSION` 升到 5。
+- runtime 在 InitMemory 时把 VRAM 窗口整段提交。
+- 分析器规则：字面量池里落在 `[0x1F000000, 0x1F600000)` 且低 16 位为 0 或 0xFFFF 的字算 VRAM
+  bank 地址，生成 `REL_REGION_BASE` VRAM（本版本 5 个）；`mov Rd, #0x1F000000`（任意条件）生成
+  `REGION_BASE_SITE` VRAM（1 处，`0x00276F18`）。
+
+## D13 补丁格式 v6：`PATCH_REGION_IMM_SITE`，新增 LINEAR 区域（2026-12-11，用户确认）
+
+- M2 帧循环在第 84 帧左右停住。原因是 GX RequestDma 用 `add ip, r0, #0xE1000000;
+  cmp ip, #0x600000` 判断目标是否在 VRAM，VRAM 重定位之后目标是宿主地址，DMA 被跳过，
+  完成中断永远不来。线性内存（`0x14000000`，128MB）的区间判断也是同样的写法。
+- 新增 `PATCH_REGION_IMM_SITE = 7`，只用于 ADD/SUB/CMP/CMN 的立即数等于 ±(区域原基址 + k)、
+  0 ≤ k ≤ 区域大小的指令。站点放 `B(cond)` 到 32 字节的桩：
+  `push {rS}; ldr rS, [pc, #8]; <原指令的寄存器形式，条件 AL>; pop {rS}; b site+4; .word C'`。
+  正向立即数 `C' = C + delta`，负向 `C' = C - delta`，`delta = 宿主基址 - 原基址`。
+  `arg0` 是临时寄存器 rS（r0–r12 里不等于 Rd、Rn 的最小编号），`arg1` 是区域。
+- 区域新增 4 LINEAR，宿主基址是线性内存 arena 的起点，arena 上限从 64MB 提到 128MB。
+  `FORMAT_VERSION` 升到 6。
+- 分析器只对 LINEAR 和 VRAM 生成这种补丁，规则两条：
+  - 偏移形式：`add/sub Rd, Rn, #-base` 之后 1–2 条内跟 `cmp Rd, #size`。
+  - 上下界成对：`cmp x, #base` 之后 4 条内跟 `cmp y, #base+size`。
+  本版本 11 处：VRAM `0x00179DE8`、`0x002D49B0`；LINEAR `0x0015FF10`、`0x0015FF1C`、`0x001A1C98`、
+  `0x001A1D40`、`0x001A1D48`、`0x001A1EA4`、`0x001A1F30`、`0x001A1F38`、`0x002D499C`。
+- 不处理的：`0x002C3B70`、`0x002C3B7C`（`#0xE5000000`）、`0x003029DC`（`#0x19000000`）、
+  `0x002D49BC`（接在 VRAM 判断后面的链式结束地址判断），报告里列为"未处理"。遇到实际问题再加规则。
+- 影响：GPU 侧拿到的物理地址（VirtToPhys）现在是宿主地址加偏移，M3 实现 PICA 命令时要换算回来。
