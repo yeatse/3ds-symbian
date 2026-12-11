@@ -60,6 +60,12 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
   `RCondVar::Wait` 又以持有者的名义释放了别人的锁。修复后这种情况线程保持阻塞，只排进互斥量的等待队列。
 - `mutex::signal` 把锁交给等待者时没有把 `lock_count` 置 1，计数会变成负数，之后递归加锁会提前释放。
 
+## 0005-gles-mirrored-repeat
+
+正确性修复，不受环境变量控制。EKA2L1 的 GLES 层把 `GL_MIRRORED_REPEAT`（GLES2 核心枚举）当作非法参数，
+纹理保持原来的 wrap 模式。OoT3D 的光晕（月亮、Navi）用四分之一贴图加镜像重复拼成整圆，于是画成了方框。
+准备提交上游。
+
 ## 已有补丁
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
@@ -67,3 +73,4 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 | `0001-3ds-reloc-trap.patch` | `e23eb7180` | M0 陷阱、参数通道、`MISSED_TLS` |
 | `0003-gdbstub-null-thread.patch` | `e23eb7180` | gdbstub 无线程时不崩；陷阱模式下只听本机、不改写低地址 |
 | `0004-kernel-condvar-mutex-handover.patch` | `e23eb7180` | 条件变量唤醒、互斥量交接的两处内核错误，见下 |
+| `0005-gles-mirrored-repeat.patch` | `e23eb7180` | GLES 接受 `GL_MIRRORED_REPEAT` |
