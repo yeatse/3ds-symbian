@@ -3,6 +3,7 @@
 #include <e32debug.h>
 #include <f32file.h>
 
+#include "hle/kernel.h"
 #include "hle/memory.h"
 #include "patch_format.h"
 #include "runtime.h"
@@ -38,6 +39,23 @@ RChunk gSharedChunk;
 template <typename T>
 void Put(TUint8* page, uint32_t offset, T value) {
   Mem::Copy(page + offset, &value, sizeof(value));
+}
+
+// Console time is local time in milliseconds since 1900; the guest adds the
+// ticks elapsed since update_tick. Written once, as SystemTicks never drifts.
+void SetDateTime(TUint8* page) {
+  TTime now;
+  now.HomeTime();
+  const TTime epoch(TDateTime(1900, EJanuary, 0, 0, 0, 0, 0));
+  const uint64_t fields[4] = {
+      static_cast<uint64_t>(now.MicroSecondsFrom(epoch).Int64()) / 1000,
+      SystemTicks(),
+      268111856,  // tick_to_second_coefficient
+      0,          // tick_offset
+  };
+  // As in Azahar: an even counter publishes date_time_1, then turns odd.
+  Mem::Copy(page + 0x40, fields, sizeof(fields));
+  page[0] = 1;  // date_time_counter
 }
 
 // Values follow a retail 3DS in 64MB application mode (Citra's defaults).
@@ -410,6 +428,7 @@ TInt InitSharedPages() {
   Mem::FillZ(gSharedConfig, 0x2000);
   FillConfigPage(gSharedConfig);
   gSharedPage[0x04] = 1;  // RUNNING_HW: product
+  SetDateTime(gSharedPage);
   return KErrNone;
 }
 
