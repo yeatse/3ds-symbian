@@ -1,0 +1,206 @@
+"""M1 analyzer: a hand-assembled image with one case per rule, plus the gate.
+
+The gate (SPEC section 4, M1) applies every patch and checks with Capstone
+that each patched word is an equal-length ARM B/BL that keeps the original
+condition and lands in the trampoline area.
+"""
+
+import struct
+from pathlib import Path
+
+import pytest
+from analyze_codebin import analyze, load_image
+from capstone import CS_ARCH_ARM, CS_MODE_ARM, Cs
+from capstone.arm import ARM_INS_B, ARM_INS_BL, ARM_OP_IMM
+from codebin.patching import TRAMPOLINE_AREA_SIZE, apply_patches
+from patch_format import (
+    ORIG_IMAGE_BASE,
+    PatchEntry,
+    PatchType,
+    RelocEntry,
+    RelocType,
+)
+
+TEXT = 0x100000
+RODATA = 0x101000
+DATA = 0x102000
+IMAGE_END = 0x103000
+GAME = Path(__file__).resolve().parents[1] / "local_assets" / "game"
+
+PUSH_R4_LR = 0xE92D4010
+POP_R4_PC = 0xE8BD8010
+POP_R4_LR = 0xE8BD4010
+BX_LR = 0xE12FFF1E
+
+
+def bl(site: int, target: int) -> int:
+    return 0xEB000000 | (((target - site - 8) >> 2) & 0xFFFFFF)
+
+
+def mrc_tls(rd: int) -> int:
+    return 0xEE1D0F70 | rd << 12
+
+
+def svc(number: int, cond: int = 0xE) -> int:
+    return cond << 28 | 0x0F000000 | number
+
+
+# Code pointers stored in data keep bits 8-15 non-zero, as almost all real ones do.
+MAIN, WRAPPER, TLS_GETTER, LEAF_MRC, TAIL_SVC = (
+    TEXT + off for off in (0x000, 0x040, 0x160, 0x070, 0x180)
+)
+
+CODE = {
+    MAIN + 0x00: PUSH_R4_LR,
+    MAIN + 0x04: bl(MAIN + 0x04, WRAPPER),
+    MAIN + 0x08: bl(MAIN + 0x08, TLS_GETTER),
+    MAIN + 0x0C: bl(MAIN + 0x0C, LEAF_MRC),
+    MAIN + 0x10: svc(0x32),  # LR saved by the push: inline BL
+    MAIN + 0x14: mrc_tls(4),
+    MAIN + 0x18: 0xE59F0010,  # ldr r0, [pc, #0x10] -> 0x100030
+    MAIN + 0x1C: svc(0x0A, cond=0x1),  # svcne
+    MAIN + 0x20: 0xE59F1010,  # ldr r1, [pc, #0x10] -> 0x100038
+    MAIN + 0x24: POP_R4_PC,
+    MAIN + 0x30: DATA,  # image pointer
+    MAIN + 0x38: 0x1FF80004,  # shared config page + 4
+    # Leaf SDK wrapper that writes an out-parameter: LR live at the SVC.
+    WRAPPER + 0x00: 0xE52D0004,  # str r0, [sp, #-4]!
+    WRAPPER + 0x04: svc(0x35),
+    WRAPPER + 0x08: 0xE59D2000,  # ldr r2, [sp]
+    WRAPPER + 0x0C: 0xE5821000,  # str r1, [r2]
+    WRAPPER + 0x10: 0xE28DD004,  # add sp, sp, #4
+    WRAPPER + 0x14: BX_LR,
+    TLS_GETTER + 0x0: mrc_tls(0),
+    TLS_GETTER + 0x4: BX_LR,
+    # LR live after an inline MRC: needs a special trampoline.
+    LEAF_MRC + 0x0: mrc_tls(0),
+    LEAF_MRC + 0x4: 0xE2800004,  # add r0, r0, #4
+    LEAF_MRC + 0x8: BX_LR,
+    # Reached only through a data pointer; `svc; bx lr` after the epilogue.
+    TAIL_SVC + 0x00: PUSH_R4_LR,
+    TAIL_SVC + 0x04: bl(TAIL_SVC + 0x04, TLS_GETTER),
+    TAIL_SVC + 0x08: POP_R4_LR,
+    TAIL_SVC + 0x0C: svc(0x09),
+    TAIL_SVC + 0x10: BX_LR,
+    RODATA + 0x0: DATA + 4,
+    DATA + 0x00: TLS_GETTER,  # code pointer
+    DATA + 0x04: TEXT + 0x30,  # 16-bit pair run: text, not a pointer
+    DATA + 0x08: 0x00410042,
+    DATA + 0x0C: TEXT + 0x41,  # odd value into ARM code
+    DATA + 0x10: TAIL_SVC,
+}
+
+
+def synthetic_layout() -> dict:
+    def segment(address: int, size: int) -> dict:
+        return {"address": address, "pages": 1, "size": size}
+
+    return {
+        "text": segment(TEXT, 0x200),
+        "rodata": segment(RODATA, 0x10),
+        "data": segment(DATA, 0x20),
+        "bss_size": 0,
+        "image_end": IMAGE_END,
+    }
+
+
+def synthetic_image() -> bytes:
+    image = bytearray(IMAGE_END - ORIG_IMAGE_BASE)
+    for addr, word in CODE.items():
+        struct.pack_into("<I", image, addr - ORIG_IMAGE_BASE, word)
+    return bytes(image)
+
+
+@pytest.fixture(scope="module")
+def synthetic():
+    image = synthetic_image()
+    _, dis, found = analyze(synthetic_layout(), image)
+    return image, dis, found
+
+
+def off(addr: int) -> int:
+    return addr - ORIG_IMAGE_BASE
+
+
+def test_patches_follow_lr_liveness(synthetic):
+    _, _, found = synthetic
+    assert found.patches == sorted(
+        [
+            PatchEntry(off(MAIN + 0x10), PatchType.SVC_INLINE_BL, 0x32),
+            PatchEntry(off(MAIN + 0x14), PatchType.TLS_INLINE_BL, 4),
+            PatchEntry(off(MAIN + 0x1C), PatchType.SVC_INLINE_BL, 0x0A, 0x1),
+            PatchEntry(off(WRAPPER), PatchType.SVC_WRAPPER_B, 0x35),
+            PatchEntry(off(TLS_GETTER), PatchType.TLS_TAIL_B, 0),
+            PatchEntry(off(TAIL_SVC + 0x0C), PatchType.SVC_WRAPPER_B, 0x09),
+        ]
+    )
+    problems = [
+        (s.insn.addr, s.problem)
+        for s in found.mrc_sites + found.svc_sites
+        if s.patch is None
+    ]
+    assert problems == [(LEAF_MRC, "LR live after inline MRC")]
+
+
+def test_relocations_skip_text_and_odd_values(synthetic):
+    _, _, found = synthetic
+    assert found.relocations == sorted(
+        [
+            RelocEntry(off(MAIN + 0x30), RelocType.IMG_DELTA),
+            RelocEntry(off(MAIN + 0x38), RelocType.SHARED_CONFIG, 4),
+            RelocEntry(off(RODATA), RelocType.IMG_DELTA),
+            RelocEntry(off(DATA), RelocType.IMG_DELTA),
+            RelocEntry(off(DATA + 0x10), RelocType.IMG_DELTA),
+        ]
+    )
+
+
+def test_undecoded_scan_is_clean(synthetic):
+    _, _, found = synthetic
+    assert found.undecoded_sites == []
+
+
+def check_patched(image: bytes, image_end: int, patches: list[PatchEntry]):
+    patched = apply_patches(image, image_end, patches)
+    cs = Cs(CS_ARCH_ARM, CS_MODE_ARM)
+    cs.detail = True
+    for entry in patches:
+        site = ORIG_IMAGE_BASE + entry.img_offset
+        word = patched[entry.img_offset : entry.img_offset + 4]
+        insn = next(cs.disasm(word, site, 1), None)
+        assert insn is not None and insn.size == 4, f"{site:#x} does not decode"
+        link = entry.type in (PatchType.SVC_INLINE_BL, PatchType.TLS_INLINE_BL)
+        assert insn.id == (
+            ARM_INS_BL if link else ARM_INS_B
+        ), f"{site:#x}: {insn.mnemonic}"
+        assert (
+            int.from_bytes(word, "little") >> 28 == entry.cond
+        ), f"{site:#x}: condition lost"
+        target = (
+            insn.operands[0].imm
+            if insn.operands[0].type == ARM_OP_IMM
+            else None
+        )
+        assert (
+            target is not None
+            and image_end <= target < image_end + TRAMPOLINE_AREA_SIZE
+        ), f"{site:#x} -> {target}"
+    changed = [i for i in range(len(image)) if image[i] != patched[i]]
+    assert {i & ~3 for i in changed} <= {e.img_offset for e in patches}
+
+
+def test_gate_synthetic(synthetic):
+    image, _, found = synthetic
+    check_patched(image, IMAGE_END, found.patches)
+
+
+@pytest.mark.skipif(
+    not (GAME / "code.bin").exists(), reason="game files are not present"
+)
+def test_gate_real_image():
+    layout, code = load_image(GAME)
+    image_end, _, found = analyze(layout, code)
+    svc_count = sum(1 for s in found.svc_sites if s.patch is not None)
+    mrc_count = sum(1 for s in found.mrc_sites if s.patch is not None)
+    assert svc_count > 200 and mrc_count > 100
+    check_patched(code, image_end, found.patches)

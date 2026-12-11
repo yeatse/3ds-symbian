@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | 环境搭建 | 完成 | 见下方日志 2026-12-11 |
 | M0 工具链与 EKA2L1 陷阱基座 | 完成 | 见下方日志 2026-12-11 M0、M0 GDB |
-| M1 离线分析器 | **下一步** | — |
-| M2 加载器 + 最小 HLE，跑到首帧提交 | 未开始 | — |
+| M1 离线分析器 | 完成（4 处 MRC 待定，见日志） | 见下方日志 2026-12-11 M1 |
+| M2 加载器 + 最小 HLE，跑到首帧提交 | **下一步** | — |
 | M3 PICA200 → GLES2 与输入 | 未开始 | — |
 | M4 音频、存档、全流程回归 | 未开始 | — |
 | M5 真机诊断与发布打包 | 未开始 | — |
@@ -96,3 +96,36 @@ SPEC M0 按 D2、D6 修订后的内容：
   PC 是出错指令，`r0` 还是执行前的值。这个模式下模拟器停在 GDB 里，自检自然不会跑完。
 - 这个 gdbstub 不支持 `detach`，结束调试时直接退出 gdb，再用 `eka2l1_restart.sh` 重启前端。
 - 收尾后重新跑了一遍 `scripts/selftest.sh --expect-trap`（dyncom），11/11 通过。
+
+### 2026-12-11 M1
+
+- 分析器：`tools/analyze_codebin.py`，实现在 `tools/codebin/`（解码、递归下降、LR 活跃度、
+  补丁与重定位判定、报告、补丁模拟）。用法：
+
+  ```sh
+  tools/analyze_codebin.py --game local_assets/game --output local_assets/generated
+  ```
+
+  产物 `oot3d.reloc`、`oot3d.patch`、`analysis_report.txt`、`pointers.tsv`（每个镜像内取值的
+  来源、置信度和是否重定位，供 M2 对照 `MISSED_RELOC`）都在 `local_assets/generated/`，不进仓库。
+  1 核单线程约 50 秒。还有补丁没法安排的站点时退出码为 1。
+- 报告摘要（数字也记进了 `title-aqew.md`）：
+  - `.text`：ARM 代码 92.96%，字面量/数据 6.62%，未解码 0.42%（16,784 字节），没有 Thumb 代码。
+  - SVC 264 处，全部是 ARM 态，5 处带条件。LR 已死、用 `SVC_INLINE_BL` 的 248 处；
+    LR 活跃、在叶子包装函数里用 `SVC_WRAPPER_B` 的 16 处，同一编号的包装函数函数体都一致。
+    没有剩余站点。
+  - MRC 127 处：`TLS_INLINE_BL` 123 处；**4 处内联 MRC 之后 LR 仍活跃**（`0x00101D00`、
+    `0x0013E9F0`、`0x0031DA5C`、`0x003214B8`），报告里给出警告，按 SPEC 需要特化跳板，见 R2。
+  - 重定位 34,669 条：`IMG_DELTA` 34,660，`SHARED_CONFIG` 2，`SHARED_PAGE` 7，`APP_HEAP_BASE` 0
+    （镜像里没有 `0x08000000` 字面量）。
+  - 未解码字节里只有 1 个字像 SVC（`0x002C30F8`，实为浮点数 0.5 夹在数据中），没有像 MRC 的字。
+- 门禁测试 `tests/test_analyze_codebin.py`：
+  - 手工汇编的合成镜像，每条规则一个用例（内联 BL、带条件的 SVC、叶子包装、`svc; bx lr` 尾部、
+    TLS 尾调用、LR 活跃的 MRC、各类指针和 16 位对）。
+  - 闸门：应用全部补丁后用 Capstone 逐条检查，必须是等长的 ARM `B`/`BL`，条件码不变，
+    目标落在 `[orig_img_end, orig_img_end + 256KB)`，除补丁字以外的字节不变。合成镜像和真实镜像
+    （有 `local_assets/game` 时才跑）都通过。
+  - 反向验证：故意丢掉条件码、把 BL 换成 B、改错目标，三种情况都被闸门拦下。
+  - `pytest tests` 共 18 项全部通过。
+- 跳板区布局（`tools/codebin/patching.py`）只是验证用的模型。真正的布局由 M2 的 runtime 决定，
+  格式只约定"等长 B/BL 跳进跳板区"。

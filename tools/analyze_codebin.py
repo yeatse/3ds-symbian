@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Static analyzer: code.bin + exheader.bin -> oot3d.reloc / oot3d.patch.
 
-Milestone M1 (SPEC.md section 4). The layout stage works today; every
-analysis stage that is not implemented yet raises instead of emitting an
-empty table, so a partial run can never be mistaken for a clean result.
+Milestone M1 (SPEC.md section 4). Exits non-zero when any SVC or MRC site
+could not be given a patch; the report lists those sites.
 
 Usage:
     analyze_codebin.py --game DIR --output DIR
@@ -16,8 +15,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from codebin.decode import Decoder  # noqa: E402
+from codebin.descent import disassemble  # noqa: E402
+from codebin.findings import (  # noqa: E402
+    Findings,
+    find_patches,
+    find_relocations,
+    find_undecoded_sites,
+)
+from codebin.liveness import lr_live_out  # noqa: E402
+from codebin.report import render  # noqa: E402
 from extract_cia import code_layout  # noqa: E402
-from patch_format import ORIG_IMAGE_BASE  # noqa: E402
+from patch_format import ORIG_IMAGE_BASE, write_patch, write_reloc  # noqa: E402
 
 
 def load_image(game: Path) -> tuple[dict, bytes]:
@@ -39,19 +48,31 @@ def load_image(game: Path) -> tuple[dict, bytes]:
     return layout, code
 
 
-def classify_regions(layout: dict, code: bytes):
-    """Splits .text into instructions and literal pools (recursive descent)."""
-    raise NotImplementedError("M1: recursive-descent disassembly")
-
-
-def find_patches(layout: dict, code: bytes, regions):
-    """SVC wrappers, inline SVCs and MRC p15,0,Rd,c13,c0,3 with LR liveness."""
-    raise NotImplementedError("M1: SVC / TLS patch discovery")
-
-
-def find_relocations(layout: dict, code: bytes, regions):
-    """In-image absolute pointers and 0x1FF80000/0x1FF81000 references."""
-    raise NotImplementedError("M1: relocation discovery")
+def analyze(layout: dict, code: bytes):
+    """Runs every stage; returns (image_end, disassembly, findings)."""
+    image_end = layout["image_end"]
+    text = layout["text"]
+    decoder = Decoder(code, ORIG_IMAGE_BASE)
+    data_ranges = [
+        (
+            layout[name]["address"],
+            layout[name]["address"] + layout[name]["size"],
+        )
+        for name in ("rodata", "data")
+    ]
+    dis = disassemble(
+        decoder,
+        text["address"],
+        text["address"] + text["size"],
+        ORIG_IMAGE_BASE,
+        data_ranges,
+    )
+    live = lr_live_out(dis)
+    found = Findings()
+    find_patches(dis, live, found)
+    find_relocations(dis, layout, code, image_end, found)
+    find_undecoded_sites(dis, code, found)
+    return image_end, dis, found
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,12 +89,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.layout_only:
         print(json.dumps(layout, indent=2))
         return 0
-    regions = classify_regions(layout, code)
-    patches = find_patches(layout, code, regions)
-    relocations = find_relocations(layout, code, regions)
-    raise NotImplementedError(
-        f"M1: write {len(patches)} patches / {len(relocations)} relocations"
-    )
+    image_end, dis, found = analyze(layout, code)
+    args.output.mkdir(parents=True, exist_ok=True)
+    write_reloc(args.output / "oot3d.reloc", image_end, found.relocations)
+    write_patch(args.output / "oot3d.patch", found.patches)
+    relocated = {ORIG_IMAGE_BASE + r.img_offset for r in found.relocations}
+    rows = ["addr\tvalue\tregion\tconfidence\trelocated\treason"]
+    rows += [
+        f"{p.addr:#010x}\t{p.value:#010x}\t{p.region}\t{p.confidence}\t"
+        f"{int(p.addr in relocated)}\t{p.reason}"
+        for p in found.pointers
+    ]
+    (args.output / "pointers.tsv").write_text("\n".join(rows) + "\n")
+    report = render(layout, image_end, dis, found)
+    (args.output / "analysis_report.txt").write_text(report)
+    print(report, end="")
+    unhandled = [
+        s for s in found.svc_sites + found.mrc_sites if s.patch is None
+    ]
+    return 1 if unhandled else 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,358 @@
+"""Patch and relocation discovery on top of the recovered disassembly."""
+
+from collections import Counter
+from dataclasses import dataclass, field
+
+from patch_format import (
+    ORIG_IMAGE_BASE,
+    PatchEntry,
+    PatchType,
+    RelocEntry,
+    RelocType,
+)
+
+from .decode import (
+    K_BRANCH,
+    K_CALL,
+    K_CALL_INDIRECT,
+    K_INDIRECT,
+    K_RETURN,
+    K_SVC,
+    Insn,
+)
+from .descent import M_ARM, M_DATA, M_THUMB, M_UNKNOWN, Disassembly
+
+SHARED_CONFIG = 0x1FF80000
+SHARED_PAGE = 0x1FF81000
+SHARED_END = 0x1FF82000
+APP_HEAP_BASE = 0x08000000
+SVC_CONTROL_MEMORY = 0x01
+WRAPPER_MAX_INSNS = 16
+UNDECODED = "points into undecoded .text"
+
+
+@dataclass
+class Site:
+    insn: Insn
+    lr_live: bool
+    patch: PatchEntry | None = None
+    wrapper_entry: int | None = None
+    problem: str | None = None
+
+
+@dataclass
+class Pointer:
+    addr: int
+    value: int
+    region: str  # literal / text-unknown / rodata / data
+    confidence: str  # high / low
+    reason: str = ""
+
+
+@dataclass
+class Findings:
+    svc_sites: list[Site] = field(default_factory=list)
+    mrc_sites: list[Site] = field(default_factory=list)
+    patches: list[PatchEntry] = field(default_factory=list)
+    pointers: list[Pointer] = field(default_factory=list)
+    shared: list[RelocEntry] = field(default_factory=list)
+    heap_literals: list[tuple[int, bool]] = field(
+        default_factory=list
+    )  # (addr, emitted)
+    synthesized: list[Insn] = field(
+        default_factory=list
+    )  # MOV Rd, #image-address
+    relocations: list[RelocEntry] = field(default_factory=list)
+    raw_counts: Counter = field(default_factory=Counter)
+    undecoded_sites: list[tuple[int, str]] = field(
+        default_factory=list
+    )  # (addr, kind)
+
+
+def _straight_line_entry(dis: Disassembly, addr: int) -> int | None:
+    """Function entry from which `addr` is reached by straight-line code."""
+    a = addr
+    for _ in range(WRAPPER_MAX_INSNS):
+        if a in dis.functions:
+            return a
+        previous = dis.insns.get(a - 4)
+        if (
+            previous is None
+            or previous.kind in (K_RETURN, K_BRANCH, K_INDIRECT)
+            and not previous.conditional
+        ):
+            return None
+        a -= 4
+    return None
+
+
+def _leaf_wrapper(dis: Disassembly, site: Insn) -> int | None:
+    """Entry of a leaf SVC wrapper: one SVC, no calls or branches, ends in a return."""
+    entry = _straight_line_entry(dis, site.addr)
+    if entry is None:
+        return None
+    a = entry
+    svcs = 0
+    for _ in range(WRAPPER_MAX_INSNS):
+        insn = dis.insns.get(a)
+        if insn is None or insn.kind in (
+            K_CALL,
+            K_CALL_INDIRECT,
+            K_INDIRECT,
+            K_BRANCH,
+        ):
+            return None
+        if insn.kind == K_SVC:
+            svcs += 1
+        if insn.kind == K_RETURN:
+            return entry if svcs == 1 and not insn.conditional else None
+        a += insn.size
+    return None
+
+
+def _wrapper_body(dis: Disassembly, entry: int) -> tuple[int, ...]:
+    words = []
+    a = entry
+    while True:
+        insn = dis.insns[a]
+        words.append(insn.word)
+        if insn.kind == K_RETURN:
+            return tuple(words)
+        a += insn.size
+
+
+def _bare_tail(dis: Disassembly, site: Insn) -> bool:
+    """`svc #N; bx lr`: the SVC itself can serve as the wrapper entry."""
+    following = dis.insns.get(site.addr + 4)
+    return (
+        not site.conditional
+        and following is not None
+        and following.kind == K_RETURN
+        and following.reads_lr
+        and not following.conditional
+    )
+
+
+def _offset(addr: int) -> int:
+    return addr - ORIG_IMAGE_BASE
+
+
+def find_patches(dis: Disassembly, live: dict[int, bool], f: Findings):
+    for insn in sorted(dis.insns.values(), key=lambda i: i.addr):
+        if insn.kind == K_SVC:
+            site = Site(insn, live[insn.addr])
+            if insn.thumb:
+                site.problem = (
+                    "Thumb SVC cannot take an equal-length ARM branch"
+                )
+            elif not site.lr_live:
+                site.patch = PatchEntry(
+                    _offset(insn.addr),
+                    PatchType.SVC_INLINE_BL,
+                    insn.svc,
+                    insn.cond,
+                )
+            else:
+                entry = _leaf_wrapper(dis, insn)
+                if entry is None and _bare_tail(dis, insn):
+                    entry = insn.addr
+                if entry is not None and not insn.conditional:
+                    site.wrapper_entry = entry
+                    site.patch = PatchEntry(
+                        _offset(entry), PatchType.SVC_WRAPPER_B, insn.svc
+                    )
+                else:
+                    site.problem = "LR live and not a leaf wrapper"
+            f.svc_sites.append(site)
+        elif insn.mrc_tls_rd is not None:
+            site = Site(insn, live[insn.addr])
+            rd = insn.mrc_tls_rd
+            following = dis.insns.get(insn.addr + 4)
+            tail = (
+                insn.addr in dis.functions
+                and not insn.conditional
+                and following is not None
+                and following.kind == K_RETURN
+                and not following.conditional
+            )
+            if rd > 12:
+                site.problem = f"MRC into r{rd}"
+            elif tail:
+                site.patch = PatchEntry(
+                    _offset(insn.addr), PatchType.TLS_TAIL_B, rd
+                )
+            elif not site.lr_live:
+                site.patch = PatchEntry(
+                    _offset(insn.addr), PatchType.TLS_INLINE_BL, rd, insn.cond
+                )
+            else:
+                site.problem = "LR live after inline MRC"
+            f.mrc_sites.append(site)
+    bodies: dict[int, set[tuple[int, ...]]] = {}
+    for site in f.svc_sites:
+        if site.wrapper_entry is not None:
+            bodies.setdefault(site.insn.svc, set()).add(
+                _wrapper_body(dis, site.wrapper_entry)
+            )
+    for site in f.svc_sites:
+        if site.wrapper_entry is not None and len(bodies[site.insn.svc]) > 1:
+            site.problem = f"wrappers for svc {site.insn.svc:#x} differ; one trampoline cannot serve them"
+            site.patch = None
+    seen = {}
+    for site in f.svc_sites + f.mrc_sites:
+        if site.patch is None:
+            continue
+        previous = seen.get(site.patch.img_offset)
+        if previous is not None and previous != site.patch:
+            site.problem = "conflicting patch at the same offset"
+            site.patch = None
+            continue
+        seen[site.patch.img_offset] = site.patch
+    f.patches = sorted(seen.values())
+
+
+def find_undecoded_sites(dis: Disassembly, image: bytes, f: Findings):
+    """SVC/MRC encodings in .text bytes the descent did not reach.
+
+    Not every hit is code, but each one is a site no patch covers if it is.
+    """
+    for addr in range(dis.text_start, dis.text_end - 3, 4):
+        if dis.mark_at(addr) != M_UNKNOWN:
+            continue
+        word = int.from_bytes(
+            image[addr - ORIG_IMAGE_BASE : addr - ORIG_IMAGE_BASE + 4], "little"
+        )
+        if word >> 28 == 0xF:
+            continue
+        if (word & 0x0F000000) == 0x0F000000 and (word & 0xFFFFFF) < 0x80:
+            f.undecoded_sites.append((addr, f"svc {word & 0xFFFFFF:#x}"))
+        elif (word & 0x0FFF0FFF) == 0x0E1D0F70:
+            f.undecoded_sites.append((addr, f"mrc tls r{(word >> 12) & 0xF}"))
+
+
+def _halfword_pair(value: int) -> bool:
+    """Both halfwords below 0x100: UTF-16 ASCII text or a small u16 pair."""
+    return value != 0 and (value & 0xFF00FF00) == 0
+
+
+def _classify_target(
+    dis: Disassembly, layout: dict, value: int
+) -> tuple[str, str]:
+    """Confidence that an in-image value is a real pointer, with the reason if low."""
+    if not (dis.text_start <= value & ~1 < dis.text_end):
+        return "high", ""
+    addr = value & ~1
+    mark = dis.mark_at(addr)
+    if value & 1:
+        return (
+            ("high", "")
+            if mark == M_THUMB
+            else ("low", "odd value into non-Thumb .text")
+        )
+    if mark == M_ARM:
+        return (
+            ("high", "")
+            if addr in dis.insns
+            else ("low", "inside an ARM instruction")
+        )
+    if mark == M_DATA:
+        return "high", ""
+    if mark == M_UNKNOWN:
+        return "low", UNDECODED
+    return "low", "points into Thumb code without the Thumb bit"
+
+
+def find_relocations(
+    dis: Disassembly, layout: dict, image: bytes, image_end: int, f: Findings
+):
+    def word(addr: int) -> int:
+        return int.from_bytes(
+            image[addr - ORIG_IMAGE_BASE : addr - ORIG_IMAGE_BASE + 4], "little"
+        )
+
+    candidates: list[tuple[int, str]] = []
+    for addr, size in sorted(dis.literals.items()):
+        if size == 4:
+            candidates.append((addr, "literal"))
+        elif size == 8:
+            candidates += [(addr, "literal"), (addr + 4, "literal")]
+    for addr in range(dis.text_start, dis.text_end - 3, 4):
+        if all(dis.mark_at(addr + i) == M_UNKNOWN for i in range(4)):
+            candidates.append((addr, "text-unknown"))
+    for name in ("rodata", "data"):
+        start = layout[name]["address"]
+        for addr in range(start, start + layout[name]["size"] - 3, 4):
+            candidates.append((addr, name))
+
+    literal_set = {a for a, region in candidates if region == "literal"}
+    heap_functions = set()
+    for site in f.svc_sites:
+        if site.insn.svc == SVC_CONTROL_MEMORY:
+            entry = site.wrapper_entry or _straight_line_entry(
+                dis, site.insn.addr
+            )
+            if entry is not None:
+                heap_functions.add(entry)
+    heap_callers = {
+        i.addr
+        for i in dis.insns.values()
+        if i.kind == K_CALL and i.target in heap_functions
+    }
+
+    relocs: dict[int, RelocEntry] = {}
+    for addr, region in candidates:
+        value = word(addr)
+        if ORIG_IMAGE_BASE <= value < image_end:
+            confidence, reason = _classify_target(dis, layout, value)
+            if (
+                confidence == "high"
+                and region in ("rodata", "data")
+                and _halfword_pair(value)
+                and (
+                    _halfword_pair(word(addr - 4))
+                    or _halfword_pair(word(addr + 4))
+                )
+            ):
+                confidence, reason = (
+                    "low",
+                    "inside a run of 16-bit pairs (text or table)",
+                )
+            f.pointers.append(Pointer(addr, value, region, confidence, reason))
+            f.raw_counts[f"{region}:{confidence}"] += 1
+            if confidence == "high" or (
+                reason == UNDECODED and region != "text-unknown"
+            ):
+                relocs[addr] = RelocEntry(_offset(addr), RelocType.IMG_DELTA)
+        elif SHARED_CONFIG <= value < SHARED_END and addr in literal_set:
+            kind = (
+                RelocType.SHARED_CONFIG
+                if value < SHARED_PAGE
+                else RelocType.SHARED_PAGE
+            )
+            base = SHARED_CONFIG if value < SHARED_PAGE else SHARED_PAGE
+            entry = RelocEntry(_offset(addr), kind, value - base)
+            relocs[addr] = entry
+            f.shared.append(entry)
+        elif value == APP_HEAP_BASE and addr in literal_set:
+            users = [i for i in dis.insns.values() if i.literal == addr]
+            emitted = any(
+                any(c for c in heap_callers if 0 <= c - u.addr < 0x100)
+                for u in users
+            )
+            f.heap_literals.append((addr, emitted))
+            if emitted:
+                relocs[addr] = RelocEntry(
+                    _offset(addr), RelocType.APP_HEAP_BASE, 0
+                )
+
+    for insn in dis.insns.values():
+        if insn.thumb or (insn.word & 0x0FEF0000) != 0x03A00000:  # MOV Rd, #imm
+            continue
+        rot = ((insn.word >> 8) & 0xF) * 2
+        imm = insn.word & 0xFF
+        value = (
+            ((imm >> rot) | (imm << (32 - rot))) & 0xFFFFFFFF if rot else imm
+        )
+        if ORIG_IMAGE_BASE <= value < image_end:
+            f.synthesized.append(insn)
+    f.relocations = sorted(relocs.values())

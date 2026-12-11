@@ -56,3 +56,14 @@
   服务器上不存放用户账号的通用 GitHub 凭据。
 - 开发尽量都在服务器上进行。换服务器用 `scripts/migrate.sh`，见 `docs/migration.md`。
 - 游戏数据和 EKA2L1 数据只在服务器之间直接复制，不经过 GitHub。
+
+## D8 M1 分析器的判定规则（2026-12-11）
+
+- `svc #N; bx lr` 不在函数入口时（比如函数尾声恢复 LR 之后），把 SVC 本身当包装函数入口，
+  打 `SVC_WRAPPER_B`。它和入口处的同编号包装函数行为相同；同一编号如果有两种函数体，
+  分析器报错，不打补丁。
+- 重定位只做高置信度的值，规则见 `risks.md` R10。
+- `APP_HEAP_BASE` 只认 ControlMemory 调用前 0x100 字节内用到的 `0x08000000` 字面量。本版本
+  没有这样的字面量，堆基址由 runtime 在 ControlMemory 的 HLE 里通过出参返回。
+- capstone 5.0.7 的寄存器访问信息有两处不对：`bx lr` 不算读 LR，`svc` 算写 LR。解码器按指令
+  编码自己修正，否则 LR 活跃度会整体出错。
