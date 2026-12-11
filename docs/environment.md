@@ -40,8 +40,10 @@ Python 依赖。`source scripts/env.sh` 导出以下变量：`OOT3D_ROOT`、`OOT
 - 不要给 EKA2L1 进程设置 `HOME`，否则数据目录会换到别处，已经装好的设备会"消失"。
 - 增量重编：`cmake --build /root/EKA2L1/build --target eka2l1_qt`。服务器只有 1 核，改动只涉及几个
   源文件时需要几分钟，改公共头文件可能要一个小时以上。
-- 当前设备是 RM-807（808 PureView），CPU 后端为 dynarmic。可以用
-  `PATCH /v1/config {"cpuBackend":"dyncom"}` 切换后端，是否需要重启才生效，以实测为准。
+- 当前设备是 RM-807（808 PureView），CPU 后端为 dyncom（陷阱 PC 精确）。切换后端用
+  `PATCH /v1/config {"cpuBackend":"dynarmic"}`，重启前端后生效。
+- 服务器 2 核 2GB，另有 2GB swap；重编用 `ninja -j2`。构建要用 `systemd-run` 跑，
+  ssh 断开会杀掉直接启动的编译，留下 0 字节的 `.o`，导致链接时报未定义符号。
 
 ### 控制 API 常用端点
 
@@ -62,15 +64,26 @@ curl -s -X PUT --data-binary @f "$B/files?path=E:/oot3d/x"   # 往客体 E: 盘�
 
 ```sh
 cd runtime
-symbian app build --project .         # 构建两遍并校验可复现性，输出在 .symbian/build/
-SYMBIAN_ATTACHED_TIMEOUT=60 ./run.sh  # 构建、打 SIS、安装、启动、截图，等退出或超时
+symbian app build --project .                            # 构建两遍并校验可复现性，输出在 .symbian/build/
+SYMBIAN_ATTACHED_TIMEOUT=60 symbian app run --project .  # 构建、打 SIS、安装、启动、截图，等退出或超时
 ```
 
-- `run.sh` 连接常驻的 EKA2L1（全局设置 `control`，见 `~/.symbian/config/emulator.json`），
+- `symbian app run` 连接常驻的 EKA2L1（全局设置 `control`，见 `~/.symbian/config/emulator.json`），
   不会再启动新的模拟器实例。
 - 不设 `SYMBIAN_ATTACHED_TIMEOUT` 时，会一直等到应用自己退出。设了的话，超时还没退出的应用会被
   关掉，这种情况算通过。客体 panic 时退出码非零。
 - 每次运行的证据放在 `runtime/.symbian/runs/attached-*/`。
+- 客体 `RDebug::Printf` 的输出属于日志类别 `Emulated.Stdout`，默认过滤器把它关了。
+  `scripts/selftest.sh` 会通过 `PATCH /v1/config {"logFilter": ...}` 打开它（立即生效并写回配置）。
+
+## M0 自检
+
+```sh
+scripts/eka2l1_restart.sh OOT3D_TRAP_ENABLE=1   # 不带参数则陷阱关闭
+scripts/selftest.sh --expect-trap               # 陷阱关闭时不带 --expect-trap
+```
+
+切换 CPU 后端：`PATCH /v1/config {"cpuBackend":"dyncom"}`，然后重启前端。
 
 ## 着色器校验
 

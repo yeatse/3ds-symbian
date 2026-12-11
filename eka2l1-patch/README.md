@@ -12,29 +12,46 @@
 - `/root/EKA2L1` 更新到新提交后，用 `git apply --3way` 重新应用补丁，重编，再跑一遍 M0 自检程序。
 - 补丁应用在工作树上，不提交进 `/root/EKA2L1` 的分支，以免和上游同步时混在一起。
 
-## 0001-3ds-reloc-trap（M0，待实现）
+## 0001-3ds-reloc-trap
 
-SPEC §3 的 PC 过滤陷阱。
+SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest_trap.*`，钩子在
+`mem/src/mmu.cpp`、`mem/include/mem/mmu.h`、`cpu/src/dyncom/armstate.cpp`、
+`kernel/src/svc.cpp`、`kernel/src/kernel.cpp`。
 
-- 开关：`OOT3D_TRAP_ENABLE=1`；`OOT3D_TRAP_BREAK=1` 时命中陷阱后进入 GDB。
-- 参数来源：runtime 在日志里输出一行固定标记，告诉模拟器 `guest_chunk_base`、
-  `guest_chunk_end`、`orig_img_end`、`delta`。补丁通过 HLE 日志或 `RDebug::Print` 的钩子读到这一行
-  后开始监视。具体格式和 runtime 在 M0 一起确定，确定后写进本文件。
-- 拦截位置：`src/emu/mem/src/mmu.cpp` 的 `read_*_data` / `write_*_data`，以及独占读写入口。
-  - 落在陷阱范围里的页不能调用 `set_tlb_page`，否则后续访问会绕过回调（`docs/risks.md` R1）。
-  - `< 0x00400000` 的地址没有映射，会走访问错误路径，在那里也要按同样格式报告。
-  - PC 从 `arm::core` 读取。dynarmic 后端在回调里读到的 PC 是否精确到出错指令需要验证；
-    不精确时，陷阱期间切到 dyncom 后端。
-- 附加检查：PC 落在客体 chunk 里、并且执行了 `MRC p15,0,Rd,c13,c0,3` 时，报告
-  `MISSED_TLS`（R3）。
-- 日志格式（`tools/merge_reloc_hits.py` 依赖这个格式）：
+- 开关：`OOT3D_TRAP_ENABLE=1` 才会解析标记；不设时窗口恒为空，MMU 慢路径只多一次比较。
+  `OOT3D_TRAP_BREAK=1` 时命中变成访问错误，交给已连接的 GDB（见下）。
+- 参数通道：客体用 `RDebug::Printf` 输出下面这行，模拟器在 `debug_print` SVC 里解析，然后清空 CPU TLB。
+  `delta` 必须等于 `base - 0x00100000`，否则整行被忽略并记一条 `malformed marker`。
+
+  ```text
+  OOT3D_TRAP base=0x%08x end=0x%08x img_end=0x%08x delta=0x%08x
+  OOT3D_TRAP off
+  ```
+
+  `base`/`end` 是装 3DS 代码的 chunk，`img_end` 是原始镜像结束地址（AQEW 为 `0x005CE000`）。
+  窗口是全局的，不区分进程：runtime 退出前应输出 `OOT3D_TRAP off`。
+- 陷阱范围：`[0x00100000, img_end)` 去掉 `[base, end)`。范围内的页一律不进 CPU TLB，每次访问都会走到检查。
+  - 未映射的地址（`< 0x00400000` 的部分总是未映射）：不论 PC 在哪都报告，随后照常走访问错误。
+  - 已映射的地址：只在 PC 落在 `[base, end)` 时报告，因为 `0x00400000` 起可能是普通 chunk（R1）。
+  - 取指落进范围（跳到没重定位的函数指针）总是报告，`is_write=2`。
+  - 独占写入口 `write_exclusive` 同样检查。
+- 日志（错误级别，`Memory` 类别），按 `(guest_pc, addr)` 去重，最多 4096 条：
 
   ```text
   MISSED_RELOC guest_pc=0x%08X orig_pc=0x%08X lr=0x%08X addr=0x%08X is_write=%d
+  MISSED_TLS guest_pc=0x%08X orig_pc=0x%08X lr=0x%08X
   ```
+
+  `is_write`：0 读，1 写，2 取指。PC 不在 `[base, end)` 时 `orig_pc` 写 `0xFFFFFFFF`。
+  `MISSED_TLS` 来自 `MRC p15,0,Rd,c13,c0,3`，按 PC 去重。
+- 精度：dyncom 的 `Reg[15]` 在访存回调里就是出错指令地址，`MISSED_TLS` 也只在 dyncom 里有钩子。
+  dynarmic 的 PC 不保证精确，洗代码（M2 起）用 dyncom 跑。
+- GDB：`OOT3D_TRAP_BREAK=1` 并且前端开了 `enable-gdb-stub` 时，命中的访问失败，访问错误处理把
+  出错线程交给 GDB 断点回调，而不是杀掉线程。没有连上 GDB 时线程会拿到 0 继续跑，所以只在调试时打开。
 
 ## 已有补丁
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
 | --- | --- | --- |
-| （暂无） | | |
+| `0001-3ds-reloc-trap.patch` | `157e0afdc` | M0 陷阱、参数通道、`MISSED_TLS` |
+| `0002-dyncom-strexd-value.patch` | `157e0afdc` | dyncom STREXD 写入完整 64 位值（通用修复，可提上游） |

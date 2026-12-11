@@ -22,16 +22,19 @@ HIT = re.compile(
     r"orig_pc=0x(?P<orig_pc>[0-9A-Fa-f]{8}) "
     r"lr=0x(?P<lr>[0-9A-Fa-f]{8}) "
     r"addr=0x(?P<addr>[0-9A-Fa-f]{8}) "
-    r"is_write=(?P<write>\w+)"
+    r"is_write=(?P<kind>[012])"
 )
+KIND_NAMES = {0: "R", 1: "W", 2: "X"}
 
 
-def parse(text: str) -> dict[int, set[tuple[int, bool]]]:
-    """Maps original PC to the set of (stale address, is_write) it touched."""
+def parse(text: str) -> dict[int, set[tuple[int, int]]]:
+    """Maps original PC to the set of (stale address, access kind) it touched.
+
+    Kinds follow the trap patch: 0 read, 1 write, 2 instruction fetch.
+    """
     hits = defaultdict(set)
     for match in HIT.finditer(text):
-        write = match["write"].lower() in ("1", "true")
-        hits[int(match["orig_pc"], 16)].add((int(match["addr"], 16), write))
+        hits[int(match["orig_pc"], 16)].add((int(match["addr"], 16), int(match["kind"])))
     return dict(hits)
 
 
@@ -43,8 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     hits = parse(args.log.read_text(errors="replace"))
     for orig_pc in sorted(hits):
         accesses = ", ".join(
-            f"{'W' if write else 'R'}:{addr:#010x}"
-            for addr, write in sorted(hits[orig_pc])
+            f"{KIND_NAMES[kind]}:{addr:#010x}"
+            for addr, kind in sorted(hits[orig_pc])
         )
         print(f"{orig_pc:#010x}  {accesses}")
     print(f"{len(hits)} faulting instructions")

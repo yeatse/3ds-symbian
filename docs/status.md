@@ -5,7 +5,7 @@
 | 阶段 | 状态 | 门禁证据 |
 | --- | --- | --- |
 | 环境搭建 | 完成 | 见下方日志 2026-12-11 |
-| M0 工具链与 EKA2L1 陷阱基座 | **下一步** | — |
+| M0 工具链与 EKA2L1 陷阱基座 | **进行中**：只剩 GDB | 见下方日志 2026-12-11 M0 |
 | M1 离线分析器 | 未开始 | — |
 | M2 加载器 + 最小 HLE，跑到首帧提交 | 未开始 | — |
 | M3 PICA200 → GLES2 与输入 | 未开始 | — |
@@ -17,19 +17,20 @@
 SPEC M0 按 D2、D6 修订后的内容：
 
 1. [x] 工具链：`symbian app build` 能构建 `runtime/`（D2）。
-2. [ ] 陷阱补丁：在 `/root/EKA2L1` 实现 `OOT3D_TRAP_ENABLE` 开关，要点见 `docs/risks.md`
+2. [x] 陷阱补丁：在 `/root/EKA2L1` 实现 `OOT3D_TRAP_ENABLE` 开关，要点见 `docs/risks.md`
    R1 和 R3、`eka2l1-patch/README.md`。导出补丁文件，重编 EKA2L1。
-3. [ ] 用户告诉模拟器陷阱参数的方式：SPEC 允许用调试 SVC 或固定日志标记二选一。
+3. [x] 用户告诉模拟器陷阱参数的方式：SPEC 允许用调试 SVC 或固定日志标记二选一。
    用日志标记就不必改 Symbian exec 表，实现更简单。
 4. [ ] GDB：确认 EKA2L1 Qt 前端打开 `enable-gdb-stub` 后，`gdb-multiarch` 能连上并在陷阱处停下（D6）。
-5. [ ] 自检程序 `selftest`（作为 runtime 的另一个 target，或者单独的 SDK 项目）：
+   **受阻**：EKA2L1 gdbstub 本身有缺陷，见日志。
+5. [x] 自检程序 `selftest`（作为 runtime 的另一个 target，或者单独的 SDK 项目）：
    - `RChunk::CreateLocalCode` 分配内存，写入 ARMv6 机器码，调用 `User::IMB_Range` 后执行，
      检查返回值；
    - 同一个 chunk 里写入数据再执行代码（R7）；
    - LDREX/STREX 及其 B/H/D 变体、CLREX（R8）；
    - 在两个线程里分别切到 256KB 对齐的槽位栈，用 TLS 桩算出各自的 TLS 基址（R4）；
    - 故意读一次 `0x00100004`：陷阱打开时日志里出现 `MISSED_RELOC`，并命中 GDB 断点。
-6. [ ] 门禁：在 dynarmic 和 dyncom 两个后端各跑一遍自检程序。证据写到下方日志里。
+6. [x] 门禁：在 dynarmic 和 dyncom 两个后端各跑一遍自检程序。证据写到下方日志里。
 
 ## 日志
 
@@ -48,3 +49,32 @@ SPEC M0 按 D2、D6 修订后的内容：
 - 新增 `scripts/bootstrap.sh`（整机准备，可重复执行）和 `scripts/migrate.sh`（在 Mac 上编排迁移）。
   bootstrap 已在 evoxt 上实跑通过，migrate 做过 dry-run，目标端 deploy key 那一段也实跑过。
   完整迁移到另一台服务器还没实际做过。
+
+### 2026-12-11 M0
+
+- 陷阱补丁 `eka2l1-patch/0001-3ds-reloc-trap.patch` 已应用到 `/root/EKA2L1`（基于 `157e0afdc`）并重编。
+  行为与日志格式见 `eka2l1-patch/README.md`。
+- 自检程序在 `selftest/`，用 `scripts/selftest.sh [--expect-trap]` 运行。机器码写进
+  `RChunk::CreateLocalCode` 分配的 chunk 执行。
+  808 上 CreateLocalCode 给的 chunk 在 `0x05A06000`，远离原始镜像范围。
+- 门禁结果（`selftest/.symbian/runs/` 下的运行目录在本机，不进仓库）：
+
+  | 后端 | 陷阱 | 结果 |
+  | --- | --- | --- |
+  | dynarmic | 开 | 11/11 通过；`MISSED_RELOC guest_pc=0x05A06110 orig_pc=0x00100110 addr=0x00100004 is_write=0` |
+  | dyncom | 开 | 11/11 通过；同上，另有 `MISSED_TLS guest_pc=0x05A06100 orig_pc=0x00100100` |
+  | dyncom | 关 | 11/11 通过，没有任何陷阱输出 |
+  | dynarmic | 关 | 11/11 通过，没有任何陷阱输出 |
+
+  dynarmic 报出的 PC 在这个用例里也是精确的，但 MISSED_TLS 只有 dyncom 有钩子。
+- 自检发现 dyncom 的 `STREXD` 只写入低 32 位（传了 `RM` 而不是拼好的 64 位值），高字被清零。
+  修复是 `eka2l1-patch/0002-dyncom-strexd-value.patch`，属于通用模拟器缺陷，适合提交 EKA2L1 上游（待用户决定）。
+- 另外两处 EKA2L1 与真机不一致，暂不处理，自检绕开了它们：
+  - 访问错误杀线程用的是 `terminate`（`ExitType()==1`），真机是 `KERN-EXEC 3` panic。退出原因 3 本身正确，
+    可以从 logon 的完成码拿到。
+  - 808 上 `RThread::ExitReason()` 返回 `0x004C0047` 这样的垃圾值，怀疑是 Belle FP2 exec 重编号没覆盖到。
+- GDB 受阻：打开 `enable-gdb-stub` 后前端启动时就阻塞等待连接，此时还没有客体线程。
+  gdb 连上后发 `m0,4`，gdbstub 的 `read_memory` 解引用空的 `current_thread`，模拟器 SIGSEGV，gdb-multiarch
+  随后 abort。`read_memory` 还会把 `< 0x400000` 的地址改写成进程数据段地址，和 3DS 原始地址范围冲突。
+  要继续 D6 需要先修 gdbstub。注意 gdbstub 监听 `0.0.0.0:24689`，只在调试时短暂打开。
+- 服务器升级到 2 核，新增 2GB swap（`/swapfile`，已写进 fstab），`ninja -j2` 不再触发 OOM。

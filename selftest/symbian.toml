@@ -1,0 +1,20 @@
+[project]
+name = "oot3d_selftest"
+kind = "e32-import"
+cmake_preset = "symbian-pic"
+uid3 = 0xe56eba07
+
+[package]
+uid = 0xe56eba07
+name = "oot3d_selftest"
+vendor = "Local development"
+executable_name = "oot3d_selftest.exe"
+version = [0, 1, 0]
+
+[application]
+caption = "oot3d_selftest"
+short_caption = "oot3d_selftest"
+icon = "icon.svg"
+
+# Add translations as [application.localizations.fr], with caption and
+# short_caption. The SDK compiles the menu resources; no RSS files are needed.

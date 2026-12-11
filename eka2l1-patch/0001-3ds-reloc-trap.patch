@@ -1,0 +1,672 @@
+diff --git a/src/emu/common/CMakeLists.txt b/src/emu/common/CMakeLists.txt
+index 0adfc22ee..642a3bdd6 100644
+--- a/src/emu/common/CMakeLists.txt
++++ b/src/emu/common/CMakeLists.txt
+@@ -39,6 +39,7 @@ add_library(common
+         include/common/dictcomp.h
+         include/common/dynamicfile.h
+         include/common/fileutils.h
++        include/common/guest_trap.h
+         include/common/flate.h
+         include/common/hash.h
+         include/common/ini.h
+@@ -84,6 +85,7 @@ add_library(common
+         src/dynamicfile.cpp
+         src/fileutils.cpp
+         src/flate.cpp
++        src/guest_trap.cpp
+         src/hash.cpp
+         src/ini.cpp
+         src/language.cpp
+diff --git a/src/emu/common/include/common/guest_trap.h b/src/emu/common/include/common/guest_trap.h
+new file mode 100644
+index 000000000..941da657d
+--- /dev/null
++++ b/src/emu/common/include/common/guest_trap.h
+@@ -0,0 +1,61 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++// Diagnostic trap for code relocated from a foreign image: accesses into the image's
++// original address range are logged as missed relocations. Off unless OOT3D_TRAP_ENABLE=1.
++namespace eka2l1::common::guest_trap {
++    enum access_kind : int {
++        access_read = 0,
++        access_write = 1,
++        access_exec = 2
++    };
++
++    enum access_action {
++        action_normal,
++        action_skip_tlb,
++        action_fault
++    };
++
++    constexpr std::uint32_t ORIGINAL_IMAGE_BASE = 0x00100000;
++
++    // Zero while disarmed, so the range test fails on its first compare.
++    extern std::uint32_t armed_image_end;
++
++    inline bool in_range(const std::uint32_t addr) {
++        return (addr < armed_image_end) && (addr >= ORIGINAL_IMAGE_BASE);
++    }
++
++    bool enabled();
++
++    // Parses an "OOT3D_TRAP ..." debug print. Returns true if the trap window changed.
++    bool handle_marker(const std::string &line);
++
++    access_action check_access(const std::uint32_t addr, const std::uint32_t pc, const std::uint32_t lr,
++        const access_kind kind, const bool mapped);
++
++    void check_tls_read(const std::uint32_t pc, const std::uint32_t lr);
++
++    // True once after a hit that should stop in the debugger.
++    bool take_pending_break();
++}
+diff --git a/src/emu/common/src/guest_trap.cpp b/src/emu/common/src/guest_trap.cpp
+new file mode 100644
+index 000000000..e48461ed4
+--- /dev/null
++++ b/src/emu/common/src/guest_trap.cpp
+@@ -0,0 +1,199 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <common/guest_trap.h>
++#include <common/log.h>
++
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_set>
++
++namespace eka2l1::common::guest_trap {
++    std::uint32_t armed_image_end = 0;
++
++    namespace {
++        constexpr std::size_t MAX_UNIQUE_REPORTS = 4096;
++        constexpr const char *MARKER = "OOT3D_TRAP";
++
++        struct trap_state {
++            std::mutex lock;
++            std::uint32_t chunk_base = 0;
++            std::uint32_t chunk_end = 0;
++            std::uint32_t delta = 0;
++            bool break_on_hit = false;
++            bool pending_break = false;
++            bool limit_reported = false;
++            std::unordered_set<std::uint64_t> reloc_seen;
++            std::unordered_set<std::uint32_t> tls_seen;
++        };
++
++        trap_state &state() {
++            static trap_state s;
++            return s;
++        }
++
++        bool env_flag(const char *name) {
++            const char *value = std::getenv(name);
++            return value && (std::strcmp(value, "1") == 0);
++        }
++
++        bool parse_field(const std::string &line, const char *key, std::uint32_t &out) {
++            const std::string needle = std::string(key) + "=";
++            const std::size_t pos = line.find(needle);
++
++            if (pos == std::string::npos) {
++                return false;
++            }
++
++            char *end = nullptr;
++            const unsigned long value = std::strtoul(line.c_str() + pos + needle.size(), &end, 0);
++
++            if (end == line.c_str() + pos + needle.size()) {
++                return false;
++            }
++
++            out = static_cast<std::uint32_t>(value);
++            return true;
++        }
++
++        bool in_chunk(const trap_state &s, const std::uint32_t addr) {
++            return (addr >= s.chunk_base) && (addr < s.chunk_end);
++        }
++
++        std::uint32_t original_pc(const trap_state &s, const std::uint32_t pc) {
++            return in_chunk(s, pc) ? (pc - s.delta) : 0xFFFFFFFF;
++        }
++
++        bool note_unique(trap_state &s, const std::size_t current_size) {
++            if (current_size < MAX_UNIQUE_REPORTS) {
++                return true;
++            }
++
++            if (!s.limit_reported) {
++                s.limit_reported = true;
++                LOG_ERROR(MEMORY, "OOT3D_TRAP report limit of {} unique hits reached", MAX_UNIQUE_REPORTS);
++            }
++
++            return false;
++        }
++    }
++
++    bool enabled() {
++        static const bool value = env_flag("OOT3D_TRAP_ENABLE");
++        return value;
++    }
++
++    bool handle_marker(const std::string &line) {
++        if (!enabled() || (line.compare(0, std::strlen(MARKER), MARKER) != 0)) {
++            return false;
++        }
++
++        trap_state &s = state();
++        const std::lock_guard<std::mutex> guard(s.lock);
++
++        if (line.find(" off") != std::string::npos) {
++            armed_image_end = 0;
++            s.chunk_base = s.chunk_end = s.delta = 0;
++            LOG_ERROR(MEMORY, "OOT3D_TRAP disarmed");
++            return true;
++        }
++
++        std::uint32_t base = 0;
++        std::uint32_t end = 0;
++        std::uint32_t image_end = 0;
++        std::uint32_t delta = 0;
++
++        if (!parse_field(line, "base", base) || !parse_field(line, "end", end) || !parse_field(line, "img_end", image_end)
++            || !parse_field(line, "delta", delta) || (end <= base) || (image_end <= ORIGINAL_IMAGE_BASE)
++            || (delta != base - ORIGINAL_IMAGE_BASE)) {
++            LOG_ERROR(MEMORY, "OOT3D_TRAP malformed marker ignored: {}", line);
++            return false;
++        }
++
++        s.chunk_base = base;
++        s.chunk_end = end;
++        s.delta = delta;
++        s.break_on_hit = env_flag("OOT3D_TRAP_BREAK");
++        s.pending_break = false;
++        s.limit_reported = false;
++        s.reloc_seen.clear();
++        s.tls_seen.clear();
++        armed_image_end = image_end;
++
++        LOG_ERROR(MEMORY, "OOT3D_TRAP armed base=0x{:08X} end=0x{:08X} img_end=0x{:08X} delta=0x{:08X} break={}",
++            base, end, image_end, delta, s.break_on_hit ? 1 : 0);
++        return true;
++    }
++
++    access_action check_access(const std::uint32_t addr, const std::uint32_t pc, const std::uint32_t lr,
++        const access_kind kind, const bool mapped) {
++        trap_state &s = state();
++        const std::lock_guard<std::mutex> guard(s.lock);
++
++        if (!in_range(addr) || in_chunk(s, addr)) {
++            return action_normal;
++        }
++
++        // Mapped pages above the null-trap region may belong to an ordinary chunk;
++        // only guest code touching them is suspect.
++        if (mapped && (kind != access_exec) && !in_chunk(s, pc)) {
++            return action_skip_tlb;
++        }
++
++        const std::uint64_t key = (static_cast<std::uint64_t>(pc) << 32) | addr;
++
++        if ((s.reloc_seen.count(key) == 0) && note_unique(s, s.reloc_seen.size())) {
++            s.reloc_seen.insert(key);
++            LOG_ERROR(MEMORY, "MISSED_RELOC guest_pc=0x{:08X} orig_pc=0x{:08X} lr=0x{:08X} addr=0x{:08X} is_write={}",
++                pc, original_pc(s, pc), lr, addr, static_cast<int>(kind));
++        }
++
++        if (!s.break_on_hit) {
++            return action_skip_tlb;
++        }
++
++        s.pending_break = true;
++        return action_fault;
++    }
++
++    void check_tls_read(const std::uint32_t pc, const std::uint32_t lr) {
++        trap_state &s = state();
++        const std::lock_guard<std::mutex> guard(s.lock);
++
++        if (!armed_image_end || !in_chunk(s, pc) || s.tls_seen.count(pc)) {
++            return;
++        }
++
++        if (note_unique(s, s.tls_seen.size())) {
++            s.tls_seen.insert(pc);
++            LOG_ERROR(MEMORY, "MISSED_TLS guest_pc=0x{:08X} orig_pc=0x{:08X} lr=0x{:08X}", pc, original_pc(s, pc), lr);
++        }
++    }
++
++    bool take_pending_break() {
++        trap_state &s = state();
++        const std::lock_guard<std::mutex> guard(s.lock);
++
++        const bool result = s.pending_break;
++        s.pending_break = false;
++
++        return result;
++    }
++}
+diff --git a/src/emu/cpu/src/dyncom/armstate.cpp b/src/emu/cpu/src/dyncom/armstate.cpp
+index 69aaac9e0..6456034dc 100644
+--- a/src/emu/cpu/src/dyncom/armstate.cpp
++++ b/src/emu/cpu/src/dyncom/armstate.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <common/bytes.h>
++#include <common/guest_trap.h>
+ #include <common/log.h>
+ #include <cpu/dyncom/arm_dyncom.h>
+ #include <cpu/dyncom/armstate.h>
+@@ -366,8 +367,13 @@ std::uint32_t ARMul_State::ReadCP15Register(std::uint32_t crn, std::uint32_t opc
+         if (opcode_2 == 2)
+             return CP15[CP15_THREAD_UPRW];
+ 
+-        if (opcode_2 == 3)
++        if (opcode_2 == 3) {
++            if (eka2l1::common::guest_trap::armed_image_end) {
++                eka2l1::common::guest_trap::check_tls_read(Reg[15], Reg[14]);
++            }
++
+             return CP15[CP15_THREAD_URO];
++        }
+     }
+ 
+     if (InAPrivilegedMode()) {
+diff --git a/src/emu/kernel/src/kernel.cpp b/src/emu/kernel/src/kernel.cpp
+index 3114ada86..9f28a3f08 100644
+--- a/src/emu/kernel/src/kernel.cpp
++++ b/src/emu/kernel/src/kernel.cpp
+@@ -35,6 +35,7 @@
+ #include <common/configure.h>
+ #include <common/cvt.h>
+ #include <common/fileutils.h>
++#include <common/guest_trap.h>
+ #include <common/log.h>
+ #include <common/path.h>
+ #include <common/virtualmem.h>
+@@ -387,6 +388,19 @@ namespace eka2l1 {
+                 return true;
+             }
+ 
++            // A connected debugger takes over at the faulting instruction instead of a kill.
++            if (common::guest_trap::take_pending_break()) {
++                bool notified = false;
++                for (auto &breakpoint_callback_func : breakpoint_callbacks_) {
++                    breakpoint_callback_func(core, crr_thread(), core->get_pc());
++                    notified = true;
++                }
++
++                if (notified) {
++                    return true;
++                }
++            }
++
+             LOG_ERROR(KERNEL, "Access violation {} address 0x{:X} in thread {}", (exception_type == arm::exception_type_access_violation_read) ? "reading" : "writing", exception_data, crr_thread()->name());
+             break;
+ 
+diff --git a/src/emu/kernel/src/svc.cpp b/src/emu/kernel/src/svc.cpp
+index f9a2a1371..856a9a199 100644
+--- a/src/emu/kernel/src/svc.cpp
++++ b/src/emu/kernel/src/svc.cpp
+@@ -18,6 +18,7 @@
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <common/guest_trap.h>
+ #include <common/path_types.h>
+ #include <common/uid.h>
+ #include <utils/chunk.h>
+@@ -3241,7 +3242,12 @@ namespace eka2l1::epoc {
+             return;
+         }
+ 
+-        LOG_TRACE(EMULATED_STDOUT, "{}", tdes->to_std_string(kern->crr_process()));
++        const std::string message = tdes->to_std_string(kern->crr_process());
++        LOG_TRACE(EMULATED_STDOUT, "{}", message);
++
++        if (common::guest_trap::enabled() && common::guest_trap::handle_marker(message)) {
++            kern->get_cpu()->flush_tlb();
++        }
+     }
+ 
+     std::int32_t debug_command_do_read_write(kernel_system *kern, const std::uint32_t thread_id,
+diff --git a/src/emu/mem/include/mem/mmu.h b/src/emu/mem/include/mem/mmu.h
+index 8b1f3be1d..542543b3f 100644
+--- a/src/emu/mem/include/mem/mmu.h
++++ b/src/emu/mem/include/mem/mmu.h
+@@ -20,6 +20,7 @@
+ #pragma once
+ 
+ #include <common/atomic.h>
++#include <common/guest_trap.h>
+ 
+ #include <mem/page.h>
+ #include <memory>
+@@ -55,6 +56,7 @@ namespace eka2l1::mem {
+         bool write_64bit_data(const vm_address addr, std::uint64_t *data);
+ 
+         bool read_code(const vm_address addr, std::uint32_t *data);
++        bool check_exclusive_trap(const vm_address addr);
+ 
+     public:
+         arm::core *cpu_;
+@@ -79,6 +81,10 @@ namespace eka2l1::mem {
+          */
+         template <typename T>
+         std::int32_t write_exclusive(const address addr, T value, T expected) {
++            if (common::guest_trap::in_range(addr) && !check_exclusive_trap(addr)) {
++                return -1;
++            }
++
+             auto *real_ptr = reinterpret_cast<volatile T *>(get_host_pointer(addr));
+ 
+             if (!real_ptr) {
+diff --git a/src/emu/mem/src/mmu.cpp b/src/emu/mem/src/mmu.cpp
+index 5ac050a35..041762490 100644
+--- a/src/emu/mem/src/mmu.cpp
++++ b/src/emu/mem/src/mmu.cpp
+@@ -17,6 +17,7 @@
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <common/guest_trap.h>
+ #include <common/log.h>
+ #include <config/config.h>
+ #include <cpu/arm_interface.h>
+@@ -27,6 +28,27 @@
+ #include <mem/model/multiple/mmu.h>
+ 
+ namespace eka2l1::mem {
++    namespace {
++        // Returns false when the access must fail. Trapped pages stay out of the CPU TLB
++        // so every later access reaches this check again.
++        bool check_guest_trap(arm::core *cpu, const vm_address addr, const common::guest_trap::access_kind kind,
++            const bool mapped, bool &fill_tlb) {
++            if (!common::guest_trap::in_range(addr)) {
++                return true;
++            }
++
++            const common::guest_trap::access_action action = common::guest_trap::check_access(addr, cpu->get_pc(),
++                cpu->get_lr(), kind, mapped);
++
++            if (action == common::guest_trap::action_normal) {
++                return true;
++            }
++
++            fill_tlb = false;
++            return action != common::guest_trap::action_fault;
++        }
++    }
++
+     mmu_base::mmu_base(control_base *manager, arm::core *cpu, config::state *conf)
+         : manager_(manager)
+         , cpu_(cpu)
+@@ -78,6 +100,11 @@ namespace eka2l1::mem {
+ 
+     bool mmu_base::read_8bit_data(const vm_address addr, std::uint8_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_read, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -90,14 +117,21 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Read 1 byte from address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+ 
+     bool mmu_base::read_16bit_data(const vm_address addr, std::uint16_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_read, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -110,14 +144,21 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Read 2 bytes from address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+ 
+     bool mmu_base::read_32bit_data(const vm_address addr, std::uint32_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_read, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -130,14 +171,21 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Read 4 bytes from address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+ 
+     bool mmu_base::read_64bit_data(const vm_address addr, std::uint64_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_read, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -150,14 +198,21 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Read 8 bytes from address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+ 
+     bool mmu_base::write_8bit_data(const vm_address addr, std::uint8_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_write, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -170,14 +225,21 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Write 1 byte to address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+ 
+     bool mmu_base::write_16bit_data(const vm_address addr, std::uint16_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_write, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -190,14 +252,21 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Write 2 bytes to address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+ 
+     bool mmu_base::write_32bit_data(const vm_address addr, std::uint32_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_write, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -210,14 +279,21 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Write 4 bytes to address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+ 
+     bool mmu_base::write_64bit_data(const vm_address addr, std::uint64_t *data) {
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_write, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -230,8 +306,10 @@ namespace eka2l1::mem {
+             LOG_TRACE(MEMORY, "Write 8 bytes to address 0x{:X}", addr);
+         }
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
+@@ -243,6 +321,11 @@ namespace eka2l1::mem {
+         // pointer, not the instruction word, so reads stay current; SMC still
+         // invalidates the entry through make_dirty / imb_range.
+         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
++        bool fill_tlb = true;
++        if (!check_guest_trap(cpu_, addr, common::guest_trap::access_exec, inf && inf->host_addr, fill_tlb)) {
++            return false;
++        }
++
+         if (!inf || !inf->host_addr) {
+             return false;
+         }
+@@ -250,9 +333,16 @@ namespace eka2l1::mem {
+         *data = *reinterpret_cast<std::uint32_t *>(
+             reinterpret_cast<std::uint8_t *>(inf->host_addr) + (addr & manager_->offset_mask_));
+ 
+-        cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
+-            inf->perm);
++        if (fill_tlb) {
++            cpu_->set_tlb_page(addr & ~manager_->offset_mask_, reinterpret_cast<std::uint8_t *>(inf->host_addr),
++                inf->perm);
++        }
+ 
+         return true;
+     }
++
++    bool mmu_base::check_exclusive_trap(const vm_address addr) {
++        bool fill_tlb = true;
++        return check_guest_trap(cpu_, addr, common::guest_trap::access_write, get_host_pointer(addr) != nullptr, fill_tlb);
++    }
+ }
