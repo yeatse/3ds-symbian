@@ -9,7 +9,7 @@ namespace oot3d {
 
 inline constexpr std::uint32_t kRelocMagic = 0x434C524F;  // 'ORLC'
 inline constexpr std::uint32_t kPatchMagic = 0x4354504F;  // 'OPTC'
-inline constexpr std::uint32_t kFormatVersion = 1;
+inline constexpr std::uint32_t kFormatVersion = 2;
 inline constexpr std::uint32_t kOrigImageBase = 0x00100000;
 
 struct RelocHeader {
@@ -45,6 +45,7 @@ enum PatchType : std::uint8_t {
   PATCH_SVC_INLINE_BL = 2,  // BL; only where LR is proven dead
   PATCH_TLS_TAIL_B = 3,     // B __tls_stub_r0 at a TLS getter entry
   PATCH_TLS_INLINE_BL = 4,  // BL(cond) __tls_stub_rX replacing one MRC
+  PATCH_TLS_SITE_B = 5,     // B(cond) to a per-site stub: Rd = TLS, B site+4
 };
 
 struct PatchEntry {

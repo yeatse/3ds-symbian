@@ -60,7 +60,7 @@ SVC 编号分布（编号 < 0x80，次数）：0x32×112、0x23×62、0x28×33�
 | 跳转表 / 未解析的间接跳转 | 433 / 511 |
 | SVC 站点 | 264（5 处带条件） |
 | MRC TPIDRURO 站点 | 127（1 处带条件），Rd：r4×111、r0×11、r1×3、r2×1、r5×1 |
-| 补丁 | `SVC_INLINE_BL` 248、`SVC_WRAPPER_B` 16、`TLS_INLINE_BL` 123，另有 4 处 MRC 待定 |
+| 补丁 | `SVC_INLINE_BL` 248、`SVC_WRAPPER_B` 16、`TLS_INLINE_BL` 123、`TLS_SITE_B` 4 |
 | 重定位 | `IMG_DELTA` 34,660、`SHARED_CONFIG` 2、`SHARED_PAGE` 7、`APP_HEAP_BASE` 0 |
 
 SVC 编号分布：0x32×112、0x23×66、0x28×33、0x0A×15、0x18×9、0x19×7、0x03×3、0x1F×2、0x20×2，

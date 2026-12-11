@@ -30,9 +30,10 @@ def test_patch_round_trip(tmp_path):
     entries = [
         PatchEntry(0x100, PatchType.TLS_INLINE_BL, 3, 0x0),
         PatchEntry(0x10, PatchType.SVC_WRAPPER_B, 0x32),
+        PatchEntry(0x200, PatchType.TLS_SITE_B, 4, 0x1),
     ]
     write_patch(path, entries)
-    assert path.stat().st_size == 12 + 2 * 8
+    assert path.stat().st_size == 12 + 3 * 8
     assert path.read_bytes()[:4] == b"OPTC"
     assert read_patch(path) == sorted(entries)
 
@@ -53,6 +54,8 @@ def test_reloc_rejects_invalid(tmp_path, entries):
 def test_patch_rejects_bad_register(tmp_path):
     with pytest.raises(FormatError):
         write_patch(tmp_path / "x", [PatchEntry(0, PatchType.TLS_TAIL_B, 13)])
+    with pytest.raises(FormatError):
+        write_patch(tmp_path / "x", [PatchEntry(0, PatchType.TLS_SITE_B, 13)])
 
 
 def test_truncated_file_is_an_error(tmp_path):

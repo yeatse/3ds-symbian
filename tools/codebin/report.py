@@ -101,13 +101,18 @@ def render(layout: dict, image_end: int, dis: Disassembly, f: Findings) -> str:
         f"Rd: {', '.join(f'r{k}x{v}' for k, v in sorted(Counter(s.insn.mrc_tls_rd for s in f.mrc_sites).items()))}"
     )
     w(
-        f"  TLS_TAIL_B: {patch_counts[PatchType.TLS_TAIL_B]}, TLS_INLINE_BL: {patch_counts[PatchType.TLS_INLINE_BL]}"
+        f"  TLS_TAIL_B: {patch_counts[PatchType.TLS_TAIL_B]}, "
+        f"TLS_INLINE_BL: {patch_counts[PatchType.TLS_INLINE_BL]}, "
+        f"TLS_SITE_B: {patch_counts[PatchType.TLS_SITE_B]}"
     )
-    live = [s for s in f.mrc_sites if s.patch is None]
-    w(
-        f"  inline MRC with LR live (needs a hand-written or specialised trampoline): {'yes' if live else 'no'} ({len(live)})"
-    )
+    live = [s for s in f.mrc_sites if s.lr_live]
+    w(f"  inline MRC with LR live: {'yes' if live else 'no'} ({len(live)})")
     for s in live:
+        kind = s.patch.type.name if s.patch else s.problem
+        w(f"    {s.insn.addr:#010x} {s.insn.text}: {kind}")
+    unhandled = [s for s in f.mrc_sites if s.patch is None]
+    w(f"  unhandled: {len(unhandled)}")
+    for s in unhandled:
         w(f"    {s.insn.addr:#010x} {s.insn.text}: {s.problem}")
     w("")
 

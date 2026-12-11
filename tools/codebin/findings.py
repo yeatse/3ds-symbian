@@ -186,7 +186,9 @@ def find_patches(dis: Disassembly, live: dict[int, bool], f: Findings):
                     _offset(insn.addr), PatchType.TLS_INLINE_BL, rd, insn.cond
                 )
             else:
-                site.problem = "LR live after inline MRC"
+                site.patch = PatchEntry(
+                    _offset(insn.addr), PatchType.TLS_SITE_B, rd, insn.cond
+                )
             f.mrc_sites.append(site)
     bodies: dict[int, set[tuple[int, ...]]] = {}
     for site in f.svc_sites:

@@ -2,7 +2,8 @@
 
 The gate (SPEC section 4, M1) applies every patch and checks with Capstone
 that each patched word is an equal-length ARM B/BL that keeps the original
-condition and lands in the trampoline area.
+condition and lands in the trampoline area. Per-site TLS stubs must compute
+Rd from SP and branch back to the instruction after the site.
 """
 
 import struct
@@ -11,8 +12,19 @@ from pathlib import Path
 import pytest
 from analyze_codebin import analyze, load_image
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, Cs
-from capstone.arm import ARM_INS_B, ARM_INS_BL, ARM_OP_IMM
-from codebin.patching import TRAMPOLINE_AREA_SIZE, apply_patches
+from capstone.arm import (
+    ARM_INS_B,
+    ARM_INS_BL,
+    ARM_OP_IMM,
+    ARM_REG_R0,
+    ARM_REG_SP,
+)
+from codebin.patching import (
+    TRAMPOLINE_AREA_SIZE,
+    apply_patches,
+    tls_site_stub,
+    trampoline_address,
+)
 from patch_format import (
     ORIG_IMAGE_BASE,
     PatchEntry,
@@ -72,7 +84,7 @@ CODE = {
     WRAPPER + 0x14: BX_LR,
     TLS_GETTER + 0x0: mrc_tls(0),
     TLS_GETTER + 0x4: BX_LR,
-    # LR live after an inline MRC: needs a special trampoline.
+    # LR live after an inline MRC: per-site stub.
     LEAF_MRC + 0x0: mrc_tls(0),
     LEAF_MRC + 0x4: 0xE2800004,  # add r0, r0, #4
     LEAF_MRC + 0x8: BX_LR,
@@ -132,6 +144,7 @@ def test_patches_follow_lr_liveness(synthetic):
             PatchEntry(off(WRAPPER), PatchType.SVC_WRAPPER_B, 0x35),
             PatchEntry(off(TLS_GETTER), PatchType.TLS_TAIL_B, 0),
             PatchEntry(off(TAIL_SVC + 0x0C), PatchType.SVC_WRAPPER_B, 0x09),
+            PatchEntry(off(LEAF_MRC), PatchType.TLS_SITE_B, 0),
         ]
     )
     problems = [
@@ -139,7 +152,7 @@ def test_patches_follow_lr_liveness(synthetic):
         for s in found.mrc_sites + found.svc_sites
         if s.patch is None
     ]
-    assert problems == [(LEAF_MRC, "LR live after inline MRC")]
+    assert problems == []
 
 
 def test_relocations_skip_text_and_odd_values(synthetic):
@@ -185,8 +198,28 @@ def check_patched(image: bytes, image_end: int, patches: list[PatchEntry]):
             target is not None
             and image_end <= target < image_end + TRAMPOLINE_AREA_SIZE
         ), f"{site:#x} -> {target}"
+        if entry.type == PatchType.TLS_SITE_B:
+            check_site_stub(
+                cs,
+                site,
+                trampoline_address(image_end, entry, patches),
+                entry.arg0,
+            )
     changed = [i for i in range(len(image)) if image[i] != patched[i]]
     assert {i & ~3 for i in changed} <= {e.img_offset for e in patches}
+
+
+def check_site_stub(cs: Cs, site: int, stub: int, rd: int):
+    words = tls_site_stub(site, stub, rd)
+    code = b"".join(w.to_bytes(4, "little") for w in words)
+    first, second, back = cs.disasm(code, stub)
+    reg = ARM_REG_R0 + rd
+    assert [i.mnemonic for i in (first, second, back)] == ["bic", "bic", "b"]
+    assert [o.reg for o in first.operands[:2]] == [reg, ARM_REG_SP]
+    assert [o.reg for o in second.operands[:2]] == [reg, reg]
+    assert first.operands[2].imm == 0x3FC00
+    assert second.operands[2].imm == 0x3FC
+    assert back.operands[0].imm == site + 4 and words[2] >> 28 == 0xE
 
 
 def test_gate_synthetic(synthetic):

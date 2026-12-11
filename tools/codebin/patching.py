@@ -15,17 +15,37 @@ _REGION = {
     PatchType.SVC_WRAPPER_B: 0x0800,
     PatchType.TLS_INLINE_BL: 0x1000,
     PatchType.TLS_TAIL_B: 0x1000,  # the same per-register stub serves both
+    PatchType.TLS_SITE_B: 0x2000,  # one stub per site, in img_offset order
 }
 _LINK = {
     PatchType.SVC_INLINE_BL: True,
     PatchType.SVC_WRAPPER_B: False,
     PatchType.TLS_INLINE_BL: True,
     PatchType.TLS_TAIL_B: False,
+    PatchType.TLS_SITE_B: False,
 }
 
 
-def trampoline_address(image_end: int, entry: PatchEntry) -> int:
-    return image_end + _REGION[entry.type] + entry.arg0 * _SLOT
+def trampoline_address(
+    image_end: int, entry: PatchEntry, entries: list[PatchEntry]
+) -> int:
+    if entry.type == PatchType.TLS_SITE_B:
+        sites = sorted(
+            e.img_offset for e in entries if e.type == PatchType.TLS_SITE_B
+        )
+        index = sites.index(entry.img_offset)
+    else:
+        index = entry.arg0
+    return image_end + _REGION[entry.type] + index * _SLOT
+
+
+def tls_site_stub(site: int, stub: int, rd: int) -> list[int]:
+    """Rd = SP with the low 18 bits cleared, then back to the next insn."""
+    return [
+        0xE3C00000 | 13 << 16 | rd << 12 | 0xBFF,  # bic rd, sp, #0x3fc00
+        0xE3C00000 | rd << 16 | rd << 12 | 0xFFF,  # bic rd, rd, #0x3fc
+        encode_branch(stub + 8, site + 4, link=False),
+    ]
 
 
 def encode_branch(site: int, target: int, link: bool, cond: int = 0xE) -> int:
@@ -47,7 +67,7 @@ def apply_patches(
         site = ORIG_IMAGE_BASE + entry.img_offset
         word = encode_branch(
             site,
-            trampoline_address(image_end, entry),
+            trampoline_address(image_end, entry, entries),
             _LINK[entry.type],
             entry.cond,
         )

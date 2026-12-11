@@ -10,7 +10,7 @@ from pathlib import Path
 
 RELOC_MAGIC = 0x434C524F  # 'ORLC'
 PATCH_MAGIC = 0x4354504F  # 'OPTC'
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 ORIG_IMAGE_BASE = 0x00100000
 
 _RELOC_HEADER = struct.Struct("<5I")
@@ -31,6 +31,7 @@ class PatchType(enum.IntEnum):
     SVC_INLINE_BL = 2
     TLS_TAIL_B = 3
     TLS_INLINE_BL = 4
+    TLS_SITE_B = 5
 
 
 @dataclass(frozen=True, order=True)
@@ -80,7 +81,7 @@ def read_reloc(path: Path) -> tuple[int, list[RelocEntry]]:
     data = path.read_bytes()
     magic, version, base, end, count = _unpack(_RELOC_HEADER, data, 0)
     if magic != RELOC_MAGIC or version != FORMAT_VERSION:
-        raise FormatError("not a version 1 oot3d.reloc")
+        raise FormatError("not a version 2 oot3d.reloc")
     if base != ORIG_IMAGE_BASE:
         raise FormatError(f"unexpected image base {base:#x}")
     entries = []
@@ -105,7 +106,11 @@ def write_patch(path: Path, entries: list[PatchEntry]):
             raise FormatError(f"unaligned patch {entry.img_offset:#x}")
         if not 0 <= entry.cond <= 0xE:
             raise FormatError(f"invalid condition {entry.cond:#x}")
-        if entry.type in (PatchType.TLS_TAIL_B, PatchType.TLS_INLINE_BL):
+        if entry.type in (
+            PatchType.TLS_TAIL_B,
+            PatchType.TLS_INLINE_BL,
+            PatchType.TLS_SITE_B,
+        ):
             if not 0 <= entry.arg0 <= 12:
                 raise FormatError(f"invalid TLS register r{entry.arg0}")
         data += _PATCH_ENTRY.pack(
@@ -118,7 +123,7 @@ def read_patch(path: Path) -> list[PatchEntry]:
     data = path.read_bytes()
     magic, version, count = _unpack(_PATCH_HEADER, data, 0)
     if magic != PATCH_MAGIC or version != FORMAT_VERSION:
-        raise FormatError("not a version 1 oot3d.patch")
+        raise FormatError("not a version 2 oot3d.patch")
     entries = []
     for index in range(count):
         offset = _PATCH_HEADER.size + index * _PATCH_ENTRY.size
