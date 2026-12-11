@@ -112,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.no_romfs:
             romfs_start, romfs_size = ncch["romfs"]
-            image = output / "romfs.bin"
+            image = output / "romfs.ivfc"
             cia.seek(romfs_start)
             with image.open("wb") as stream:
                 remaining = romfs_size
@@ -125,6 +125,13 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.rmtree(target)
             with RomFSReader(image) as romfs:
                 _extract_tree(romfs, "/", target)
+                level3 = romfs.lv3_offset
+            # fs:USER serves the SelfNCCH RomFS from level 3 on, as one file.
+            with image.open("rb") as source, (output / "romfs.bin").open(
+                "wb"
+            ) as stream:
+                source.seek(level3)
+                shutil.copyfileobj(source, stream, 1 << 20)
             image.unlink()
 
     info = {

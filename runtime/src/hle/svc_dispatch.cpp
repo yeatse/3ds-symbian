@@ -245,7 +245,21 @@ void ResourceLimitValues(SvcFrame& f) {
   f.r[0] = kResultSuccess;
 }
 
+TInt gTraceLeft = 0;
+
+void Trace(uint32_t number, const SvcFrame& f) {
+  --gTraceLeft;
+  const KThread* thread = CurrentThread();
+  RDebug::Printf(
+      "OOT3D svc t=%u n=0x%02x r0=0x%x r1=0x%x r2=0x%x r3=0x%x lr=0x%08x",
+      thread ? thread->id : 0, number, f.r[0], f.r[1], f.r[2], f.r[3],
+      HostToOrig(f.lr));
+}
+
 void Dispatch(uint32_t number, SvcFrame& f) {
+  if (gTraceLeft > 0 && number != 0x28) {
+    Trace(number, f);
+  }
   switch (number) {
     case 0x01:
       Unlock();
@@ -343,6 +357,8 @@ void Dispatch(uint32_t number, SvcFrame& f) {
 
 }  // namespace
 
+void SetSvcTrace(int count) { gTraceLeft = count; }
+
 void Fatal(const char* what, uint32_t detail) {
   RDebug::Printf("OOT3D FATAL %s detail=0x%08x", what, detail);
   if (gCurrentFrame) {
@@ -356,7 +372,6 @@ void Fatal(const char* what, uint32_t detail) {
 
 [[noreturn]] void StartMainThread(uint32_t entry) {
   InitKernel();
-  InitMemory();
   RegisterServices();
   KThread* thread = new KThread;
   thread->id = gNextThreadId++;

@@ -16,6 +16,7 @@ _REGION = {
     PatchType.TLS_INLINE_BL: 0x1000,
     PatchType.TLS_TAIL_B: 0x1000,  # the same per-register stub serves both
     PatchType.TLS_SITE_B: 0x2000,  # one stub per site, in img_offset order
+    PatchType.HEAP_BASE_SITE: 0x2000,
 }
 _LINK = {
     PatchType.SVC_INLINE_BL: True,
@@ -23,16 +24,16 @@ _LINK = {
     PatchType.TLS_INLINE_BL: True,
     PatchType.TLS_TAIL_B: False,
     PatchType.TLS_SITE_B: False,
+    PatchType.HEAP_BASE_SITE: False,
 }
+PER_SITE = (PatchType.TLS_SITE_B, PatchType.HEAP_BASE_SITE)
 
 
 def trampoline_address(
     image_end: int, entry: PatchEntry, entries: list[PatchEntry]
 ) -> int:
-    if entry.type == PatchType.TLS_SITE_B:
-        sites = sorted(
-            e.img_offset for e in entries if e.type == PatchType.TLS_SITE_B
-        )
+    if entry.type in PER_SITE:
+        sites = sorted(e.img_offset for e in entries if e.type in PER_SITE)
         index = sites.index(entry.img_offset)
     else:
         index = entry.arg0
@@ -45,6 +46,15 @@ def tls_site_stub(site: int, stub: int, rd: int) -> list[int]:
         0xE3C00000 | 13 << 16 | rd << 12 | 0xBFF,  # bic rd, sp, #0x3fc00
         0xE3C00000 | rd << 16 | rd << 12 | 0xFFF,  # bic rd, rd, #0x3fc
         encode_branch(stub + 8, site + 4, link=False),
+    ]
+
+
+def heap_base_stub(site: int, stub: int, rd: int, heap_base: int) -> list[int]:
+    """Rd = heap base from the literal after the branch back."""
+    return [
+        0xE59F0000 | rd << 12,  # ldr rd, [pc]  (stub + 8)
+        encode_branch(stub + 4, site + 4, link=False),
+        heap_base,
     ]
 
 

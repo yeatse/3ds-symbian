@@ -22,6 +22,7 @@ from capstone.arm import (
 from codebin.patching import (
     TRAMPOLINE_AREA_SIZE,
     apply_patches,
+    heap_base_stub,
     tls_site_stub,
     trampoline_address,
 )
@@ -59,6 +60,11 @@ def svc(number: int, cond: int = 0xE) -> int:
 
 # Code pointers stored in data keep bits 8-15 non-zero, as almost all real ones do.
 PIC_LOADER = TEXT + 0x1A0
+# Startup grows the heap, then hands the allocator MOV-immediate 0x08000000.
+HEAP_INIT, HEAP_GROW, CONTROL_MEMORY, FLAG_TEST = (
+    TEXT + off for off in (0x1C0, 0x1E0, 0x200, 0x220)
+)
+MOV_R0_HEAP = 0xE3A00302  # mov r0, #0x8000000
 MAIN, WRAPPER, TLS_GETTER, LEAF_MRC, TAIL_SVC = (
     TEXT + off for off in (0x000, 0x040, 0x160, 0x070, 0x180)
 )
@@ -109,6 +115,25 @@ CODE = {
     PIC_LOADER + 0xC: BX_LR,
     PIC_LOADER + 0x10: WRAPPER,  # looks like a code pointer
     DATA + 0x18: MAIN + 0x14,  # constant that lands mid-function
+    HEAP_INIT + 0x00: PUSH_R4_LR,
+    HEAP_INIT + 0x04: bl(HEAP_INIT + 0x04, HEAP_GROW),
+    HEAP_INIT + 0x08: MOV_R0_HEAP,
+    HEAP_INIT + 0x0C: bl(HEAP_INIT + 0x0C, TLS_GETTER),
+    HEAP_INIT + 0x10: POP_R4_PC,
+    HEAP_GROW + 0x0: PUSH_R4_LR,
+    HEAP_GROW + 0x4: bl(HEAP_GROW + 0x4, CONTROL_MEMORY),
+    HEAP_GROW + 0x8: POP_R4_PC,
+    CONTROL_MEMORY + 0x00: 0xE52D0004,  # str r0, [sp, #-4]!
+    CONTROL_MEMORY + 0x04: svc(0x01),
+    CONTROL_MEMORY + 0x08: 0xE59D2000,  # ldr r2, [sp]
+    CONTROL_MEMORY + 0x0C: 0xE5821000,  # str r1, [r2]
+    CONTROL_MEMORY + 0x10: 0xE28DD004,  # add sp, sp, #4
+    CONTROL_MEMORY + 0x14: BX_LR,
+    # The same immediate as a flag, away from any heap call: left alone.
+    FLAG_TEST + 0x0: PUSH_R4_LR,
+    FLAG_TEST + 0x4: MOV_R0_HEAP,
+    FLAG_TEST + 0x8: bl(FLAG_TEST + 0x8, TLS_GETTER),
+    FLAG_TEST + 0xC: POP_R4_PC,
 }
 
 
@@ -117,7 +142,7 @@ def synthetic_layout() -> dict:
         return {"address": address, "pages": 1, "size": size}
 
     return {
-        "text": segment(TEXT, 0x200),
+        "text": segment(TEXT, 0x240),
         "rodata": segment(RODATA, 0x10),
         "data": segment(DATA, 0x20),
         "bss_size": 0,
@@ -154,6 +179,8 @@ def test_patches_follow_lr_liveness(synthetic):
             PatchEntry(off(TLS_GETTER), PatchType.TLS_TAIL_B, 0),
             PatchEntry(off(TAIL_SVC + 0x0C), PatchType.SVC_WRAPPER_B, 0x09),
             PatchEntry(off(LEAF_MRC), PatchType.TLS_SITE_B, 0),
+            PatchEntry(off(CONTROL_MEMORY), PatchType.SVC_WRAPPER_B, 0x01),
+            PatchEntry(off(HEAP_INIT + 0x08), PatchType.HEAP_BASE_SITE, 0),
         ]
     )
     problems = [
@@ -208,13 +235,11 @@ def check_patched(image: bytes, image_end: int, patches: list[PatchEntry]):
             target is not None
             and image_end <= target < image_end + TRAMPOLINE_AREA_SIZE
         ), f"{site:#x} -> {target}"
+        stub = trampoline_address(image_end, entry, patches)
         if entry.type == PatchType.TLS_SITE_B:
-            check_site_stub(
-                cs,
-                site,
-                trampoline_address(image_end, entry, patches),
-                entry.arg0,
-            )
+            check_site_stub(cs, site, stub, entry.arg0)
+        elif entry.type == PatchType.HEAP_BASE_SITE:
+            check_heap_stub(cs, site, stub, entry.arg0)
     changed = [i for i in range(len(image)) if image[i] != patched[i]]
     assert {i & ~3 for i in changed} <= {e.img_offset for e in patches}
 
@@ -230,6 +255,21 @@ def check_site_stub(cs: Cs, site: int, stub: int, rd: int):
     assert first.operands[2].imm == 0x3FC00
     assert second.operands[2].imm == 0x3FC
     assert back.operands[0].imm == site + 4 and words[2] >> 28 == 0xE
+
+
+def check_heap_stub(cs: Cs, site: int, stub: int, rd: int):
+    words = heap_base_stub(site, stub, rd, 0x0BADF000)
+    code = b"".join(w.to_bytes(4, "little") for w in words[:2])
+    load, back = cs.disasm(code, stub)
+    assert load.mnemonic == "ldr" and load.operands[0].reg == ARM_REG_R0 + rd
+    assert stub + 8 + load.operands[1].mem.disp == stub + 8
+    assert back.mnemonic == "b" and back.operands[0].imm == site + 4
+    assert words[1] >> 28 == 0xE and words[2] == 0x0BADF000
+
+
+def test_heap_immediates(synthetic):
+    _, _, found = synthetic
+    assert found.heap_immediates == [(HEAP_INIT + 0x08, True), (FLAG_TEST + 0x4, False)]
 
 
 def test_gate_synthetic(synthetic):

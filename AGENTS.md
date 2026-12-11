@@ -55,15 +55,16 @@ source scripts/env.sh
 pytest tests                                   # 工具单元测试
 tools/analyze_codebin.py --game local_assets/game --output local_assets/generated --layout-only
 (cd runtime && symbian app build --project .)  # 只构建 runtime
-(cd runtime && SYMBIAN_ATTACHED_TIMEOUT=60 ./run.sh)  # 构建、打 SIS、装进 EKA2L1、启动、截图
+scripts/run_runtime.sh 60                      # 构建、打 SIS、装进 EKA2L1、启动，打印 OOT3D 日志
 tools/validate_shaders.py path/to/shaders      # 严格校验 GLSL ES 1.00
 scripts/eka2l1_restart.sh OOT3D_TRAP_ENABLE=1  # 带环境变量重启模拟器
 ```
 
-`run.sh` 每次运行的证据都放在 `runtime/.symbian/runs/attached-*/`：`launch.json`、
+`scripts/run_runtime.sh` 每次运行的证据都放在 `runtime/.symbian/runs/attached-*/`：`launch.json`、
 `screenshot.png`，以及只截取这一次运行的 `emulator.log`。客体 panic 时退出码非零。
 验收时要看截图，并在日志里扫一遍 panic、access violation 和 `MISSED_RELOC`。
-新启动的应用要等大约 20 秒画面才稳定，`run.sh` 已经内置了这段等待。
+新启动的应用要等大约 20 秒画面才稳定。脚本只摘出 `OOT3D`、`MISSED_`、panic 和 access violation
+几类行，模拟器自己的错误（比如内核报的互斥量错误）要直接看 `emulator.log`。
 
 服务器只有 1 核 2GB 内存。EKA2L1 增量编译几个文件可以接受，全量重编要很久，尽量避免。
 不要在服务器上同时跑多个重编译任务。

@@ -3,6 +3,7 @@
 #include <e32debug.h>
 #include <f32file.h>
 
+#include "hle/memory.h"
 #include "patch_format.h"
 #include "runtime.h"
 #include "stack_tls.h"
@@ -24,6 +25,7 @@ _LIT(KConfigFile, "E:\\oot3d\\config.ini");
 constexpr uint32_t kSvcStubs = 0x0000;  // 16 bytes per SVC number < 0x80
 constexpr uint32_t kTlsStubs = 0x0800;  // 16 bytes per register r0-r12
 constexpr uint32_t kSiteStubs = 0x1000;
+constexpr uint32_t kOrigHeapBase = 0x08000000;
 constexpr uint32_t kWrappers = 0x4000;
 constexpr uint32_t kMaxSvc = 0x80;
 constexpr uint32_t kMaxWrapperWords = 24;
@@ -167,6 +169,17 @@ void CheckSite(const PatchEntry& entry) {
         Fatal("MRC patch does not match code.bin", entry.img_offset);
       }
       return;
+    case PATCH_HEAP_BASE_SITE: {
+      const uint32_t rotate = ((word >> 8) & 0xF) * 2;
+      const uint32_t imm = word & 0xFF;
+      const uint32_t value =
+          rotate ? (imm >> rotate) | (imm << (32 - rotate)) : imm;
+      if ((word & 0x0FFF0000) != 0x03A00000 || value != kOrigHeapBase ||
+          ((word >> 12) & 0xF) != entry.arg0 || cond != entry.cond) {
+        Fatal("heap base patch does not match code.bin", entry.img_offset);
+      }
+      return;
+    }
     case PATCH_SVC_WRAPPER_B:
       return;  // EmitWrapper checks the body
     default:
@@ -248,6 +261,9 @@ TInt ApplyRelocations(RFile& file, TInt count, const PatchEntry* patches,
         case REL_SHARED_PAGE:
           *word = reinterpret_cast<uint32_t>(gSharedPage) + r.addend;
           break;
+        case REL_APP_HEAP_BASE:
+          *word = HeapBase() + r.addend;
+          break;
         default:
           Fatal("unsupported relocation type", r.type);
       }
@@ -306,6 +322,19 @@ void ApplyPatches(const PatchEntry* entries, TInt count) {
         }
         break;
       }
+      case PATCH_HEAP_BASE_SITE: {
+        uint32_t* stub = reinterpret_cast<uint32_t*>(Tramp(site_offset));
+        stub[0] = 0xE59F0000 | e.arg0 << 12;  // ldr rd, [pc] -> stub[2]
+        stub[1] = Branch(reinterpret_cast<uint32_t>(&stub[1]), site + 4,
+                         false, 0xE);
+        stub[2] = HeapBase();
+        word = Branch(site, reinterpret_cast<uint32_t>(stub), false, e.cond);
+        site_offset += 16;
+        if (site_offset > kWrappers) {
+          Fatal("too many per-site stubs", site_offset);
+        }
+        break;
+      }
       default:
         Fatal("unknown patch type", e.type);
     }
@@ -329,6 +358,19 @@ TInt InitSharedPages() {
   return KErrNone;
 }
 
+namespace {
+
+TInt ReadKey(const TDesC8& text, const TDesC8& key, TInt* value) {
+  const TInt at = text.Find(key);
+  if (at < 0) {
+    return KErrNone;
+  }
+  TLex8 lex(text.Mid(at + key.Length()));
+  return lex.Val(*value);
+}
+
+}  // namespace
+
 TInt ReadConfig(LoaderConfig* config) {
   RFs fs;
   TInt err = fs.Connect();
@@ -351,10 +393,10 @@ TInt ReadConfig(LoaderConfig* config) {
     return err;
   }
   _LIT8(KPad, "dummy_pad_mb=");
-  const TInt at = text.Find(KPad);
-  if (at >= 0) {
-    TLex8 lex(text.Mid(at + KPad().Length()));
-    err = lex.Val(config->dummy_pad_mb);
+  _LIT8(KTrace, "trace_svc=");
+  err = ReadKey(text, KPad, &config->dummy_pad_mb);
+  if (err == KErrNone) {
+    err = ReadKey(text, KTrace, &config->trace_svc);
   }
   return err;
 }

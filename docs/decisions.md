@@ -65,6 +65,7 @@
 - 重定位只做高置信度的值，规则见 `risks.md` R10。
 - `APP_HEAP_BASE` 只认 ControlMemory 调用前 0x100 字节内用到的 `0x08000000` 字面量。本版本
   没有这样的字面量，堆基址由 runtime 在 ControlMemory 的 HLE 里通过出参返回。
+  （M2 补记：游戏不用这个出参，堆基址来自一条 `mov` 立即数，见 D10。）
 - capstone 5.0.7 的寄存器访问信息有两处不对：`bx lr` 不算读 LR，`svc` 算写 LR。解码器按指令
   编码自己修正，否则 LR 活跃度会整体出错。
 
@@ -78,3 +79,17 @@
   `tools/patch_format.py` 和 `runtime/src/patch_format.h` 同步修改。
 - 桩的编码参考 `tools/codebin/patching.py` 的 `tls_site_stub`，门禁测试会检查它。跳板区内桩的位置
   由 runtime 决定。
+
+## D10 补丁格式 v3：新增 `PATCH_HEAP_BASE_SITE`（2026-12-11，用户确认）
+
+- M2 实测：启动代码 `0x00100250` 用 `mov r0, #0x8000000` 把应用堆基址交给分配器初始化，
+  不读 ControlMemory 的出参；堆增长时按 `0x08000000 + 偏移` 算 ControlMemory 的地址参数。
+  runtime 的 ControlMemory 按偏移处理地址参数，所以只剩这一条立即数要改。不改的话分配器
+  会把 `0x0800xxxx` 当成堆，读写落到别的 chunk 上，最后访问违例。
+- 新增 `PATCH_HEAP_BASE_SITE = 6`：站点放 `B(cond)` 到 runtime 生成的桩
+  `ldr Rd, [pc]; b site+4; .word 堆基址`，`arg0` 是 Rd（0–12）。和 `TLS_SITE_B` 共用逐点桩区。
+  `FORMAT_VERSION` 升到 3。runtime 在加载镜像之前先建好堆 chunk，桩里直接写宿主地址。
+  顺带实现了 `REL_APP_HEAP_BASE`。
+- 分析器规则：ARM 的 `mov Rd, #0x08000000`，前后 0x40 字节内、同一函数里有对"堆相关函数"的调用
+  （ControlMemory 包装函数，以及直接调用它们的函数）。本版本 4 处这样的立即数里只有这一处命中，
+  另外 3 处是条件执行的位标志。报告列出命中的站点，合成测试同时覆盖命中和不命中两种情况。

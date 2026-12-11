@@ -8,6 +8,9 @@ void InitMemory();
 
 std::uint32_t LinearBase();
 
+// Host address standing in for the guest's 0x08000000.
+std::uint32_t HeapBase();
+
 // Heap and linear memory handed out so far, in bytes.
 std::uint32_t CommittedMemory();
 

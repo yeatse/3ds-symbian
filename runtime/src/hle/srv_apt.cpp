@@ -3,6 +3,7 @@
 
 #include "hle/ipc.h"
 #include "runtime.h"
+#include "stack_tls.h"
 
 namespace oot3d {
 
@@ -40,6 +41,26 @@ class Apt : public Service {
         pending_wakeup_ = true;
         parameter_->Signal();
         cmd[0] = Header(0x3, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      case 0x004B: {  // AppletUtility(id, input size, output size, input)
+        // Every utility the game uses gets zeros and applet result 0, as the
+        // home menu gives a plain application.
+        const uint32_t output_size = cmd[3];
+        const uint32_t* receive = IpcBuffer() + 0x40;  // TLS + 0x180
+        if ((receive[0] & 0xF) != 2 || (receive[0] >> 14) < output_size) {
+          Fatal("AppletUtility without a receive buffer", receive[0]);
+        }
+        Mem::FillZ(reinterpret_cast<TAny*>(receive[1]), output_size);
+        cmd[0] = Header(0x4B, 2, 2);
+        cmd[1] = kResultSuccess;
+        cmd[2] = 0;  // applet result
+        cmd[3] = output_size << 14 | 2;
+        cmd[4] = receive[1];
+        return;
+      }
+      case 0x0043:  // NotifyToWait(app id)
+        cmd[0] = Header(0x43, 1, 0);
         cmd[1] = kResultSuccess;
         return;
       case 0x000D:    // ReceiveParameter(app id, size)

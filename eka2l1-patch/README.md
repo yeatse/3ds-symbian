@@ -50,6 +50,16 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
   出错线程交给 GDB 断点回调，而不是杀掉线程。出错时的上下文会保存下来，在 reschedule 前装回 CPU，
   所以 GDB 看到的是执行前的寄存器。没有连上 GDB 时线程会拿到 0 继续跑，所以只在调试时打开。
 
+## 0004-kernel-condvar-mutex-handover
+
+和 0002 一样是正确性修复，不受环境变量控制。runtime 的全局锁（`RMutex` + `RCondVar`）在多线程时
+失去互斥，模拟器日志出现 `Calling signal with the caller not being the holder`。
+
+- `condvar::unblock_thread` 先 `dewait` 再 `mutex::wait`。互斥量被别的线程持有时，`scheduler::wait`
+  看到线程已是 ready 就直接返回，线程留在就绪队列里，没拿到锁就继续运行；它随后的
+  `RCondVar::Wait` 又以持有者的名义释放了别人的锁。修复后这种情况线程保持阻塞，只排进互斥量的等待队列。
+- `mutex::signal` 把锁交给等待者时没有把 `lock_count` 置 1，计数会变成负数，之后递归加锁会提前释放。
+
 ## 已有补丁
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
@@ -57,3 +67,4 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 | `0001-3ds-reloc-trap.patch` | `157e0afdc` | M0 陷阱、参数通道、`MISSED_TLS` |
 | `0002-dyncom-strexd-value.patch` | `157e0afdc` | dyncom STREXD 写入完整 64 位值（上游 PR EKA2L1#1101，合入后删掉） |
 | `0003-gdbstub-null-thread.patch` | `157e0afdc` | gdbstub 无线程时不崩；陷阱模式下只听本机、不改写低地址 |
+| `0004-kernel-condvar-mutex-handover.patch` | `157e0afdc` | 条件变量唤醒、互斥量交接的两处内核错误，见下 |

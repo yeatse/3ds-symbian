@@ -67,6 +67,8 @@ void InitMemory() {
 
 uint32_t LinearBase() { return gLinear.Base(); }
 
+uint32_t HeapBase() { return gHeap.Base(); }
+
 uint32_t CommittedMemory() {
   return static_cast<uint32_t>(gHeap.Size() + gLinear.Size());
 }

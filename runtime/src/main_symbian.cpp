@@ -4,6 +4,7 @@
 #include <e32debug.h>
 #include <e32std.h>
 
+#include "hle/memory.h"
 #include "hle/svc_dispatch.h"
 #include "loader.h"
 #include "runtime.h"
@@ -27,10 +28,14 @@ int main() {
     err = InitSharedPages();
   }
   if (err == KErrNone) {
+    InitMemory();
+  }
+  if (err == KErrNone) {
     err = LoadImage(config);
   }
   if (err != KErrNone) {
     Fatal("startup failed", static_cast<uint32_t>(err));
   }
+  SetSvcTrace(config.trace_svc);
   StartMainThread(gImage.entry);
 }

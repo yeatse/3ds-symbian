@@ -94,10 +94,12 @@ class ResultOnly : public Service {
 }  // namespace
 
 Service* NewAptService();
+Service* NewFsService();
 
 void RegisterServices() {
   RegisterService(new Srv);
   RegisterService(NewAptService());
+  RegisterService(NewFsService());
   // Enter/LeaveExclusiveState, Suspend/ResumeDaemons, Suspend/ResumeScheduler,
   // OverrideDefaultDaemons.
   RegisterService(new ResultOnly("ndm:u", {0x1, 0x2, 0x6, 0x7, 0x8, 0x9, 0x14}));

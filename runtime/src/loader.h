@@ -8,6 +8,7 @@ namespace oot3d {
 
 struct LoaderConfig {
   TInt dummy_pad_mb = 0;  // SPEC section 3: shift B_code between runs
+  TInt trace_svc = 0;     // log this many SVCs (except GetSystemTick)
 };
 
 TInt ReadConfig(LoaderConfig* config);

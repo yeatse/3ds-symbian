@@ -7,7 +7,7 @@
 | 环境搭建 | 完成 | 见下方日志 2026-12-11 |
 | M0 工具链与 EKA2L1 陷阱基座 | 完成 | 见下方日志 2026-12-11 M0、M0 GDB |
 | M1 离线分析器 | 完成 | 见下方日志 2026-12-11 M1 |
-| M2 加载器 + 最小 HLE，跑到首帧提交 | **下一步** | — |
+| M2 加载器 + 最小 HLE，跑到首帧提交 | **进行中** | — |
 | M3 PICA200 → GLES2 与输入 | 未开始 | — |
 | M4 音频、存档、全流程回归 | 未开始 | — |
 | M5 真机诊断与发布打包 | 未开始 | — |
@@ -30,6 +30,17 @@ SPEC M0 按 D2、D6 修订后的内容：
    - 在两个线程里分别切到 256KB 对齐的槽位栈，用 TLS 桩算出各自的 TLS 基址（R4）；
    - 故意读一次 `0x00100004`：陷阱打开时日志里出现 `MISSED_RELOC`，并命中 GDB 断点。
 6. [x] 门禁：在 dynarmic 和 dyncom 两个后端各跑一遍自检程序。证据写到下方日志里。
+
+## M2 任务拆解
+
+1. [x] `loader.cpp`、`trampolines.S`、`stack_tls.cpp`：镜像和跳板区放进一个 `CreateLocalCode`
+   chunk，主线程切到 256KB 对齐的槽位栈。
+2. [ ] 核心 SVC：内存、线程、mutex/semaphore/event/timer、`WaitSynchronization1/N`、
+   `ArbitrateAddress`、`SendSyncRequest`。已实现启动用到的部分，其余遇到再补，未实现的一律报错退出。
+3. [ ] 服务：`srv:`、`fs:USER`（只读 SelfNCCH RomFS）、`APT:U`、`ndm:u` 已有；下一步 `gsp::Gpu`，
+   之后 `cfg:u`、`hid`、`dsp::DSP`。
+4. [ ] 陷阱循环：`dummy_pad_mb` 取 0、4、12 各跑一遍，`MISSED_RELOC` 为 0。
+5. [ ] 门禁：稳定的 `gsp::Gpu` 帧提交循环（≥60 帧）。
 
 ## 日志
 
@@ -133,3 +144,32 @@ SPEC M0 按 D2、D6 修订后的内容：
 - 补丁格式升到 v2，新增 `PATCH_TLS_SITE_B`（D9）。runtime 已按新头文件重新构建通过。
 - 跳板区布局（`tools/codebin/patching.py`）只是验证用的模型。真正的布局由 M2 的 runtime 决定，
   格式只约定"等长 B/BL 跳进跳板区"。
+
+### 2026-12-11 M2
+
+- runtime：`loader.cpp` 读 `E:\oot3d\{code.bin, oot3d.reloc, oot3d.patch, config.ini}`，生成 SVC 桩、
+  TLS 桩、逐点桩和包装函数副本，打补丁、重定位、`IMB_Range`，然后输出陷阱标记。`SVC_WRAPPER_B`
+  的包装函数先整段复制到跳板区，再把副本里的 `svc` 换成对 SVC 桩的调用，原入口改成跳到副本。
+- 宿主数据不能放在 EXE 的静态区：808 上它就在 `0x004xxxxx`，落在原镜像地址范围里（R1），
+  陷阱会误报 `MISSED_RELOC`。config 页和共享页改成单独的 chunk。
+- 分析器修正（重定位从 34,669 降到 34,330）：
+  - PC 相对偏移的字面量（`ldr rX, [pc]; add rX, pc, rX`）不是指针，13 个。
+  - 指向函数中间的值多半是常量（比如 IPC 头 `0x00140040`），算低置信度。
+  - 代码目标还包括：调用不返回函数之后的那条指令（找到 11 个不返回函数）、SVC 包装函数入口、
+    `mov r0, r0` 填充之后的指令。
+- HLE 内核：一把全局 `RMutex` 加 `RCondVar` 广播，等待者醒来后重新检查条件。句柄表 1024 项。
+- `fs:USER`：`tools/extract_cia.py` 另外导出 `romfs.bin`（IVFC level 3 起的原始 RomFS，
+  455,483,392 字节），放在 `E:\oot3d\`。SelfNCCH（归档 3）的文件路径类型 0 读这个文件；
+  读 RomFS 时暂时放开全局锁。
+- 堆基址：启动代码用立即数 `0x08000000` 设定分配器的堆基址，按 D10 新增 `PATCH_HEAP_BASE_SITE`，
+  补丁格式升到 v3。修好之前，fs 读进来的 RomFS 元数据写到了堆 chunk 之外，主线程最终在
+  `0x0A4D3FF8` 访问违例；`run_runtime.sh` 当时没摘出 EKA2L1 的 `Access violation` 行，看起来像卡死。
+- EKA2L1 内核的两处错误，导出为 `eka2l1-patch/0004`：条件变量唤醒时，互斥量被别的线程持有的话，
+  线程会留在就绪队列里，没拿到锁就继续运行；互斥量交接时 `lock_count` 没有置 1。
+  表现是模拟器日志里反复出现 `Calling signal with the caller not being the holder`，全局锁失去互斥。
+- `config.ini` 新增 `trace_svc=N`：打印前 N 个 SVC（不含 GetSystemTick）的线程、编号、r0–r3 和
+  原始返回地址。
+- 当前进度：`_start`、全局构造、RomFS 头和元数据读取、4 个线程、APT 初始化流程
+  （GetLockHandle、Initialize、Enable、Glance/ReceiveParameter、NotifyToWait、AppletUtility 7）
+  都通过，停在 `srv: GetServiceHandle gsp::Gpu`。
+- `pytest tests` 19 项通过。

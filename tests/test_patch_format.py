@@ -31,9 +31,10 @@ def test_patch_round_trip(tmp_path):
         PatchEntry(0x100, PatchType.TLS_INLINE_BL, 3, 0x0),
         PatchEntry(0x10, PatchType.SVC_WRAPPER_B, 0x32),
         PatchEntry(0x200, PatchType.TLS_SITE_B, 4, 0x1),
+        PatchEntry(0x204, PatchType.HEAP_BASE_SITE, 0),
     ]
     write_patch(path, entries)
-    assert path.stat().st_size == 12 + 3 * 8
+    assert path.stat().st_size == 12 + 4 * 8
     assert path.read_bytes()[:4] == b"OPTC"
     assert read_patch(path) == sorted(entries)
 

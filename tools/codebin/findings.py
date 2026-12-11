@@ -1,5 +1,6 @@
 """Patch and relocation discovery on top of the recovered disassembly."""
 
+import bisect
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -20,6 +21,7 @@ from .decode import (
     K_RETURN,
     K_SVC,
     Insn,
+    _rotated_imm,
 )
 from .noreturn import entries_after_noreturn_calls, noreturn_functions
 from .descent import M_ARM, M_DATA, M_THUMB, M_UNKNOWN, Disassembly
@@ -28,6 +30,7 @@ SHARED_CONFIG = 0x1FF80000
 SHARED_PAGE = 0x1FF81000
 SHARED_END = 0x1FF82000
 APP_HEAP_BASE = 0x08000000
+HEAP_CALL_WINDOW = 0x40
 SVC_CONTROL_MEMORY = 0x01
 WRAPPER_MAX_INSNS = 16
 UNDECODED = "points into undecoded .text"
@@ -61,6 +64,9 @@ class Findings:
     heap_literals: list[tuple[int, bool]] = field(
         default_factory=list
     )  # (addr, emitted)
+    heap_immediates: list[tuple[int, bool]] = field(
+        default_factory=list
+    )  # (addr, patched): MOV Rd, #0x08000000
     synthesized: list[Insn] = field(
         default_factory=list
     )  # MOV Rd, #image-address
@@ -424,3 +430,42 @@ def find_relocations(
         if ORIG_IMAGE_BASE <= value < image_end:
             f.synthesized.append(insn)
     f.relocations = sorted(relocs.values())
+    _find_heap_immediates(dis, heap_functions, heap_callers, f)
+
+
+def _find_heap_immediates(
+    dis: Disassembly, heap_functions: set, heap_callers: set, f: Findings
+):
+    """MOV Rd, #0x08000000 next to a call that grows the heap is the heap
+    base handed to the allocator; it becomes PATCH_HEAP_BASE_SITE."""
+    entries = sorted(dis.functions)
+
+    def owner(addr: int) -> int | None:
+        index = bisect.bisect_right(entries, addr) - 1
+        return entries[index] if index >= 0 else None
+
+    related = set(heap_functions) | {owner(c) for c in heap_callers}
+    calls = [
+        i.addr
+        for i in dis.insns.values()
+        if i.kind == K_CALL and i.target in related
+    ]
+    for insn in sorted(dis.insns.values(), key=lambda i: i.addr):
+        if insn.thumb or (insn.word & 0x0FFF0000) != 0x03A00000:  # MOV, no S
+            continue
+        if _rotated_imm(insn.word) != APP_HEAP_BASE:
+            continue
+        rd = (insn.word >> 12) & 0xF
+        near = rd <= 12 and any(
+            0 < abs(c - insn.addr) <= HEAP_CALL_WINDOW
+            and owner(c) == owner(insn.addr)
+            for c in calls
+        )
+        f.heap_immediates.append((insn.addr, near))
+        if near:
+            f.patches.append(
+                PatchEntry(
+                    _offset(insn.addr), PatchType.HEAP_BASE_SITE, rd, insn.cond
+                )
+            )
+    f.patches.sort()

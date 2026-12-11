@@ -156,6 +156,13 @@ def render(layout: dict, image_end: int, dis: Disassembly, f: Findings) -> str:
         w(
             f"    {addr:#010x} {'APP_HEAP_BASE' if emitted else 'left alone (not near a ControlMemory call)'}"
         )
+    w(
+        f"  MOV Rd, #0x08000000: {len(f.heap_immediates)}, patched as HEAP_BASE_SITE: "
+        f"{sum(1 for _, p in f.heap_immediates if p)}"
+    )
+    for addr, patched in f.heap_immediates:
+        if patched:
+            w(f"    {addr:#010x} HEAP_BASE_SITE")
     w(f"  functions that never return: {len(f.noreturn)}")
     w(
         f"  MOV Rd, #imm with an in-image value (informational, not relocated): {len(f.synthesized)}"
