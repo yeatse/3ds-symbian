@@ -75,9 +75,12 @@ pytest tests                        # 含 DSP 混音核心的主机单元测试�
 - `E:\oot3d\config.ini` 的键：`dummy_pad_mb`、`trace_svc`、`dump_shaders`、`dump_audio`（秒数，把最终混音写到
   `E:\oot3d\audio.raw`，s16 立体声 32728 Hz）。文件上限 256 字节。
 - 存档在 `E:\oot3d\save\`（已从服务器带过来，存档 1 在 Link 的树屋里）。
-- Mac 上 `ekalynx` 解释器跑这个游戏也很慢（约 1200 个 VBlank 才出 245 帧）。`drive_kokiri.sh 40` 约 9 分钟能进树屋，
-  但最后那张截图可能正好赶上场景加载的黑帧，再截一张确认。iOS 模拟器可以开 dynarmic JIT
-  （`config.yml` 里的 `cpu`/`ios-use-jit`，或者 `PATCH /v1/config`），还没试过。
+- **CPU 后端用 dynarmic。** 模拟器已经切到 dynarmic JIT（`PATCH /v1/config {"jitEnabled":true}` 后重启 app，
+  日志里会出现 `iOS CPU backend: dynarmic (JIT opt-in: true, JIT permission: true)`）。实测游戏约 23.5 帧/秒，
+  VBlank 约 55 次/秒，接近实机速度。`ekalynx` 解释器约 1200 个 VBlank 才出 245 帧，太慢。
+  陷阱回归仍然要 dyncom（PC 精确），到时再切。
+- `drive_kokiri.sh` 的按键节奏是按服务器的速度写死的，在 dynarmic 下对不上（跑完停在标题演示过场里，存档没动）。
+  需要改成按画面状态推进，或者重新调等待时间。
 - 模拟器的声音从 Mac 扬声器出来。音质要靠人耳判断时，请用户听。
 - 截图可以在本地看。游戏资源（贴图、音频、反汇编）只在本机做数值分析，不要大段贴进文档或日志。
 - `glslangValidator`：Mac 上用 `brew install glslang` 安装（`validate_shaders.py` 需要）。
@@ -102,9 +105,9 @@ M0–M2 已完成。M3 只剩“随场景补渲染特性”（片元光照 LUT�
   - 已经改成：混音只拿 DSP 自己的 `mixer_lock_`，每次唤醒只拿一次全局锁去发中断；补帧上限 64 帧。
     改完后欠载从约 900/1024 降到 226/1024 个缓冲区。
   - 环形缓冲区的目标水位改成“一个设备缓冲区 + 4096 帧”，环形缓冲区 1 秒（EKA2L1 的 DevSound 缓冲区是
-    4096 帧）。这一版在 Mac 上跑了约 8 分钟，DevSound 请求的缓冲区还不到 1024 个（统计行每 1024 个打一次），
-    也就是请求速度远低于实时的 7.8 个/秒，所以还没有拿到欠载数据。下一步先弄清 DevSound 回调为什么这么稀疏
-    （输出线程被饿死？EKA2L1 iOS 的音频驱动？）。
+    4096 帧）。Mac + dynarmic 实测：前 1024 个缓冲区欠载 68、溢出 13（启动阶段），下一个 1024 个只欠载 9、
+    溢出 0。水位从 10523 涨到 14176 帧（约 0.43 秒延迟），说明设备消耗比 DSP 生产略慢，重采样调节还没收敛；
+    音效延迟偏大，可以考虑加大调节幅度或降低目标。ekalynx 下 DevSound 回调非常稀疏，那是模拟器整体太慢。
   - 把 DSP 线程和输出线程提到 `EPriorityMuchMore` 没有帮助（游戏 0x18/0x1a 优先级的线程映射成
     `EPriorityMore`）。
   - 游戏每帧不会调 DSP 的 IPC，所以不能在 IPC 里同步补帧。

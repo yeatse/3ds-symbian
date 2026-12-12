@@ -284,3 +284,4 @@ SPEC M0 按 D2、D6 修订后的内容：
   在 iOS 模拟器里正常构建、安装、启动。
 - Mac 验证：`scripts/drive_kokiri.sh 40` 走到 Link 的树屋（ekalynx，约 9 分钟）。这一轮 8 分钟里 DevSound 请求的缓冲区不到
   1024 个，远低于实时速度，欠载数据还没拿到。
+- Mac + dynarmic JIT：游戏约 23.5 帧/秒；DevSound 稳定后每 1024 个缓冲区欠载 9 个、溢出 0，环形缓冲区水位约 14000 帧（延迟偏大）。
