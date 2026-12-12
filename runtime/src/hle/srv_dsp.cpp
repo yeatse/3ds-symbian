@@ -1,9 +1,12 @@
-// dsp::DSP as an M2 shell (SPEC M2 task 3): the audio pipe handshake and a
-// periodic audio-frame interrupt, no mixing. Protocol and DSP RAM layout
-// follow Citra/Azahar's HLE DSP.
+// dsp::DSP (SPEC M2 task 3, M4 task 1): the audio pipe handshake and an
+// audio-frame thread that mixes the shared memory regions and plays the
+// result. Protocol and DSP RAM layout follow Citra/Azahar's HLE DSP.
 
 #include <e32debug.h>
 
+#include "audio/audio_out.h"
+#include "audio/dsp_core.h"
+#include "gpu/gpu.h"
 #include "hle/ipc.h"
 #include "runtime.h"
 #include "stack_tls.h"
@@ -18,6 +21,27 @@ constexpr TInt kAudioFrameUs = 4889;  // 160 samples at 32728 Hz
 constexpr uint32_t kPipeAudio = 2;
 constexpr uint32_t kPipes = 8;
 constexpr uint32_t kInterruptPipe = 2;
+constexpr uint32_t kRegion0 = 0x50000;  // byte offsets in DSP RAM
+constexpr uint32_t kRegion1 = 0x70000;
+constexpr int64_t kMaxCatchUpFrames = 64;
+
+const uint8_t* ReadPhysical(uint32_t paddr, uint32_t size) {
+  return gpu::PhysicalPointer(paddr, size);
+}
+
+void ReportUnsupported(const char* what, uint32_t value) {
+  static const char* seen[16];
+  for (const char*& s : seen) {
+    if (s == what) {
+      return;
+    }
+    if (!s) {
+      s = what;
+      RDebug::Printf("OOT3D %s (0x%x)", what, value);
+      return;
+    }
+  }
+}
 
 // DSP word addresses of the shared structures in region 0, in the order the
 // application expects them on the audio pipe.
@@ -41,11 +65,14 @@ constexpr uint16_t kStructAddresses[] = {
 
 class Dsp : public Service {
  public:
-  Dsp() : Service("dsp::DSP") {
+  Dsp() : Service("dsp::DSP"), core_(ReadPhysical, ReportUnsupported) {
     if (ram_.CreateLocal(kDspRamSize, kDspRamSize) != KErrNone) {
       Fatal("DSP RAM", 0);
     }
     Mem::FillZ(ram_.Base(), kDspRamSize);
+    if (mixer_lock_.CreateLocal() != KErrNone) {
+      Fatal("DSP mixer lock", 0);
+    }
     semaphore_event_ = new KEvent(KEvent::kOneShot);
     semaphore_event_->AddRef();
   }
@@ -71,12 +98,13 @@ class Dsp : public Service {
         cmd[0] = Header(id, 1, 0);
         cmd[1] = kResultSuccess;
         return;
-      case 0x000C:  // ConvertProcessAddressFromDspDram(addr)
+      case 0x000C: {  // ConvertProcessAddressFromDspDram(addr)
+        const uint32_t addr = cmd[1];
         cmd[0] = Header(0xC, 2, 0);
         cmd[1] = kResultSuccess;
-        cmd[2] = reinterpret_cast<uint32_t>(ram_.Base()) +
-                 kDspRamProcessOffset + (cmd[1] << 1);
+        cmd[2] = reinterpret_cast<uint32_t>(ram_.Base()) + kDspRamProcessOffset + (addr << 1);
         return;
+      }
       case 0x000D:  // WriteProcessPipe(channel, size, data)
         WritePipe(cmd[1], cmd[2], reinterpret_cast<const uint8_t*>(cmd[4]));
         cmd[0] = Header(0xD, 1, 0);
@@ -130,8 +158,10 @@ class Dsp : public Service {
     const uint8_t state = data[0];
     RDebug::Printf("OOT3D dsp audio pipe state=%u", state);
     if (state == 0 || state == 2) {  // Initialize, Wakeup
+      mixer_lock_.Wait();
       if (state == 0) {
         Mem::FillZ(ram_.Base(), kDspRamSize);
+        core_.Reset();
       }
       uint16_t* out = reinterpret_cast<uint16_t*>(pipe_[kPipeAudio]);
       out[0] = sizeof(kStructAddresses) / sizeof(kStructAddresses[0]);
@@ -139,10 +169,14 @@ class Dsp : public Service {
       pipe_size_[kPipeAudio] = sizeof(kStructAddresses) + 2;
       pipe_read_[kPipeAudio] = 0;
       on_ = true;
+      mixer_lock_.Signal();
+      audio::StartOutput();
       StartTicks();
       Signal(kPipeAudio);
     } else if (state == 1 || state == 3) {  // Shutdown, Sleep
+      mixer_lock_.Wait();
       on_ = false;
+      mixer_lock_.Signal();
     } else {
       Fatal("unknown DSP state change", state);
     }
@@ -196,18 +230,49 @@ class Dsp : public Service {
     }
   }
 
+  // Paced by the wall clock, catching up after stalls. Guest threads hold the
+  // kernel lock for long stretches, so frames are mixed under the mixer lock
+  // and the kernel lock is taken once per wakeup to raise the interrupt.
   static TInt TickThread(TAny* self) {
     auto* dsp = static_cast<Dsp*>(self);
+    TTime start;
+    start.UniversalTime();
+    int64_t frames = 0;
     for (;;) {
       User::AfterHighRes(kAudioFrameUs);
-      Lock();
-      if (dsp->on_) {
-        dsp->Signal(kPipeAudio);
+      TTime now;
+      now.UniversalTime();
+      const int64_t due = now.MicroSecondsFrom(start).Int64() * audio::kSampleRate /
+                          (audio::kFrameSamples * 1000000);
+      if (due - frames > kMaxCatchUpFrames) {
+        frames = due - 1;
       }
-      Unlock();
+      bool mixed = false;
+      while (frames < due) {
+        ++frames;
+        mixed |= dsp->Frame();
+      }
+      if (mixed) {
+        Lock();
+        dsp->Signal(kPipeAudio);
+        Unlock();
+      }
     }
   }
 
+  bool Frame() {
+    mixer_lock_.Wait();
+    const bool on = on_;
+    if (on) {
+      uint8_t* ram = ram_.Base();
+      core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
+    }
+    mixer_lock_.Signal();
+    if (on) {
+      audio::PushOutput(frame_, audio::kFrameSamples);
+    }
+    return on;
+  }
 
   void StartTicks() {
     if (ticking_) {
@@ -225,6 +290,9 @@ class Dsp : public Service {
   }
 
   RChunk ram_;
+  RMutex mixer_lock_;  // core_, on_ and DSP RAM resets; taken inside the kernel lock
+  audio::Core core_;
+  audio::StereoFrame frame_ = {};
   KEvent* semaphore_event_;
   KEvent* events_[kPipes] = {};
   uint8_t pipe_[kPipes][64] = {};

@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 project(oot3d LANGUAGES CXX ASM)
 include(SymbianApp)
+include(SymbianGuestServices)
 symbian_add_executable(oot3d
   src/main_symbian.cpp
   src/host_thread.cpp
@@ -8,6 +9,8 @@ symbian_add_executable(oot3d
   src/loader.cpp
   src/stack_tls.cpp
   src/trampolines.S
+  src/audio/audio_out.cpp
+  src/audio/dsp_core.cpp
   src/gpu/gles2_backend.cpp
   src/gpu/pica_cmd.cpp
   src/gpu/renderer.cpp
@@ -30,4 +33,6 @@ symbian_add_executable(oot3d
 target_include_directories(oot3d PRIVATE src)
 target_link_libraries(oot3d PRIVATE Symbian::FileServer Symbian::GlesDisplay
   Symbian::GLES2)
+symbian_enable_pcm16(oot3d)
+symbian_enable_native_leaves(oot3d SOURCES src/audio/audio_out.cpp)
 set_target_properties(oot3d PROPERTIES SYMBIAN_HEAP_MAX 8388608)

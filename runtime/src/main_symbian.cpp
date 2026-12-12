@@ -4,6 +4,7 @@
 #include <e32debug.h>
 #include <e32std.h>
 
+#include "audio/audio_out.h"
 #include "gpu/gpu.h"
 #include "gpu/shader_dump.h"
 #include "hle/memory.h"
@@ -42,6 +43,9 @@ int main() {
   SetSvcTrace(config.trace_svc);
   if (config.dump_shaders) {
     gpu::EnableShaderDump();
+  }
+  if (config.dump_audio > 0) {
+    audio::EnableDump(config.dump_audio);
   }
   StartMainThread(gImage.entry);
 }

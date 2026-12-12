@@ -10,6 +10,7 @@ struct LoaderConfig {
   TInt dummy_pad_mb = 0;  // SPEC section 3: shift B_code between runs
   TInt trace_svc = 0;     // log this many SVCs (except GetSystemTick)
   TInt dump_shaders = 0;  // write generated GLSL under the game directory
+  TInt dump_audio = 0;    // seconds of final mix to write to E:\oot3d\audio.raw
 };
 
 TInt ReadConfig(LoaderConfig* config);
