@@ -149,3 +149,9 @@
 - 软键盘小程序：不画界面，直接以最右边的按钮确认并返回默认名字 `Link`（受 `max_text_length` 限制）。
   需要文字回调的用法遇到时报错退出。
 
+## D15 开发迁到 Mac（2026-12-12，用户决定）
+
+- 服务器 2 核 2GB，构建和模拟都太慢。runtime 改在 Mac 上用 symbian-platform 0.3.3（macOS arm64）构建，
+  在 iOS 模拟器里的 EKA2L1（Release，打上补丁 0004、0005）上运行，控制 API 端口 8765。
+- 用户确认 Mac 是自己的机器，游戏数据可以放在 `~/Developer/oot3d-local`，其余版权隔离规则不变。
+- 布局和流程见 `docs/handoff-mac.md`；脚本通过 `scripts/platform.sh` 同时支持两台主机。

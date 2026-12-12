@@ -9,7 +9,7 @@
 | M1 离线分析器 | 完成 | 见下方日志 2026-12-11 M1 |
 | M2 加载器 + 最小 HLE，跑到首帧提交 | 完成 | 见下方日志 2026-12-11 M2 门禁 |
 | M3 PICA200 → GLES2 与输入 | 进行中 | 见下方日志 2026-12-12 M3 |
-| M4 音频、存档、全流程回归 | 未开始 | — |
+| M4 音频、存档、全流程回归 | 进行中 | 见下方日志 2026-12-12 M4、`docs/handoff-mac.md` |
 | M5 真机诊断与发布打包 | 未开始 | — |
 
 ## M0 任务拆解
@@ -267,3 +267,18 @@ SPEC M0 按 D2、D6 修订后的内容：
   放在第 3 个纹理单元；片元着色器用 `gl_FragCoord.z`（即 PICA 深度，flip 位置 1 时取 1 − z）查表，按系数混合雾色。
   标题画面远处的城堡雾化、近处清晰。GLES2 片元 uniform 最少只有 16 个 vec4，放不下 128 项。
 - 纹理上传在激活目标纹理单元之前进行，`glBindTexture` 落在上一个单元上，会把它的绑定换成新纹理。改为先激活。
+
+### 2026-12-12 M4
+
+- DSP 音频（提交 `08e6bf5`）：`runtime/src/audio/dsp_core`（共享内存区域上的 DSP 音频帧，布局和语义按 Citra/Azahar 的 HLE DSP）、
+  `audio_out`（DevSound 线程 + 环形缓冲区 + 重采样到 32 kHz）、`dump_audio` 配置项、主机单元测试
+  `tests/dsp_core_test.cpp`（`pytest tests` 27 项通过）。
+- `ConvertProcessAddressFromDspDram` 在计算地址前就把参数改成了结果码，修好后才有声音。90 秒转储：前 12 秒静音（启动），
+  之后标题音乐 rms 1000–5000；帧边界和其他位置的二阶差分均值是 172 和 169，没有边界爆音。日志一次性提示：
+  多相插值按线性处理、reverb 未渲染、软削波按饱和处理。
+- 实时输出欠载：帧线程本身唤醒很准（约 5.3ms），但等 runtime 全局锁很久（47 秒里 25 秒，单次最长 1.18 秒；
+  服务器和 Mac 上一样）。混音改为只拿 DSP 自己的锁、每次唤醒只拿一次全局锁发中断、补帧上限 64 帧后，欠载从约 900/1024
+  降到 226/1024 个缓冲区（EKA2L1 的 DevSound 缓冲区是 4096 帧）。仍未解决，见 `docs/handoff-mac.md`。
+- 开发迁到 Mac（D15）：`scripts/platform.sh` 提供两台主机的默认值；新增 `scripts/stage_drive.sh`、`scripts/drive_kokiri.sh`
+  （取代服务器上的 `/root/kokiri.sh`）。在 Mac 上 runtime 完整构建约 40 秒，`scripts/run_runtime.sh` 通过 attached 模式
+  在 iOS 模拟器里正常构建、安装、启动。

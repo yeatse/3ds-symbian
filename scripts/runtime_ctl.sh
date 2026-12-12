@@ -10,8 +10,9 @@
 #   runtime_ctl.sh stop                close the session
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-api=http://127.0.0.1:${EKA2L1_CONTROL_PORT:-8767}/v1
-log=/.local/share/EKA2L1/EKA2L1.log
+. "$root/scripts/platform.sh"
+api=$EKA2L1_CONTROL/v1
+log=$(eka2l1_log)
 out=${OOT3D_CTL_DIR:-/tmp/drive}
 mkdir -p "$out"
 post() { curl -sf -X POST "$api/input/$1" -H 'Content-Type: application/json' -d "$2" >/dev/null; }
@@ -20,7 +21,7 @@ case "${1:-}" in
   start)
     wc -l < "$log" > "$out/start"
     cd "$root/runtime"
-    SYMBIAN_ATTACHED_TIMEOUT=${2:-3000} nohup /root/.venvs/symbian/bin/symbian app run \
+    SYMBIAN_ATTACHED_TIMEOUT=${2:-3000} nohup "$SYMBIAN_CLI" app run \
       --project . > "$out/run.log" 2>&1 &
     ;;
   key) post key "{\"key\":\"$2\",\"action\":\"tap\",\"holdMs\":${3:-400}}" ;;

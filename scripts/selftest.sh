@@ -5,7 +5,8 @@
 #                  and the TPIDRURO read must be reported.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-control=${EKA2L1_CONTROL:-http://127.0.0.1:8767}
+. "$root/scripts/platform.sh"
+control=$EKA2L1_CONTROL
 expect_trap=0
 case "${1:-}" in
   --expect-trap) expect_trap=1 ;;
@@ -25,7 +26,7 @@ backend=$(curl -sf "$control/v1/config" | python3 -c 'import json,sys; print(jso
 
 cd "$root/selftest"
 SYMBIAN_ATTACHED_TIMEOUT=${SYMBIAN_ATTACHED_TIMEOUT:-90} \
-  /root/.venvs/symbian/bin/symbian app run --project . >/dev/null
+  "$SYMBIAN_CLI" app run --project . >/dev/null
 run=$(ls -td .symbian/runs/attached-* | head -1)
 log="$run/emulator.log"
 

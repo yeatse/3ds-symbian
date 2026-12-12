@@ -12,8 +12,8 @@ symbian app build --project . >/tmp/oot3d-build.log 2>&1 || {
 }
 status=0
 SYMBIAN_ATTACHED_TIMEOUT=${1:-60} \
-  /root/.venvs/symbian/bin/symbian app run --project . >/tmp/oot3d-run.log 2>&1 || status=$?
+  "$SYMBIAN_CLI" app run --project . >/tmp/oot3d-run.log 2>&1 || status=$?
 run=$(ls -td .symbian/runs/attached-* | head -1)
 grep -aiE "OOT3D|MISSED_|panic|access violation|Unimplemented" "$run/emulator.log" |
-  sed "s/.*\(OOT3D\|MISSED_\)/\1/" | head -${OOT3D_LINES:-200}
+  sed -E "s/.*(OOT3D|MISSED_)/\1/" | head -${OOT3D_LINES:-200}
 echo "run=$run status=$status"

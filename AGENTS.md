@@ -2,12 +2,15 @@
 
 把《塞尔达传说：时之笛 3D》（3DS）按 Route B（ARMv6K 代码原位重定位 + 等长指令补丁 +
 Symbian HLE 运行时）移植成 Nokia 808 PureView（Symbian Belle FP2）上原生运行的 SIS 包。
-开发、洗表和渲染联调都在服务器 `evoxt` 上的 EKA2L1（RM-807 固件）里完成。
+2026-12-12 起开发改在用户的 Mac 上：runtime 用本机 symbian-platform 工具链构建，在 iOS 模拟器里的 EKA2L1
+（RM-807 固件）上运行。服务器 `evoxt` 的环境保留作对照。**先读 `docs/handoff-mac.md`**，下面的服务器路径
+在 Mac 上对应的位置也在那里。
 
 ## 先读什么
 
 按优先级：
 
+0. `docs/handoff-mac.md`：Mac 环境、当前进度和 M4 的未决问题。
 1. `docs/decisions.md`：对规格的修订和已定决策，**与 SPEC 冲突时以它为准**。
 2. `SPEC.md`：原始规格（用户提供，原样保存，不要改写）。里程碑和验收门禁以它为准。
 3. `docs/status.md`：当前进度、下一步任务和证据记录。每次开工先读，收工前更新。
@@ -20,9 +23,9 @@ Symbian HLE 运行时）移植成 Nokia 808 PureView（Symbian Belle FP2）上�
 
 - SPEC §0 的六条工程铁律全部有效：等长原位补丁、不依赖内核保存 TPIDRURW、进入客体代码前做
   `User::IMB_Range`、着色器严格 GLSL ES 1.00、版权隔离、bring-up 期间禁止静默吞错。
-- **版权隔离**：游戏原始文件和由它导出的产物只存放在 `/root/oot3d-local/`（权限 700），
-  仓库里的 `local_assets` 只是指向它的软链接，已被 gitignore。禁止把游戏数据提交进 git、
-  拷到别的机器或发给任何外部服务，也不要在日志或文档里大段贴出反汇编原文和资源内容。
+- **版权隔离**：游戏原始文件和由它导出的产物只存放在 `/root/oot3d-local/`（服务器）和
+  `~/Developer/oot3d-local/`（用户的 Mac），权限 700，仓库里的 `local_assets` 只是指向它的软链接，
+  已被 gitignore。禁止把游戏数据提交进 git、拷到这两处以外的机器或发给任何外部服务，也不要在日志或文档里大段贴出反汇编原文和资源内容。
   地址、大小、计数、哈希这类脱敏元数据可以入库。
 - 只针对 `docs/title-aqew.md` 记录的这一个版本（`CTR-P-AQEW`）。社区资料（zeldaret、Randomizer
   等）都基于美版或欧版，只能拿来对照理解，不能直接套用其中的偏移。
@@ -30,7 +33,7 @@ Symbian HLE 运行时）移植成 Nokia 808 PureView（Symbian Belle FP2）上�
   证据（命令、日志片段、截图路径、计数）写进 `docs/status.md`。
 - 遇到未实现的 SVC、IPC 命令或格式，打印完整现场后中止。工具脚本里没实现的阶段要
   `raise NotImplementedError`，不能输出空表冒充成功。
-- 改动 EKA2L1 时只能改 `/root/EKA2L1`，改动必须由环境变量开关控制、默认关闭，并把补丁导出到
+- 改动 EKA2L1 时只能改 `/root/EKA2L1` 或 Mac 上 `~/Developer/Repo/EKA2L1` 的工作树（不提交），改动必须由环境变量开关控制、默认关闭，并把补丁导出到
   `eka2l1-patch/`。这些补丁是诊断工具，不往上游提交。规则见 `eka2l1-patch/README.md`。
 
 ## 环境速查
@@ -91,6 +94,6 @@ scripts/runtime_ctl.sh start                   # 后台运行，之后 key/touch
 - 计划改动 `/root/EKA2L1` 里诊断开关以外的行为，或者需要整体重编 EKA2L1。
 - 磁盘剩余空间低于 3GB，或者要删除 `/root/oot3d-local` 里的任何东西。
 
-提交可以在服务器上直接推送到 `origin`。不要推送游戏数据，也不要改仓库的可见性。
+提交可以在服务器或 Mac 上直接推送到 `origin`。不要推送游戏数据，也不要改仓库的可见性。
 
 能从代码、文档或实测中得出结论的，自己判断，并把理由记进 `docs/decisions.md`。

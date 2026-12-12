@@ -2,7 +2,7 @@
 # Restarts the shared EKA2L1 frontend as unit eka2l1-oot3d.
 # Each NAME=VALUE argument becomes an environment variable of the new process.
 set -eu
-port=${EKA2L1_CONTROL_PORT:-8767}
+port=${EKA2L1_CONTROL_PORT:-8767}  # server only; the Mac uses the iOS simulator app
 build=/root/EKA2L1/build/bin
 log=/root/eka2l1-release.log
 
