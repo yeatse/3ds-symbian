@@ -282,3 +282,5 @@ SPEC M0 按 D2、D6 修订后的内容：
 - 开发迁到 Mac（D15）：`scripts/platform.sh` 提供两台主机的默认值；新增 `scripts/stage_drive.sh`、`scripts/drive_kokiri.sh`
   （取代服务器上的 `/root/kokiri.sh`）。在 Mac 上 runtime 完整构建约 40 秒，`scripts/run_runtime.sh` 通过 attached 模式
   在 iOS 模拟器里正常构建、安装、启动。
+- Mac 验证：`scripts/drive_kokiri.sh 40` 走到 Link 的树屋（ekalynx，约 9 分钟）。这一轮 8 分钟里 DevSound 请求的缓冲区不到
+  1024 个，远低于实时速度，欠载数据还没拿到。
