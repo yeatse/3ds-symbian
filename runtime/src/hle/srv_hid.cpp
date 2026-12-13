@@ -12,7 +12,7 @@ namespace oot3d {
 namespace {
 
 constexpr uint32_t kSharedSize = 0x1000;
-constexpr TInt kPadUs = 4273;  // 268,111,856 / 234 ticks
+constexpr TInt kPadUs = 16667;  // 60 Hz polling avoids 234 Hz kernel lock wakeups
 constexpr uint32_t kEntries = 8;
 
 // Shared memory layout (3dbrew "HID Shared Memory").

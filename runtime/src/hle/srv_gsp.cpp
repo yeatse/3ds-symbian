@@ -291,8 +291,19 @@ class Gsp : public Service {
 
   static TInt VBlankThread(TAny* self) {
     auto* gsp = static_cast<Gsp*>(self);
+    TTime next;
+    next.UniversalTime();
+    const TTimeIntervalMicroSeconds interval(kVBlankUs);
     for (;;) {
-      User::AfterHighRes(kVBlankUs);
+      next += interval;
+      TTime now;
+      now.UniversalTime();
+      const TInt64 remaining = next.MicroSecondsFrom(now).Int64();
+      if (remaining > 0) {
+        User::AfterHighRes(static_cast<TInt>(remaining));
+      } else if (remaining < -2 * kVBlankUs) {
+        next = now;
+      }
       Lock();
       gsp->VBlank();
       Unlock();

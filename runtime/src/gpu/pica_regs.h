@@ -127,9 +127,12 @@ struct PicaState {
   std::uint32_t gas_lut[16];
   std::uint32_t lighting_lut[24][256];
   std::uint32_t light_generation;
+  std::uint32_t light_reg_generation;  // bumped on GPUREG lighting writes
   std::uint32_t gas_generation;
   std::uint32_t code_generation;     // bumped on program or swizzle upload
   std::uint32_t uniform_generation;  // bumped on float uniform upload
+  std::uint32_t static_uniform_generation;  // bumped outside c20..c49
+  std::uint32_t bone_generation;            // bumped inside c20..c49
   std::uint32_t fog_generation;      // bumped on fog LUT upload
 };
 

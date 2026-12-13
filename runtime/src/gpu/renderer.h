@@ -14,11 +14,20 @@ void InitRenderer();
 
 int MaxVertexAttribs();
 
+void SetTopHalfScale(bool enabled);
+void SetBottomVisible(bool visible);
+void InvalidateGlState();
+void BindCachedTexture(std::uint32_t unit, bool cube, GLuint texture);
+void InvalidateBoundTexture(GLuint texture);
+
 void Draw(const PicaState& state, bool indexed);
 
-// MemoryFill of a render target clears it on the GPU as well.
-void FillTargets(std::uint32_t start, std::uint32_t value, std::uint32_t end,
-                 std::uint32_t control);
+// MemoryFill of render targets clears them on the GPU and reports hits so CPU
+// clears can be skipped for framebuffer memory.
+void FillTargetsPair(std::uint32_t s0, std::uint32_t v0, std::uint32_t e0,
+                     std::uint32_t c0, std::uint32_t s1, std::uint32_t v1,
+                     std::uint32_t e1, std::uint32_t c1, bool* hit0,
+                     bool* hit1);
 
 // DisplayTransfer out of a render target: the output aliases the target's
 // texture. Returns false when the source is plain memory.
@@ -31,6 +40,7 @@ bool DisplayAlias(std::uint32_t addr, GLuint* texture, bool* flipped);
 // Starts a new frame: textures are re-validated against guest memory once
 // per frame.
 void EndFrame();
+void EndTextureFrame();
 
 using GlAbortFn = void (*)(const char* stage, std::uint32_t error);
 void SetGlAbortHandler(GlAbortFn handler);

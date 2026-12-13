@@ -20,11 +20,11 @@ namespace oot3d {
 using namespace oot3d::gpu;
 
 namespace oot3d::gpu {
-std::uint32_t cmd[2]{};
+std::uint32_t cmd[16]{};
 
-std::uint8_t* GuestPointer(std::uint32_t, std::uint32_t size) {
-  assert(size == sizeof(cmd));
-  return reinterpret_cast<std::uint8_t*>(cmd);
+std::uint8_t* GuestPointer(std::uint32_t addr, std::uint32_t size) {
+  assert(addr + size <= sizeof(cmd));
+  return reinterpret_cast<std::uint8_t*>(cmd) + addr;
 }
 
 std::uint8_t* PhysicalPointer(std::uint32_t, std::uint32_t) {
@@ -40,7 +40,7 @@ void Uploads() {
   auto write = [](std::uint32_t id, std::uint32_t word) {
     cmd[0] = word;
     cmd[1] = (15u << 16) | id;
-    RunCommandList(0, sizeof(cmd));
+    RunCommandList(0, 8);
   };
   write(kRegLightIndex, 0x17ff);
   write(kRegLightData0, 0x1234);
@@ -449,10 +449,100 @@ static void RigidSpecialization() {
   std::ofstream("rigid.vert") << rigid;
 }
 
+void FragmentCanonicalization() {
+  std::uint32_t regs[kRegCount]{};
+  // Stage 0 consumes tex0; stage 1 consumes tex1 or tex2.
+  regs[0xc0] = 0x00030003;  // kTexture0 in stage 0
+  for (std::uint32_t i = 1; i < 6; ++i) {
+    const std::uint32_t base = i < 4 ? 0xc0 + 8 * i : 0xf0 + 8 * (i - 4);
+    regs[base] = 0x000F000F;  // PassThrough
+  }
+  regs[kRegTexUnitConfig] = 1u;
+  assert(FragmentTexCoordMask(MakeFragmentKey(regs)) == 0x1u);
+
+  // Disabled units yield 0 even if TEV references them.
+  regs[kRegTexUnitConfig] = 0u;
+  assert(FragmentTexCoordMask(MakeFragmentKey(regs)) == 0x0u);
+
+  // tex0 + tex1 enabled and used.
+  regs[kRegTexUnitConfig] = 0x3u;
+  regs[0xc8] = 0x00040004;  // kTexture1
+  assert(FragmentTexCoordMask(MakeFragmentKey(regs)) == 0x3u);
+
+  // tex0 + tex2 normal (tex2 reads v_tc12.zw).
+  regs[kRegTexUnitConfig] = 0x5u;
+  regs[0xc8] = 0x00050005;  // kTexture2
+  assert(FragmentTexCoordMask(MakeFragmentKey(regs)) == 0x5u);
+
+  // tex0 + tex2 sharing TC1 (bit 13 set -> tex2 reads v_tc12.xy).
+  regs[kRegTexUnitConfig] = 0x5u | (1u << 13);
+  assert(FragmentTexCoordMask(MakeFragmentKey(regs)) == 0x3u);
+
+  // Dead operands in PassThrough stage 2 must canonicalize identically and not
+  // mark tex1 as used.
+  regs[kRegTexUnitConfig] = 0x7u | (1u << 13);
+  regs[0xc8] = 0x000F000F;
+  regs[0xd0] = 0x040F040Fu;  // Replace(Previous) ignores arg1/arg2 (tex1)
+  const FragmentKey k1 = MakeFragmentKey(regs);
+  assert(FragmentTexCoordMask(k1) == 0x1u);
+  regs[0xd0] = 0x000F000Fu;
+  regs[kRegTexUnit0Param + 8] = (1u << 12);  // dead border on tex1
+  const FragmentKey k2 = MakeFragmentKey(regs);
+  assert(k1 == k2);
+}
+
+void Generations() {
+  const std::uint32_t l0 = State().light_reg_generation;
+  cmd[0] = 0x12345678u;
+  cmd[1] = (15u << 16) | kRegLight0;
+  RunCommandList(0, 8);
+  assert(State().light_reg_generation == l0 + 1);
+
+  // Ensure VsComMode bit 0 is set so burst VS float uniform path runs.
+  cmd[0] = 1u;
+  cmd[1] = (15u << 16) | kRegVsComMode;
+  RunCommandList(0, 8);
+
+  // Float24 upload to c5 (static uniform range): 3 words -> extra = 2.
+  cmd[0] = 5u;
+  cmd[1] = (15u << 16) | kRegVsFloatUniformIndex;
+  RunCommandList(0, 8);
+  const std::uint32_t u0 = State().uniform_generation;
+  const std::uint32_t s0 = State().static_uniform_generation;
+  const std::uint32_t b0 = State().bone_generation;
+  cmd[0] = 0x3F000000u;
+  cmd[1] = (2u << 20) | (15u << 16) | kRegVsFloatUniformData0;
+  cmd[2] = 0u;
+  cmd[3] = 0u;
+  cmd[4] = 0u;
+  cmd[5] = 0u;
+  RunCommandList(0, 24);
+  assert(State().uniform_generation == u0 + 1);
+  assert(State().static_uniform_generation == s0 + 1);
+  assert(State().bone_generation == b0);
+
+  // Float24 upload to c20 (bone palette range): bumps bone_generation only.
+  cmd[0] = 20u;
+  cmd[1] = (15u << 16) | kRegVsFloatUniformIndex;
+  RunCommandList(0, 8);
+  cmd[0] = 0x3F000000u;
+  cmd[1] = (2u << 20) | (15u << 16) | kRegVsFloatUniformData0;
+  cmd[2] = 0u;
+  cmd[3] = 0u;
+  cmd[4] = 0u;
+  cmd[5] = 0u;
+  RunCommandList(0, 24);
+  assert(State().uniform_generation == u0 + 2);
+  assert(State().static_uniform_generation == s0 + 1);
+  assert(State().bone_generation == b0 + 1);
+}
+
 int main() {
   BoneRows();
   RigidSpecialization();
+  FragmentCanonicalization();
   Uploads();
+  Generations();
   Geometry();
   assert(CubeFaceWord(0x12c12345, 0x3f800123) == 0x02c00123);
   assert(Half(0x3c00) == 1.f && Half(0xc000) == -2.f);

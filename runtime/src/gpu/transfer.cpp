@@ -15,18 +15,19 @@ namespace oot3d::gpu {
 
 namespace {
 
-struct Range {
-  uint32_t host;
-  uint32_t size;
-};
+uint32_t gLinearBase = 0;
+uint32_t gVramBase = 0;
 
-Range GuestRegion(TInt region) {
-  return {RegionBase(region), kRegionOrigSize[region]};
+void EnsureBases() {
+  if (!gLinearBase) {
+    gLinearBase = RegionBase(REGION_LINEAR);
+    gVramBase = RegionBase(REGION_VRAM);
+  }
 }
 
-bool Inside(const Range& range, uint32_t addr, uint32_t size) {
-  return addr >= range.host && size <= range.size &&
-         addr - range.host <= range.size - size;
+bool Inside(uint32_t base, uint32_t region_size, uint32_t addr, uint32_t size) {
+  return addr >= base && size <= region_size &&
+         addr - base <= region_size - size;
 }
 
 // The game converts addresses with the 3DS offsets (linear 0x14000000 ->
@@ -35,22 +36,25 @@ bool Inside(const Range& range, uint32_t addr, uint32_t size) {
 constexpr uint32_t kLinearToPhys = 0x0C000000;
 constexpr uint32_t kVramToPhys = 0x07000000;
 
-// Position of (x, y) inside its 8x8 tile, Morton order.
-uint32_t MortonInterleave(uint32_t x, uint32_t y) {
-  uint32_t i = (x & 7) | (y & 7) << 8;
-  i = (i ^ (i << 2)) & 0x1313;
-  i = (i ^ (i << 1)) & 0x1515;
-  return (i | (i >> 7)) & 0x3F;
-}
+constexpr uint8_t kMorton[8][8] = {
+    {0, 1, 4, 5, 16, 17, 20, 21},     {2, 3, 6, 7, 18, 19, 22, 23},
+    {8, 9, 12, 13, 24, 25, 28, 29},   {10, 11, 14, 15, 26, 27, 30, 31},
+    {32, 33, 36, 37, 48, 49, 52, 53}, {34, 35, 38, 39, 50, 51, 54, 55},
+    {40, 41, 44, 45, 56, 57, 60, 61}, {42, 43, 46, 47, 58, 59, 62, 63},
+};
 
 // Byte offset of (x, y) in a tiled image `width` pixels wide.
 uint32_t TiledOffset(uint32_t x, uint32_t y, uint32_t width, uint32_t bpp) {
-  return ((x & ~7u) * 8 + MortonInterleave(x, y)) * bpp + (y & ~7u) * width * bpp;
+  return ((x & ~7u) * 8 + kMorton[y & 7u][x & 7u]) * bpp +
+         (y & ~7u) * width * bpp;
 }
 
 struct Rgba {
   uint8_t r, g, b, a;
 };
+
+uint8_t Expand5(uint32_t v) { return static_cast<uint8_t>((v << 3) | (v >> 2)); }
+uint8_t Expand6(uint32_t v) { return static_cast<uint8_t>((v << 2) | (v >> 4)); }
 
 Rgba Decode(uint32_t format, const uint8_t* p) {
   switch (format) {
@@ -60,15 +64,12 @@ Rgba Decode(uint32_t format, const uint8_t* p) {
       return {p[2], p[1], p[0], 0xFF};
     case kRgb565: {
       const uint32_t v = p[0] | p[1] << 8;
-      return {static_cast<uint8_t>((v >> 11) * 255 / 31),
-              static_cast<uint8_t>(((v >> 5) & 63) * 255 / 63),
-              static_cast<uint8_t>((v & 31) * 255 / 31), 0xFF};
+      return {Expand5(v >> 11), Expand6((v >> 5) & 63), Expand5(v & 31),
+              0xFF};
     }
     case kRgb5a1: {
       const uint32_t v = p[0] | p[1] << 8;
-      return {static_cast<uint8_t>((v >> 11) * 255 / 31),
-              static_cast<uint8_t>(((v >> 6) & 31) * 255 / 31),
-              static_cast<uint8_t>(((v >> 1) & 31) * 255 / 31),
+      return {Expand5(v >> 11), Expand5((v >> 6) & 31), Expand5((v >> 1) & 31),
               static_cast<uint8_t>((v & 1) * 255)};
     }
     case kRgba4: {
@@ -151,21 +152,23 @@ uint32_t BytesPerPixel(uint32_t format) {
 }
 
 uint8_t* GuestPointer(uint32_t addr, uint32_t size) {
-  static const TInt kRegions[] = {REGION_LINEAR, REGION_VRAM};
-  for (TInt region : kRegions) {
-    if (Inside(GuestRegion(region), addr, size)) {
-      return reinterpret_cast<uint8_t*>(addr);
-    }
+  EnsureBases();
+  if (Inside(gLinearBase, kRegionOrigSize[REGION_LINEAR], addr, size) ||
+      Inside(gVramBase, kRegionOrigSize[REGION_VRAM], addr, size)) {
+    return reinterpret_cast<uint8_t*>(addr);
   }
   RDebug::Printf("OOT3D gpu guest range 0x%08x size 0x%x", addr, size);
   Fatal("GPU access outside linear memory and VRAM", addr);
 }
 
 uint8_t* PhysicalPointer(uint32_t paddr, uint32_t size) {
+  EnsureBases();
   const uint32_t from_linear = paddr - kLinearToPhys;
   const uint32_t from_vram = paddr + kVramToPhys;
-  const bool linear = Inside(GuestRegion(REGION_LINEAR), from_linear, size);
-  const bool vram = Inside(GuestRegion(REGION_VRAM), from_vram, size);
+  const bool linear =
+      Inside(gLinearBase, kRegionOrigSize[REGION_LINEAR], from_linear, size);
+  const bool vram =
+      Inside(gVramBase, kRegionOrigSize[REGION_VRAM], from_vram, size);
   if (linear != vram) {
     return reinterpret_cast<uint8_t*>(linear ? from_linear : from_vram);
   }

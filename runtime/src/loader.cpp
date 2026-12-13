@@ -472,6 +472,7 @@ TInt ReadConfig(LoaderConfig* config) {
   _LIT8(KTrace, "trace_svc=");
   _LIT8(KDump, "dump_shaders=");
   _LIT8(KDumpAudio, "dump_audio=");
+  _LIT8(KAa2x, "aa_2x=");
   err = ReadKey(text, KPad, &config->dummy_pad_mb);
   if (err == KErrNone) {
     err = ReadKey(text, KTrace, &config->trace_svc);
@@ -481,6 +482,9 @@ TInt ReadConfig(LoaderConfig* config) {
   }
   if (err == KErrNone) {
     err = ReadKey(text, KDumpAudio, &config->dump_audio);
+  }
+  if (err == KErrNone) {
+    err = ReadKey(text, KAa2x, &config->aa_2x);
   }
   return err;
 }

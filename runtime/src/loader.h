@@ -11,6 +11,7 @@ struct LoaderConfig {
   TInt trace_svc = 0;     // log this many SVCs (except GetSystemTick)
   TInt dump_shaders = 0;  // write generated GLSL under the game directory
   TInt dump_audio = 0;    // seconds of final mix to write to E:\oot3d\audio.raw
+  TInt aa_2x = 0;         // 1 keeps 480x400 2x AA top FBO; 0 renders native 240x400
 };
 
 TInt ReadConfig(LoaderConfig* config);

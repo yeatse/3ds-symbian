@@ -31,7 +31,7 @@ namespace display = symbian::api::display;
 
 constexpr uint32_t kQueueSlots = 64;
 constexpr int kOverlayKey = 0xA4;  // EStdKeyDevice0, the left soft key
-constexpr TInt kPollUs = 4000;
+constexpr TInt kPollUs = 8000;
 
 enum Interrupt : uint8_t {
   kPsc0 = 0,
@@ -49,6 +49,7 @@ uint32_t gQueue[kQueueSlots][8];
 uint32_t gHead = 0;
 uint32_t gCount = 0;
 bool gPresent = false;
+bool gWorkPending = false;
 ScreenSource gTop;
 ScreenSource gBottom;
 std::atomic<bool> gAborting{false};
@@ -200,15 +201,18 @@ void Execute(const uint32_t* command) {
       RunCommandList(command[1], command[2]);
       gComplete(kP3d);
       return;
-    case 2:  // MemoryFill: buf0 start/value/end, buf1 start/value/end,
-             // control0 | control1 << 16
-      if (command[1]) {
+    case 2: {  // MemoryFill: buf0 start/value/end, buf1 start/value/end,
+               // control0 | control1 << 16
+      bool hit0 = false;
+      bool hit1 = false;
+      FillTargetsPair(command[1], command[2], command[3], command[7] & 0xFFFF,
+                      command[4], command[5], command[6], command[7] >> 16,
+                      &hit0, &hit1);
+      if (command[1] && !hit0) {
         MemoryFill(command[1], command[2], command[3], command[7] & 0xFFFF);
-        FillTargets(command[1], command[2], command[3], command[7] & 0xFFFF);
       }
-      if (command[4]) {
+      if (command[4] && !hit1) {
         MemoryFill(command[4], command[5], command[6], command[7] >> 16);
-        FillTargets(command[4], command[5], command[6], command[7] >> 16);
       }
       // With both buffers set only PSC0 is raised.
       if (command[1]) {
@@ -217,6 +221,7 @@ void Execute(const uint32_t* command) {
         gComplete(kPsc1);
       }
       return;
+    }
     case 3:
       if (!TransferFromTarget(command)) {
         DisplayTransfer(command);
@@ -371,6 +376,7 @@ class Presenter {
     }
     glViewport(0, 0, layout.window_w, layout.window_h);
     pad_.Draw(controls, layout.sideways);
+    InvalidateGlState();
   }
 
  private:
@@ -531,6 +537,7 @@ TInt GpuThread(TAny*) {
   Layout layout;
   layout.Update(size->width, size->height);
   input::Controls controls;
+  SetBottomVisible(controls.Bottom());
   presenter->Draw(layout, {}, {}, controls);
   Check((*context)->Swap(), "startup swap");
   CheckFrame("startup draw");
@@ -538,21 +545,38 @@ TInt GpuThread(TAny*) {
   uint32_t command[8];
   for (;;) {
     gWork.Wait(kPollUs);
+    gQueueLock.Wait();
+    gWorkPending = false;
+    gQueueLock.Signal();
     // Poll window events even when the guest keeps submitting commands.
     unsigned batch = 0;
-    while (batch < 8 && PopCommand(command)) {
+    while (batch < 32 && PopCommand(command)) {
       ++batch;
       Execute(command);
     }
     ScreenSource top, bottom;
-    if (batch < 8 && TakePresent(&top, &bottom)) {
-      CheckFrame("game draw");
+    if (batch < 32 && TakePresent(&top, &bottom)) {
       presenter->Draw(layout, top, bottom, controls);
       Check((*context)->Swap(), "swap");
       ++gFrames;
-      CheckFrame("present draw");
+      if ((gFrames & 31u) == 0) {
+        CheckFrame("present draw");
+      }
       EndFrame();
     }
+    if (batch == 32) {
+      bool wake = false;
+      gQueueLock.Wait();
+      if ((gCount != 0 || gPresent) && !gWorkPending) {
+        gWorkPending = true;
+        wake = true;
+      }
+      gQueueLock.Signal();
+      if (wake) {
+        gWork.Signal();
+      }
+    }
+    const bool prev_bottom = controls.Bottom();
     for (;;) {
       auto polled = (*window)->PollInput();
       Check(polled.status(), "poll input");
@@ -626,6 +650,9 @@ TInt GpuThread(TAny*) {
           break;
       }
     }
+    if (controls.Bottom() != prev_bottom) {
+      SetBottomVisible(controls.Bottom());
+    }
   }
 }
 
@@ -656,8 +683,12 @@ void Submit(const uint32_t* command) {
   std::memcpy(gQueue[(gHead + gCount) % kQueueSlots], command,
               sizeof(gQueue[0]));
   ++gCount;
+  const bool wake = !gWorkPending;
+  gWorkPending = true;
   gQueueLock.Signal();
-  gWork.Signal();
+  if (wake) {
+    gWork.Signal();
+  }
 }
 
 void Present(const ScreenSource& top, const ScreenSource& bottom) {
@@ -668,8 +699,12 @@ void Present(const ScreenSource& top, const ScreenSource& bottom) {
   gTop = top;
   gBottom = bottom;
   gPresent = true;
+  const bool wake = !gWorkPending;
+  gWorkPending = true;
   gQueueLock.Signal();
-  gWork.Signal();
+  if (wake) {
+    gWork.Signal();
+  }
 }
 
 }  // namespace oot3d::gpu

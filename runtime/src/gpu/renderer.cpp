@@ -41,8 +41,14 @@ struct Target {
   uint8_t* depth = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t fb_width = 0;
+  uint32_t fb_height = 0;
+  uint32_t scale_x = 1;
   uint32_t color_format = 0;
   uint32_t depth_format = 0;
+  bool is_bottom = false;
+  bool drawn_this_frame = false;
+  bool has_rendered = false;
   GLuint fbo = 0;
   GLuint texture = 0;
   GLuint depth_rb = 0;
@@ -64,21 +70,171 @@ struct Program {
   uint32_t vs_bytes = 0, fs_bytes = 0, vs_dyn_reads = 0;
   uint32_t skin_bits = 0, vs_path = 0, input_mask = 0, output_mask = 0;
   bool tested = false;
+  bool cs_uses_bones = false;
+  bool c_valid = false;
+  bool bone_valid = false;
+  bool misc_valid = false;
   GLuint id = 0;
   GLint c = -1, cb = -1, cn = -1, depth = -1, constant = -1, buffer_color = -1,
-        alpha_ref = -1, border = -1;
+        alpha_ref = -1, border = -1, fog_sampler = -1;
   GLint c_count = 96, cb_count = 0, cn_count = 0, constant_count = 6,
         border_count = 3;
   GLint tex[3] = {-1, -1, -1};
   GLint fog_color = -1, lights = -1, gas = -1;
   int location[16];  // GL attribute location of each input register, -1 if unused
-  uint32_t uniform_generation = ~0u;
+  uint32_t uniform_generation = 0;
+  uint32_t bone_generation = 0;
+  uint32_t cached_depth_regs[3] = {};
+  uint32_t cached_const_regs[6] = {};
+  uint32_t cached_buffer_color = 0;
+  uint32_t cached_alpha_ref_val = 0;
+  uint32_t cached_border_regs[3] = {};
+  uint32_t cached_fog_color = 0;
+  uint32_t cached_gas_regs[2] = {};
+};
+
+struct GlStateCache {
+  bool fbo_valid = false;
+  GLuint fbo = 0;
+  bool program_valid = false;
+  GLuint program = 0;
+  bool unit_valid = false;
+  uint32_t active_unit = 0;
+  bool tex2d_valid[5] = {};
+  GLuint tex2d[5] = {};
+  bool texcube0_valid = false;
+  GLuint texcube0 = 0;
+  bool attrib_mask_valid = false;
+  uint32_t attrib_enabled_mask = 0;
+
+  bool viewport_valid = false;
+  GLint vx = 0, vy = 0;
+  GLsizei vw = 0, vh = 0;
+  bool front_face_ccw = false;
+  bool cull_valid = false;
+  uint8_t cull_mode = 0;
+  bool scissor_mode_valid = false;
+  bool scissor_enabled = false;
+  bool scissor_box_valid = false;
+  GLint sx = 0, sy = 0;
+  GLsizei sw = 0, sh = 0;
+  bool color_mask_valid = false;
+  uint8_t color_mask_bits = 0;
+  bool depth_test_valid = false;
+  bool depth_test_enabled = false;
+  bool depth_func_valid = false;
+  uint8_t depth_func_val = 0;
+  bool depth_mask_valid = false;
+  bool depth_mask_val = false;
+  bool stencil_mode_valid = false;
+  bool stencil_enabled = false;
+  bool stencil_func_valid = false;
+  uint32_t stencil_func_reg = 0;
+  bool stencil_wmask_valid = false;
+  uint32_t stencil_wmask_val = 0;
+  bool stencil_op_valid = false;
+  uint32_t stencil_op_reg = 0;
+  bool blend_mode_valid = false;
+  bool blend_enabled = false;
+  bool blend_func_valid = false;
+  uint32_t blend_func_reg = 0;
+  bool blend_color_valid = false;
+  uint32_t blend_color_reg = 0;
+
+  void Invalidate() {
+    fbo_valid = false;
+    program_valid = false;
+    unit_valid = false;
+    for (bool& v : tex2d_valid) v = false;
+    texcube0_valid = false;
+    attrib_mask_valid = false;
+    viewport_valid = false;
+    front_face_ccw = false;
+    cull_valid = false;
+    scissor_mode_valid = false;
+    scissor_box_valid = false;
+    color_mask_valid = false;
+    depth_test_valid = false;
+    depth_func_valid = false;
+    depth_mask_valid = false;
+    stencil_mode_valid = false;
+    stencil_func_valid = false;
+    stencil_wmask_valid = false;
+    stencil_op_valid = false;
+    blend_mode_valid = false;
+    blend_func_valid = false;
+    blend_color_valid = false;
+  }
+
+  void BindFramebuffer(GLuint next) {
+    if (!fbo_valid || fbo != next) {
+      glBindFramebuffer(GL_FRAMEBUFFER, next);
+      fbo = next;
+      fbo_valid = true;
+    }
+  }
+
+  void UseProgram(GLuint id) {
+    if (!program_valid || program != id) {
+      glUseProgram(id);
+      program = id;
+      program_valid = true;
+    }
+  }
+
+  void ActiveTexture(uint32_t unit) {
+    if (!unit_valid || active_unit != unit) {
+      glActiveTexture(GL_TEXTURE0 + unit);
+      active_unit = unit;
+      unit_valid = true;
+    }
+  }
+
+  void BindTexture(uint32_t unit, bool cube, GLuint texture) {
+    ActiveTexture(unit);
+    if (cube) {
+      if (!texcube0_valid || texcube0 != texture) {
+        glBindTexture(GL_TEXTURE_CUBE_MAP, texture);
+        texcube0 = texture;
+        texcube0_valid = true;
+      }
+      return;
+    }
+    if (unit < 5) {
+      if (!tex2d_valid[unit] || tex2d[unit] != texture) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        tex2d[unit] = texture;
+        tex2d_valid[unit] = true;
+      }
+    } else {
+      glBindTexture(GL_TEXTURE_2D, texture);
+    }
+  }
+
+  void EnableAttrib(int location) {
+    const uint32_t bit = 1u << location;
+    if (!attrib_mask_valid || !(attrib_enabled_mask & bit)) {
+      glEnableVertexAttribArray(location);
+      attrib_enabled_mask |= bit;
+    }
+  }
+
+  void DisableAttrib(int location) {
+    const uint32_t bit = 1u << location;
+    if (!attrib_mask_valid || (attrib_enabled_mask & bit)) {
+      glDisableVertexAttribArray(location);
+      attrib_enabled_mask &= ~bit;
+    }
+  }
 };
 
 std::vector<Target> gTargets;
 std::vector<Alias> gAliases;
 std::unordered_map<uint64_t, Program> gPrograms;
 std::unordered_map<uint64_t, uint32_t> gDecisionMasks;
+GlStateCache gGl;
+bool gTopHalfScale = true;
+bool gBottomVisible = false;
 uint32_t gCodeGeneration = ~0u;
 uint64_t gCodeHash = 0;
 GlAbortFn gAbortHandler = nullptr;
@@ -171,6 +327,10 @@ Target& GetTarget(const uint32_t* regs) {
   t.depth = depth;
   t.width = width;
   t.height = height;
+  t.scale_x = (gTopHalfScale && width == 480 && height == 400) ? 2 : 1;
+  t.fb_width = width / t.scale_x;
+  t.fb_height = height;
+  t.is_bottom = (width == 240 && height == 320);
   t.color_format = color_format;
   t.depth_format = depth_format;
   glGenTextures(1, &t.texture);
@@ -179,32 +339,37 @@ Target& GetTarget(const uint32_t* regs) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-               nullptr);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t.fb_width, t.fb_height, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, nullptr);
   glGenFramebuffers(1, &t.fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                         t.texture, 0);
   glGenRenderbuffers(1, &t.depth_rb);
   glBindRenderbuffer(GL_RENDERBUFFER, t.depth_rb);
   if (gHasPackedDepthStencil) {
-    glRenderbufferStorage(GL_RENDERBUFFER, 0x88F0 /* DEPTH24_STENCIL8_OES */, width, height);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
-                              t.depth_rb);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
-                              t.depth_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, 0x88F0 /* DEPTH24_STENCIL8_OES */,
+                          t.fb_width, t.fb_height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                              GL_RENDERBUFFER, t.depth_rb);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                              GL_RENDERBUFFER, t.depth_rb);
   } else {
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
-                              t.depth_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, t.fb_width,
+                          t.fb_height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                              GL_RENDERBUFFER, t.depth_rb);
   }
   const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
   if (status != GL_FRAMEBUFFER_COMPLETE) {
     Fatal("render target incomplete", status);
   }
-  RDebug::Printf("OOT3D gpu target %ux%u color 0x%08x format %u depth 0x%08x format %u",
-                 width, height, regs[kRegColorBufferLoc] << 3, color_format,
+  RDebug::Printf("OOT3D gpu target %ux%u (fb %ux%u) color 0x%08x format %u depth 0x%08x format %u",
+                 width, height, t.fb_width, t.fb_height,
+                 regs[kRegColorBufferLoc] << 3, color_format,
                  regs[kRegDepthBufferLoc] << 3, depth_format);
   gTargets.push_back(t);
+  gGl.Invalidate();
   return gTargets.back();
 }
 
@@ -313,12 +478,16 @@ const Program& GetProgram(const PicaState& state) {
     }
     const uint32_t decision_mask = mask_it->second;
     if (decision_mask != 0) {
+      const uint32_t tc_mask = FragmentTexCoordMask(fs);
       uint32_t bits =
           SkinDecisions::From(state.uniforms).bits & (decision_mask | (1u << 17));
-      // TCj only reads UV-source bits when its mode (c92.xyz) is 0.
       for (int j = 0; j < 3; ++j) {
-        if ((decision_mask & (3u << (5 + 2 * j))) &&
-            (bits & (3u << (5 + 2 * j)))) {
+        if (!(tc_mask & (1u << j))) {
+          bits &= ~(3u << (5 + 2 * j));
+          bits &= ~(3u << (11 + 2 * j));
+        } else if ((decision_mask & (3u << (5 + 2 * j))) &&
+                   (bits & (3u << (5 + 2 * j)))) {
+          // TCj only reads UV-source bits when its mode (c92.xyz) is 0.
           bits &= ~(3u << (11 + 2 * j));
         }
       }
@@ -419,18 +588,30 @@ const Program& GetProgram(const PicaState& state) {
     p.cb = glGetUniformLocation(p.id, "cb");
     p.cn = glGetUniformLocation(p.id, "cn");
   }
+  p.cs_uses_bones = !p.constants.split_skin && p.vs_dyn_reads > 0;
+  for (int i = 0; !p.cs_uses_bones && i < p.c_count; ++i) {
+    const uint32_t src = p.constants.source[i];
+    if (src >= kSkinBoneBase && src < kSkinBoneBase + kSkinBoneRows) {
+      p.cs_uses_bones = true;
+    }
+  }
   p.depth = glGetUniformLocation(p.id, "u_depth");
   p.constant = glGetUniformLocation(p.id, "u_const");
   p.buffer_color = glGetUniformLocation(p.id, "u_buffer_color");
   p.alpha_ref = glGetUniformLocation(p.id, "u_alpha_ref");
   p.border = glGetUniformLocation(p.id, "u_border");
-  glUseProgram(p.id);
+  gGl.UseProgram(p.id);
   for (int i = 0; i < 3; ++i) {
     const std::string name = "u_tex" + std::to_string(i);
     p.tex[i] = glGetUniformLocation(p.id, name.c_str());
-    glUniform1i(p.tex[i], i);
+    if (p.tex[i] >= 0) {
+      glUniform1i(p.tex[i], i);
+    }
   }
-  glUniform1i(glGetUniformLocation(p.id, "u_fog"), kFogUnit);
+  p.fog_sampler = glGetUniformLocation(p.id, "u_fog");
+  if (p.fog_sampler >= 0) {
+    glUniform1i(p.fog_sampler, kFogUnit);
+  }
   p.lights = glGetUniformLocation(p.id, "u_lights");
   if (p.lights >= 0) {
     glUniform1i(p.lights, 4);
@@ -450,82 +631,151 @@ void Rgba(uint32_t v, GLfloat* out) {
 
 void SetUniforms(Program& p, const PicaState& state) {
   const uint32_t* regs = state.regs;
-  if (p.uniform_generation != state.uniform_generation) {
-    p.uniform_generation = state.uniform_generation;
+  const uint32_t c_gen = p.cs_uses_bones ? state.uniform_generation
+                                         : state.static_uniform_generation;
+  if (!p.c_valid || p.uniform_generation != c_gen) {
+    p.c_valid = true;
+    p.uniform_generation = c_gen;
     if (p.c >= 0 && p.c_count > 0) {
       GLfloat packed[kFloatUniforms][4];
       for (int i = 0; i < p.c_count; ++i) {
-        std::memcpy(packed[i], state.uniforms[p.constants.source[i]], sizeof(packed[i]));
+        std::memcpy(packed[i], state.uniforms[p.constants.source[i]],
+                    sizeof(packed[i]));
       }
       glUniform4fv(p.c, p.c_count, &packed[0][0]);
     }
-    if (p.constants.split_skin) {
-      if (p.cb >= 0 && p.cb_count > 0) {
-        glUniform4fv(p.cb, p.cb_count, &state.uniforms[p.constants.bone_base][0]);
+  }
+  if (p.constants.split_skin &&
+      (!p.bone_valid || p.bone_generation != state.bone_generation)) {
+    p.bone_valid = true;
+    p.bone_generation = state.bone_generation;
+    if (p.cb >= 0 && p.cb_count > 0) {
+      glUniform4fv(p.cb, p.cb_count, &state.uniforms[p.constants.bone_base][0]);
+    }
+    if (p.cn >= 0 && p.cn_count > 0) {
+      GLfloat norms[kSkinBoneRows][3];
+      const GLint rows = p.cn_count > static_cast<GLint>(kSkinBoneRows)
+                             ? static_cast<GLint>(kSkinBoneRows)
+                             : p.cn_count;
+      for (int i = 0; i < rows; ++i) {
+        const auto* row = state.uniforms[p.constants.bone_base + i];
+        norms[i][0] = row[0];
+        norms[i][1] = row[1];
+        norms[i][2] = row[2];
       }
-      if (p.cn >= 0 && p.cn_count > 0) {
-        GLfloat norms[kSkinBoneRows][3];
-        const GLint rows = p.cn_count > static_cast<GLint>(kSkinBoneRows)
-                               ? static_cast<GLint>(kSkinBoneRows)
-                               : p.cn_count;
-        for (int i = 0; i < rows; ++i) {
-          const auto* row = state.uniforms[p.constants.bone_base + i];
-          norms[i][0] = row[0];
-          norms[i][1] = row[1];
-          norms[i][2] = row[2];
-        }
-        glUniform3fv(p.cn, rows, &norms[0][0]);
+      glUniform3fv(p.cn, rows, &norms[0][0]);
+    }
+  }
+  const bool first = !p.misc_valid;
+  if (p.depth >= 0) {
+    const uint32_t dt = regs[kRegDepthTransform] & 1;
+    const uint32_t ds = regs[kRegDepthScale];
+    const uint32_t doff = regs[kRegDepthOffset];
+    if (first || p.cached_depth_regs[0] != dt ||
+        (dt && (p.cached_depth_regs[1] != ds ||
+                p.cached_depth_regs[2] != doff))) {
+      p.cached_depth_regs[0] = dt;
+      p.cached_depth_regs[1] = ds;
+      p.cached_depth_regs[2] = doff;
+      if (dt) {
+        glUniform2f(p.depth, Float24(ds), Float24(doff));
+      } else {
+        glUniform2f(p.depth, -1, 0);
       }
     }
   }
-  if (regs[kRegDepthTransform] & 1) {
-    glUniform2f(p.depth, Float24(regs[kRegDepthScale]),
-                Float24(regs[kRegDepthOffset]));
-  } else {
-    glUniform2f(p.depth, -1, 0);
-  }
   static const uint32_t kStage[6] = {0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8};
-  GLfloat constants[6][4];
-  for (int i = 0; i < 6; ++i) {
-    Rgba(regs[kStage[i] + 3], constants[i]);
+  if (p.constant >= 0 && p.constant_count > 0) {
+    bool changed = first;
+    for (int i = 0; i < p.constant_count; ++i) {
+      const uint32_t v = regs[kStage[i] + 3];
+      if (p.cached_const_regs[i] != v) {
+        p.cached_const_regs[i] = v;
+        changed = true;
+      }
+    }
+    if (changed) {
+      GLfloat constants[6][4];
+      for (int i = 0; i < p.constant_count; ++i) {
+        Rgba(p.cached_const_regs[i], constants[i]);
+      }
+      glUniform4fv(p.constant, p.constant_count, &constants[0][0]);
+    }
   }
-  glUniform4fv(p.constant, p.constant_count, &constants[0][0]);
-  GLfloat buffer[4];
-  Rgba(regs[kRegTexEnvBufferColor], buffer);
-  glUniform4fv(p.buffer_color, 1, buffer);
-  glUniform1f(p.alpha_ref, static_cast<GLfloat>(Bits(regs[kRegAlphaTest], 8, 8)));
-  GLfloat border[3][4];
-  for (int i = 0; i < 3; ++i) {
-    Rgba(regs[kTexUnitBase[i]], border[i]);
+  if (p.buffer_color >= 0) {
+    const uint32_t buf = regs[kRegTexEnvBufferColor];
+    if (first || p.cached_buffer_color != buf) {
+      p.cached_buffer_color = buf;
+      GLfloat buffer[4];
+      Rgba(buf, buffer);
+      glUniform4fv(p.buffer_color, 1, buffer);
+    }
   }
-  glUniform4fv(p.border, p.border_count, &border[0][0]);
-  GLfloat fog[4];
-  Rgba(regs[kRegFogColor], fog);
-  glUniform3fv(p.fog_color, 1, fog);
+  if (p.alpha_ref >= 0) {
+    const uint32_t aref = Bits(regs[kRegAlphaTest], 8, 8);
+    if (first || p.cached_alpha_ref_val != aref) {
+      p.cached_alpha_ref_val = aref;
+      glUniform1f(p.alpha_ref, static_cast<GLfloat>(aref));
+    }
+  }
+  if (p.border >= 0 && p.border_count > 0) {
+    bool changed = first;
+    for (int i = 0; i < p.border_count; ++i) {
+      const uint32_t v = regs[kTexUnitBase[i]];
+      if (p.cached_border_regs[i] != v) {
+        p.cached_border_regs[i] = v;
+        changed = true;
+      }
+    }
+    if (changed) {
+      GLfloat border[3][4];
+      for (int i = 0; i < p.border_count; ++i) {
+        Rgba(p.cached_border_regs[i], border[i]);
+      }
+      glUniform4fv(p.border, p.border_count, &border[0][0]);
+    }
+  }
+  if (p.fog_color >= 0) {
+    const uint32_t fcol = regs[kRegFogColor] & 0xFFFFFFu;
+    if (first || p.cached_fog_color != fcol) {
+      p.cached_fog_color = fcol;
+      GLfloat fog[4];
+      Rgba(fcol, fog);
+      glUniform3fv(p.fog_color, 1, fog);
+    }
+  }
   if (p.gas >= 0) {
-    const float peak = Half(regs[kRegGasMax]);
-    glUniform2f(p.gas, (peak > 0 ? 1.f / peak : 1.f),
-                Half(regs[kRegGasAttenuation]));
+    const uint32_t gmax = regs[kRegGasMax];
+    const uint32_t gatt = regs[kRegGasAttenuation];
+    if (first || p.cached_gas_regs[0] != gmax ||
+        p.cached_gas_regs[1] != gatt) {
+      p.cached_gas_regs[0] = gmax;
+      p.cached_gas_regs[1] = gatt;
+      const float peak = Half(gmax);
+      glUniform2f(p.gas, (peak > 0 ? 1.f / peak : 1.f), Half(gatt));
+    }
   }
+  p.misc_valid = true;
 }
 
 void BindLights(const PicaState& state) {
   static GLuint texture = 0;
   static uint32_t generation = ~0u;
+  static uint32_t reg_generation = ~0u;
   static uint8_t last[256 * 4];
-  glActiveTexture(GL_TEXTURE4);
   if (!texture) {
     glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
+    gGl.BindTexture(4, false, texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 32, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, nullptr);
+  } else {
+    gGl.BindTexture(4, false, texture);
   }
-  glBindTexture(GL_TEXTURE_2D, texture);
-  uint8_t row[256 * 4] = {};
+  uint8_t row[256 * 4];
   if (generation != state.light_generation) {
     for (int j = 0; j < 24; ++j) {
       for (int x = 0; x < 256; ++x) {
@@ -535,27 +785,30 @@ void BindLights(const PicaState& state) {
                       row);
     }
     generation = state.light_generation;
+  }
+  if (reg_generation != state.light_reg_generation) {
+    reg_generation = state.light_reg_generation;
     std::memset(row, 0, sizeof(row));
-  }
-  LightColor(row, state.regs[kRegLightAmbient]);
-  for (int id = 0; id < 8; ++id) {
-    const auto* r = &state.regs[kRegLight0 + 16 * id];
-    auto* data = row + 4 + 36 * id;
-    for (int c = 0; c < 4; ++c) {
-      LightColor(data + c * 4, r[c]);
+    LightColor(row, state.regs[kRegLightAmbient]);
+    for (int id = 0; id < 8; ++id) {
+      const auto* r = &state.regs[kRegLight0 + 16 * id];
+      auto* data = row + 4 + 36 * id;
+      for (int c = 0; c < 4; ++c) {
+        LightColor(data + c * 4, r[c]);
+      }
+      PackVector(data + 16, Half(r[4]), Half(r[4] >> 16), Half(r[5]));
+      for (int i = 0; i < 3; ++i) {
+        const uint32_t bits = r[6 + i / 2] >> (16 * (i % 2));
+        const int value = static_cast<int>((bits & 8191) ^ 4096) - 4096;
+        data[24 + i] = Byte(0.5f + value / 4096.f);
+      }
+      PackVector(data + 28, Float24(r[10] << 4), Float24(r[11] << 4), 0);
     }
-    PackVector(data + 16, Half(r[4]), Half(r[4] >> 16), Half(r[5]));
-    for (int i = 0; i < 3; ++i) {
-      const uint32_t bits = r[6 + i / 2] >> (16 * (i % 2));
-      const int value = static_cast<int>((bits & 8191) ^ 4096) - 4096;
-      data[24 + i] = Byte(0.5f + value / 4096.f);
+    if (std::memcmp(row, last, sizeof(row))) {
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 24, 256, 1, GL_RGBA,
+                      GL_UNSIGNED_BYTE, row);
+      std::memcpy(last, row, sizeof(row));
     }
-    PackVector(data + 28, Float24(r[10] << 4), Float24(r[11] << 4), 0);
-  }
-  if (std::memcmp(row, last, sizeof(row))) {
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 24, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE,
-                    row);
-    std::memcpy(last, row, sizeof(row));
   }
 }
 
@@ -563,18 +816,21 @@ void BindLights(const PicaState& state) {
 void BindFog(const PicaState& state) {
   static GLuint texture = 0;
   static uint32_t generation = ~0u;
-  glActiveTexture(GL_TEXTURE0 + kFogUnit);
+  static uint32_t last_mode = 0;
+  static uint32_t last_slope = 0;
+  static uint32_t last_offset = 0;
+  static GLenum alloc_fmt = 0;
   if (!texture) {
     glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
+    gGl.BindTexture(kFogUnit, false, texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  } else {
+    gGl.BindTexture(kFogUnit, false, texture);
   }
-  glBindTexture(GL_TEXTURE_2D, texture);
   const uint32_t mode = state.regs[kRegTexEnvUpdateBuffer] & 7;
-  static uint32_t last_mode = 0;
   if (mode == 7) {
     if (last_mode == 7 && generation == state.gas_generation) {
       return;
@@ -583,34 +839,57 @@ void BindFog(const PicaState& state) {
     for (int i = 0; i < 256; ++i) {
       GasColor(table + 4 * i, state.gas_lut, i);
     }
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, table);
+    if (alloc_fmt == GL_RGBA) {
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA,
+                      GL_UNSIGNED_BYTE, table);
+    } else {
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA,
+                   GL_UNSIGNED_BYTE, table);
+      alloc_fmt = GL_RGBA;
+    }
     generation = state.gas_generation;
     last_mode = 7;
     return;
   }
+  const uint32_t slope = state.regs[kRegFogSlope] & 0xFFFF;
+  const uint32_t offset = state.regs[kRegFogOffset] & 0xFFFF;
   if (mode == 5 && last_mode == 5 && generation == state.fog_generation) {
     return;
   }
+  if (mode == 1 && last_mode == 1 && last_slope == slope &&
+      last_offset == offset) {
+    return;
+  }
   last_mode = mode;
+  last_slope = slope;
+  last_offset = offset;
   generation = state.fog_generation;
   uint8_t factors[kFogTexels];
   for (uint32_t i = 0; i < kFogTexels; ++i) {
     const float index = (i + 0.5f) * 128.0f / kFogTexels;
-    const uint32_t entry = state.fog_lut[static_cast<uint32_t>(index)];
-    const float value = Bits(entry, 13, 11) / 2047.0f;
-    const float diff = static_cast<int32_t>(entry << 19) / 524288 / 2047.0f;
-    float f = value + diff * (index - static_cast<uint32_t>(index));
+    float f;
     if (mode == 1) {
-      f = (static_cast<int16_t>(state.regs[kRegFogSlope]) * index / 128.f +
-           static_cast<int16_t>(state.regs[kRegFogOffset])) /
+      f = (static_cast<int16_t>(slope) * index / 128.f +
+           static_cast<int16_t>(offset)) /
           2048.f;
+    } else {
+      const uint32_t entry = state.fog_lut[static_cast<uint32_t>(index)];
+      const float value = Bits(entry, 13, 11) / 2047.0f;
+      const float diff =
+          static_cast<int32_t>(entry << 19) / 524288 / 2047.0f;
+      f = value + diff * (index - static_cast<uint32_t>(index));
     }
     f = f < 0 ? 0 : (f > 1 ? 1 : f);
     factors[i] = static_cast<uint8_t>(f * 255.0f + 0.5f);
   }
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, kFogTexels, 1, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE,
-               factors);
+  if (alloc_fmt == GL_LUMINANCE) {
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kFogTexels, 1, GL_LUMINANCE,
+                    GL_UNSIGNED_BYTE, factors);
+  } else {
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, kFogTexels, 1, 0,
+                 GL_LUMINANCE, GL_UNSIGNED_BYTE, factors);
+    alloc_fmt = GL_LUMINANCE;
+  }
 }
 
 GLenum Compare(uint32_t func) {
@@ -661,25 +940,44 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
   const float half_w = Float24(regs[kRegViewportWidth]);
   const float half_h = Float24(regs[kRegViewportHeight]);
   const uint32_t xy = regs[kRegViewportXY];
-  const int vx = static_cast<int>(static_cast<int16_t>(Bits(xy, 0, 10) << 6) >> 6);
+  const int raw_vx = static_cast<int>(static_cast<int16_t>(Bits(xy, 0, 10) << 6) >> 6);
   const int vy = static_cast<int>(static_cast<int16_t>(Bits(xy, 16, 10) << 6) >> 6);
-  glViewport(vx, vy, static_cast<GLsizei>(half_w * 2 + 0.5f),
-             static_cast<GLsizei>(half_h * 2 + 0.5f));
-
-  switch (Bits(regs[kRegCullMode], 0, 2)) {
-    case 1:  // keep clockwise
-      glEnable(GL_CULL_FACE);
-      glCullFace(GL_FRONT);
-      break;
-    case 2:  // keep counter-clockwise
-      glEnable(GL_CULL_FACE);
-      glCullFace(GL_BACK);
-      break;
-    default:
-      glDisable(GL_CULL_FACE);
-      break;
+  const GLint vx = target.scale_x == 2
+                       ? (raw_vx < 0 ? (raw_vx - 1) / 2 : raw_vx / 2)
+                       : raw_vx;
+  const GLsizei vw = target.scale_x == 2
+                         ? static_cast<GLsizei>(half_w + 0.5f)
+                         : static_cast<GLsizei>(half_w * 2 + 0.5f);
+  const GLsizei vh = static_cast<GLsizei>(half_h * 2 + 0.5f);
+  if (!gGl.viewport_valid || gGl.vx != vx || gGl.vy != vy || gGl.vw != vw ||
+      gGl.vh != vh) {
+    glViewport(vx, vy, vw, vh);
+    gGl.vx = vx;
+    gGl.vy = vy;
+    gGl.vw = vw;
+    gGl.vh = vh;
+    gGl.viewport_valid = true;
   }
-  glFrontFace(GL_CCW);
+
+  const uint32_t cull_bits = Bits(regs[kRegCullMode], 0, 2);
+  const uint8_t desired_cull =
+      (cull_bits == 1 || cull_bits == 2) ? static_cast<uint8_t>(cull_bits) : 0;
+  if (!gGl.cull_valid || gGl.cull_mode != desired_cull) {
+    if (desired_cull == 0) {
+      glDisable(GL_CULL_FACE);
+    } else {
+      if (!gGl.cull_valid || gGl.cull_mode == 0) {
+        glEnable(GL_CULL_FACE);
+      }
+      glCullFace(desired_cull == 1 ? GL_FRONT : GL_BACK);
+    }
+    gGl.cull_mode = desired_cull;
+    gGl.cull_valid = true;
+  }
+  if (!gGl.front_face_ccw) {
+    glFrontFace(GL_CCW);
+    gGl.front_face_ccw = true;
+  }
 
   const uint32_t scissor = Bits(regs[kRegScissorMode], 0, 2);
   if (scissor == 3) {
@@ -687,43 +985,107 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
     const uint32_t dim = regs[kRegScissorDim];
     const int x1 = Bits(pos, 0, 10), y1 = Bits(pos, 16, 10);
     const int x2 = Bits(dim, 0, 10), y2 = Bits(dim, 16, 10);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(x1, y1, x2 - x1 + 1, y2 - y1 + 1);
+    const GLint sx = target.scale_x == 2 ? (x1 >> 1) : x1;
+    const int sx2 = target.scale_x == 2 ? (x2 >> 1) : x2;
+    const GLsizei sw = sx2 >= sx ? (sx2 - sx + 1) : 0;
+    const GLsizei sh = y2 - y1 + 1;
+    if (!gGl.scissor_mode_valid || !gGl.scissor_enabled) {
+      glEnable(GL_SCISSOR_TEST);
+      gGl.scissor_mode_valid = true;
+      gGl.scissor_enabled = true;
+    }
+    if (!gGl.scissor_box_valid || gGl.sx != sx || gGl.sy != y1 ||
+        gGl.sw != sw || gGl.sh != sh) {
+      glScissor(sx, y1, sw, sh);
+      gGl.sx = sx;
+      gGl.sy = y1;
+      gGl.sw = sw;
+      gGl.sh = sh;
+      gGl.scissor_box_valid = true;
+    }
   } else {
     static bool logged = false;
     if (scissor == 1) {
       LogOnce(&logged, "exclusive scissor ignored", scissor);
     }
-    glDisable(GL_SCISSOR_TEST);
+    if (!gGl.scissor_mode_valid || gGl.scissor_enabled) {
+      glDisable(GL_SCISSOR_TEST);
+      gGl.scissor_mode_valid = true;
+      gGl.scissor_enabled = false;
+    }
   }
 
   const uint32_t mask = regs[kRegDepthColorMask];
   const bool color_write = regs[kRegColorBufferWrite] & 0xF;
   const bool depth_write = regs[kRegDepthBufferWrite] & 3;
-  glColorMask(color_write && (mask & 0x100), color_write && (mask & 0x200),
-              color_write && (mask & 0x400), color_write && (mask & 0x800));
-  if (mask & 1) {
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(Compare(Bits(mask, 4, 3)));
-  } else {
-    glDisable(GL_DEPTH_TEST);
+  const uint8_t cmask =
+      color_write ? static_cast<uint8_t>((mask >> 8) & 0xF) : 0;
+  if (!gGl.color_mask_valid || gGl.color_mask_bits != cmask) {
+    glColorMask(cmask & 1, cmask & 2, cmask & 4, cmask & 8);
+    gGl.color_mask_bits = cmask;
+    gGl.color_mask_valid = true;
   }
-  glDepthMask(depth_write && (mask & 0x1000));
+  const bool depth_enable = (mask & 1) != 0;
+  if (!gGl.depth_test_valid || gGl.depth_test_enabled != depth_enable) {
+    if (depth_enable) {
+      glEnable(GL_DEPTH_TEST);
+    } else {
+      glDisable(GL_DEPTH_TEST);
+    }
+    gGl.depth_test_enabled = depth_enable;
+    gGl.depth_test_valid = true;
+  }
+  if (depth_enable) {
+    const uint8_t dfunc = static_cast<uint8_t>(Bits(mask, 4, 3));
+    if (!gGl.depth_func_valid || gGl.depth_func_val != dfunc) {
+      glDepthFunc(Compare(dfunc));
+      gGl.depth_func_val = dfunc;
+      gGl.depth_func_valid = true;
+    }
+  }
+  const bool dmask = depth_write && (mask & 0x1000);
+  if (!gGl.depth_mask_valid || gGl.depth_mask_val != dmask) {
+    glDepthMask(dmask);
+    gGl.depth_mask_val = dmask;
+    gGl.depth_mask_valid = true;
+  }
 
   const uint32_t stencil = regs[kRegStencilTest];
-  if ((stencil & 1) && target.depth_format == 3) {
-    if (!gHasPackedDepthStencil) {
-      static bool logged = false;
-      LogOnce(&logged, "stencil test without a stencil buffer", stencil);
+  const bool stencil_enable = (stencil & 1) && target.depth_format == 3;
+  if (!gGl.stencil_mode_valid || gGl.stencil_enabled != stencil_enable) {
+    if (stencil_enable) {
+      if (!gHasPackedDepthStencil) {
+        static bool logged = false;
+        LogOnce(&logged, "stencil test without a stencil buffer", stencil);
+      }
+      glEnable(GL_STENCIL_TEST);
+    } else {
+      glDisable(GL_STENCIL_TEST);
     }
-    glEnable(GL_STENCIL_TEST);
-    glStencilFunc(Compare(Bits(stencil, 4, 3)), Bits(stencil, 16, 8), Bits(stencil, 24, 8));
-    glStencilMask(depth_write ? Bits(stencil, 8, 8) : 0);
-    const uint32_t op = regs[kRegStencilOp];
-    glStencilOp(StencilOp(Bits(op, 0, 3)), StencilOp(Bits(op, 4, 3)),
-                StencilOp(Bits(op, 8, 3)));
-  } else {
-    glDisable(GL_STENCIL_TEST);
+    gGl.stencil_enabled = stencil_enable;
+    gGl.stencil_mode_valid = true;
+  }
+  if (stencil_enable) {
+    const uint32_t sfunc_reg = stencil & 0xFFFF0070u;
+    if (!gGl.stencil_func_valid || gGl.stencil_func_reg != sfunc_reg) {
+      glStencilFunc(Compare(Bits(stencil, 4, 3)), Bits(stencil, 16, 8),
+                    Bits(stencil, 24, 8));
+      gGl.stencil_func_reg = sfunc_reg;
+      gGl.stencil_func_valid = true;
+    }
+    const uint32_t smask = depth_write ? Bits(stencil, 8, 8) : 0;
+    if (!gGl.stencil_wmask_valid || gGl.stencil_wmask_val != smask) {
+      glStencilMask(smask);
+      gGl.stencil_wmask_val = smask;
+      gGl.stencil_wmask_valid = true;
+    }
+    const uint32_t op = regs[kRegStencilOp] & 0x777u;
+    if (!gGl.stencil_op_valid || gGl.stencil_op_reg != op) {
+      glStencilOp(StencilOp(Bits(op, 0, 3)), StencilOp(Bits(op, 4, 3)),
+                  StencilOp(Bits(op, 8, 3)));
+      gGl.stencil_op_reg = op;
+      gGl.stencil_op_valid = true;
+    }
   }
 
   const uint32_t operation = regs[kRegColorOperation];
@@ -731,17 +1093,36 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
     static bool logged = false;
     LogOnce(&logged, "fragment operation mode", Bits(operation, 0, 2));
   }
-  if (operation & 0x100) {
+  const bool blend_enable = (operation & 0x100) != 0;
+  if (!gGl.blend_mode_valid || gGl.blend_enabled != blend_enable) {
+    if (blend_enable) {
+      glEnable(GL_BLEND);
+    } else {
+      glDisable(GL_BLEND);
+    }
+    gGl.blend_enabled = blend_enable;
+    gGl.blend_mode_valid = true;
+  }
+  if (blend_enable) {
     const uint32_t blend = regs[kRegBlendFunc];
-    glEnable(GL_BLEND);
-    glBlendEquationSeparate(BlendEquation(Bits(blend, 0, 3)), BlendEquation(Bits(blend, 8, 3)));
-    glBlendFuncSeparate(BlendFactor(Bits(blend, 16, 4)), BlendFactor(Bits(blend, 20, 4)),
-                        BlendFactor(Bits(blend, 24, 4)), BlendFactor(Bits(blend, 28, 4)));
-    GLfloat color[4];
-    Rgba(regs[kRegBlendColor], color);
-    glBlendColor(color[0], color[1], color[2], color[3]);
+    if (!gGl.blend_func_valid || gGl.blend_func_reg != blend) {
+      glBlendEquationSeparate(BlendEquation(Bits(blend, 0, 3)),
+                              BlendEquation(Bits(blend, 8, 3)));
+      glBlendFuncSeparate(
+          BlendFactor(Bits(blend, 16, 4)), BlendFactor(Bits(blend, 20, 4)),
+          BlendFactor(Bits(blend, 24, 4)), BlendFactor(Bits(blend, 28, 4)));
+      gGl.blend_func_reg = blend;
+      gGl.blend_func_valid = true;
+    }
+    const uint32_t bcol = regs[kRegBlendColor];
+    if (!gGl.blend_color_valid || gGl.blend_color_reg != bcol) {
+      GLfloat color[4];
+      Rgba(bcol, color);
+      glBlendColor(color[0], color[1], color[2], color[3]);
+      gGl.blend_color_reg = bcol;
+      gGl.blend_color_valid = true;
+    }
   } else {
-    glDisable(GL_BLEND);
     const uint32_t logic = Bits(regs[kRegLogicOp], 0, 4);
     if (logic != 3) {  // copy
       static bool logged = false;
@@ -799,7 +1180,7 @@ void SetAttributes(const PicaState& state, const Program& p,
           if (inputs) {
             inputs[location] = {data, stride, format, size};
           } else {
-            glEnableVertexAttribArray(location);
+            gGl.EnableAttrib(location);
             glVertexAttribPointer(location, size, AttribType(format), GL_FALSE,
                                   stride, data);
           }
@@ -818,7 +1199,7 @@ void SetAttributes(const PicaState& state, const Program& p,
                             0, 3, 4};
         continue;
       }
-      glDisableVertexAttribArray(location);
+      gGl.DisableAttrib(location);
       glVertexAttrib4fv(location, state.fixed[attr]);
       bound[location] = true;
     }
@@ -828,12 +1209,46 @@ void SetAttributes(const PicaState& state, const Program& p,
   }
   for (int location = 0; location < gMaxAttribs; ++location) {
     if (!bound[location]) {
-      glDisableVertexAttribArray(location);
+      gGl.DisableAttrib(location);
+    }
+  }
+  gGl.attrib_mask_valid = true;
+}
+
+}  // namespace
+
+void SetTopHalfScale(bool enabled) { gTopHalfScale = enabled; }
+
+void SetBottomVisible(bool visible) { gBottomVisible = visible; }
+
+void InvalidateGlState() { gGl.Invalidate(); }
+
+void BindCachedTexture(uint32_t unit, bool cube, GLuint texture) {
+  gGl.BindTexture(unit, cube, texture);
+}
+
+void InvalidateBoundTexture(GLuint texture) {
+  if (gGl.texcube0_valid && gGl.texcube0 == texture) {
+    gGl.texcube0_valid = false;
+    gGl.texcube0 = 0;
+  }
+  for (int i = 0; i < 5; ++i) {
+    if (gGl.tex2d_valid[i] && gGl.tex2d[i] == texture) {
+      gGl.tex2d_valid[i] = false;
+      gGl.tex2d[i] = 0;
     }
   }
 }
 
-}  // namespace
+void EndFrame() {
+  for (Target& t : gTargets) {
+    if (t.drawn_this_frame) {
+      t.has_rendered = true;
+      t.drawn_this_frame = false;
+    }
+  }
+  EndTextureFrame();
+}
 
 int MaxVertexAttribs() { return gMaxAttribs; }
 
@@ -842,6 +1257,7 @@ void SetGlAbortHandler(GlAbortFn handler) { gAbortHandler = handler; }
 GlFailureInfo LastGlFailureInfo() { return gLastInfo; }
 
 void InitRenderer() {
+  gGl.Invalidate();
   const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
   gHasPackedDepthStencil = extensions && std::strstr(extensions, "GL_OES_packed_depth_stencil");
   RDebug::Printf("OOT3D gpu renderer: %s / packed depth-stencil %d",
@@ -857,15 +1273,19 @@ void InitRenderer() {
 }
 
 void Draw(const PicaState& state, bool indexed) {
-  ++gTotalDraws;
   const uint32_t* regs = state.regs;
+  Target& target = GetTarget(regs);
+  if (!gBottomVisible && target.is_bottom && target.has_rendered) {
+    return;
+  }
+  target.drawn_this_frame = true;
+  ++gTotalDraws;
   const bool expanded = (regs[kRegGeostageConfig] & 3) == 2;
   // Without a geometry shader, the shader topology assembles a triangle list.
   const uint32_t topology = Bits(regs[kRegPrimitiveConfig], 8, 2);
   static const GLenum kModes[] = {GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN,
                                   GL_TRIANGLES};
-  Target& target = GetTarget(regs);
-  glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+  gGl.BindFramebuffer(target.fbo);
   const uint32_t count = regs[kRegNumVertices];
   gLastInfo = {};
   gLastInfo.draws = gTotalDraws;
@@ -882,26 +1302,23 @@ void Draw(const PicaState& state, bool indexed) {
 
   Program& p = const_cast<Program&>(GetProgram(state));
   RecordProgramInfo(p);
-  glUseProgram(p.id);
+  gGl.UseProgram(p.id);
   SetUniforms(p, state);
   for (uint32_t unit = 0; unit < 3; ++unit) {
-    if (regs[kRegTexUnitConfig] & (1u << unit)) {
+    if (p.tex[unit] >= 0 && (regs[kRegTexUnitConfig] & (1u << unit))) {
       BindTexture(unit, regs);
     }
   }
   if (p.lights >= 0) {
     BindLights(state);
   }
-  if (regs[kRegTexEnvUpdateBuffer] & 7) {
+  if (p.fog_sampler >= 0 && (regs[kRegTexEnvUpdateBuffer] & 7)) {
     BindFog(state);
   }
   SetFixedFunction(regs, target);
   if (!count) {
     return;
   }
-  auto before = [&] {
-    if (!p.tested) CheckGl("first_draw_pre");
-  };
   auto after = [&] {
     if (!p.tested) {
       CheckGl("first_draw_post");
@@ -912,24 +1329,25 @@ void Draw(const PicaState& state, bool indexed) {
                       uint32_t first) {
     Attribute attrs[16]{};
     SetAttributes(state, p, end, attrs);
-    std::vector<Emitted> triangles;
+    static std::vector<Emitted> triangles;
+    triangles.clear();
     ExpandGeometry(state, attrs, indices, shorts, first, count, triangles);
     if (triangles.empty()) {
       return;
     }
     for (int i = 0; i < gMaxAttribs; ++i) {
-      glDisableVertexAttribArray(i);
+      gGl.DisableAttrib(i);
     }
+    gGl.attrib_mask_valid = true;
     for (int i = 0; i < 7; ++i) {
       const int location = p.location[i];
       if (location < 0) {
         continue;
       }
-      glEnableVertexAttribArray(location);
+      gGl.EnableAttrib(location);
       glVertexAttribPointer(location, 4, GL_FLOAT, GL_FALSE, sizeof(Emitted),
                             triangles[0].output[i].v);
     }
-    before();
     glDrawArrays(GL_TRIANGLES, 0, triangles.size());
     after();
   };
@@ -940,23 +1358,22 @@ void Draw(const PicaState& state, bool indexed) {
     const uint8_t* indices =
         PhysicalPointer(base + Bits(index_reg, 0, 28), count * (shorts ? 2 : 1));
     uint32_t max = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-      uint32_t v;
-      if (shorts) {
+    if (shorts) {
+      for (uint32_t i = 0; i < count; ++i) {
         uint16_t s;
         std::memcpy(&s, indices + 2 * i, 2);
-        v = s;
-      } else {
-        v = indices[i];
+        if (s > max) max = s;
       }
-      max = v > max ? v : max;
+    } else {
+      for (uint32_t i = 0; i < count; ++i) {
+        if (indices[i] > max) max = indices[i];
+      }
     }
     gLastInfo.max_index = max;
     if (expanded) {
       return geometry(max + 1, indices, shorts, 0);
     }
     SetAttributes(state, p, max + 1);
-    before();
     glDrawElements(kModes[topology], count, shorts ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                    indices);
     after();
@@ -967,52 +1384,87 @@ void Draw(const PicaState& state, bool indexed) {
       return geometry(first + count, nullptr, false, first);
     }
     SetAttributes(state, p, first + count);
-    before();
     glDrawArrays(kModes[topology], first, count);
     after();
   }
 }
 
-void FillTargets(uint32_t start, uint32_t value, uint32_t end, uint32_t control) {
-  auto* host = reinterpret_cast<uint8_t*>(start);
+void FillTargetsPair(uint32_t s0, uint32_t v0, uint32_t e0, uint32_t c0,
+                     uint32_t s1, uint32_t v1, uint32_t e1, uint32_t c1,
+                     bool* hit0, bool* hit1) {
+  *hit0 = false;
+  *hit1 = false;
+  auto* host0 = (s0 && e0 > s0) ? reinterpret_cast<uint8_t*>(s0) : nullptr;
+  auto* host1 = (s1 && e1 > s1) ? reinterpret_cast<uint8_t*>(s1) : nullptr;
   for (Target& t : gTargets) {
-    if (t.color == host) {
-      // The fill value is laid out as the pixel bytes in memory.
+    const bool c0_hit = host0 && t.color == host0;
+    const bool d0_hit = host0 && t.depth == host0;
+    const bool c1_hit = host1 && t.color == host1;
+    const bool d1_hit = host1 && t.depth == host1;
+    if (c0_hit || d0_hit) {
+      *hit0 = true;
+    }
+    if (c1_hit || d1_hit) {
+      *hit1 = true;
+    }
+    if (!c0_hit && !d0_hit && !c1_hit && !d1_hit) {
+      continue;
+    }
+    if (!gBottomVisible && t.is_bottom && t.has_rendered) {
+      continue;
+    }
+    GLbitfield mask = 0;
+    gGl.BindFramebuffer(t.fbo);
+    if (!gGl.scissor_mode_valid || gGl.scissor_enabled) {
+      glDisable(GL_SCISSOR_TEST);
+      gGl.scissor_mode_valid = true;
+      gGl.scissor_enabled = false;
+    }
+    if (c0_hit || c1_hit) {
+      const uint32_t val = c1_hit ? v1 : v0;
       uint8_t pixel[4];
-      std::memcpy(pixel, &value, 4);
+      std::memcpy(pixel, &val, 4);
       uint8_t rgba[4];
       DecodePixel(t.color_format, pixel, rgba);
-      GLfloat c[4];
-      for (int i = 0; i < 4; ++i) {
-        c[i] = rgba[i] / 255.0f;
+      if (!gGl.color_mask_valid || gGl.color_mask_bits != 0xF) {
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        gGl.color_mask_valid = true;
+        gGl.color_mask_bits = 0xF;
       }
-      glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-      glDisable(GL_SCISSOR_TEST);
-      glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-      glClearColor(c[0], c[1], c[2], c[3]);
-      glClear(GL_COLOR_BUFFER_BIT);
+      glClearColor(rgba[0] / 255.0f, rgba[1] / 255.0f, rgba[2] / 255.0f,
+                   rgba[3] / 255.0f);
+      mask |= GL_COLOR_BUFFER_BIT;
     }
-    if (t.depth == host) {
+    if (d0_hit || d1_hit) {
+      const uint32_t val = d1_hit ? v1 : v0;
+      const uint32_t ctl = d1_hit ? c1 : c0;
       float depth;
       uint32_t stencil = 0;
-      if (control & 0x200) {  // D24S8
-        depth = (value & 0xFFFFFF) / 16777215.0f;
-        stencil = value >> 24;
-      } else if (control & 0x100) {
-        depth = (value & 0xFFFFFF) / 16777215.0f;
+      if (ctl & 0x200) {  // D24S8
+        depth = (val & 0xFFFFFF) / 16777215.0f;
+        stencil = val >> 24;
+      } else if (ctl & 0x100) {
+        depth = (val & 0xFFFFFF) / 16777215.0f;
       } else {
-        depth = (value & 0xFFFF) / 65535.0f;
+        depth = (val & 0xFFFF) / 65535.0f;
       }
-      glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-      glDisable(GL_SCISSOR_TEST);
-      glDepthMask(GL_TRUE);
-      glStencilMask(0xFF);
+      if (!gGl.depth_mask_valid || !gGl.depth_mask_val) {
+        glDepthMask(GL_TRUE);
+        gGl.depth_mask_valid = true;
+        gGl.depth_mask_val = true;
+      }
+      if (!gGl.stencil_wmask_valid || gGl.stencil_wmask_val != 0xFF) {
+        glStencilMask(0xFF);
+        gGl.stencil_wmask_valid = true;
+        gGl.stencil_wmask_val = 0xFF;
+      }
       glClearDepthf(depth);
       glClearStencil(static_cast<GLint>(stencil));
-      glClear(GL_DEPTH_BUFFER_BIT | (gHasPackedDepthStencil ? GL_STENCIL_BUFFER_BIT : 0));
+      mask |= GL_DEPTH_BUFFER_BIT |
+              (gHasPackedDepthStencil ? GL_STENCIL_BUFFER_BIT : 0);
     }
+    glClear(mask);
   }
-  (void)end;
 }
 
 bool TransferFromTarget(const uint32_t* command) {

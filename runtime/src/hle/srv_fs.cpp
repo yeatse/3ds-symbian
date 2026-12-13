@@ -34,12 +34,20 @@ constexpr uint32_t kResultDirectoryAlreadyExists = 0xC82044B9;
 _LIT(KRomFsPath, "E:\\oot3d\\romfs.bin");
 TFileName gSaveRoot;
 
+constexpr uint32_t kRomCacheSize = 65536;
 RFs gFs;
 RFile gRomFs;
 TInt64 gRomFsSize = 0;
+RFastLock gRomCacheLock;
+uint8_t gRomCache[kRomCacheSize];
+TInt64 gRomCacheOffset = -1;
+uint32_t gRomCacheLen = 0;
 
 void OpenRomFs() {
-  TInt error = gFs.Connect();
+  TInt error = gRomCacheLock.CreateLocal();
+  if (error == KErrNone) {
+    error = gFs.Connect();
+  }
   if (error == KErrNone) {
     error = gFs.ShareAuto();
   }
@@ -75,16 +83,53 @@ class RomFsFile : public Service {
                          cmd[2], cmd[1], size, descriptor);
           Fatal("bad RomFS read", descriptor);
         }
-        TPtr8 target(buffer, size);
-        // The file server is slow next to everything else; other threads
-        // keep running meanwhile. gRomFs is never closed.
-        Unlock();
-        const TInt error =
-            gRomFs.Read(static_cast<TInt>(offset), target, size);
-        Lock();
-        if (error != KErrNone || static_cast<uint32_t>(target.Length()) != size) {
+        TInt error = KErrNone;
+        TInt got = 0;
+        if (size > 0) {
+          // The file server is slow next to everything else; other threads
+          // keep running meanwhile. gRomFs is never closed.
+          Unlock();
+          gRomCacheLock.Wait();
+          if (size <= kRomCacheSize) {
+            if (gRomCacheOffset < 0 || offset < gRomCacheOffset ||
+                offset + size > gRomCacheOffset + gRomCacheLen) {
+              TInt64 base = offset & ~TInt64(4095);
+              if (static_cast<uint32_t>(offset - base) + size > kRomCacheSize) {
+                base = offset;
+              }
+              const TInt64 avail = gRomFsSize - base;
+              const uint32_t to_read =
+                  avail > kRomCacheSize ? kRomCacheSize
+                                        : static_cast<uint32_t>(avail);
+              TPtr8 cache_ptr(gRomCache, to_read);
+              error = gRomFs.Read(static_cast<TInt>(base), cache_ptr, to_read);
+              got = cache_ptr.Length();
+              if (error == KErrNone && static_cast<uint32_t>(got) == to_read) {
+                gRomCacheOffset = base;
+                gRomCacheLen = to_read;
+              } else {
+                gRomCacheOffset = -1;
+                gRomCacheLen = 0;
+                if (error == KErrNone) {
+                  error = KErrEof;
+                }
+              }
+            }
+            if (error == KErrNone && gRomCacheOffset >= 0) {
+              Mem::Copy(buffer, gRomCache + (offset - gRomCacheOffset), size);
+              got = static_cast<TInt>(size);
+            }
+          } else {
+            TPtr8 target(buffer, size);
+            error = gRomFs.Read(static_cast<TInt>(offset), target, size);
+            got = target.Length();
+          }
+          gRomCacheLock.Signal();
+          Lock();
+        }
+        if (error != KErrNone || static_cast<uint32_t>(got) != size) {
           RDebug::Printf("OOT3D fs read off=0x%x%08x size=0x%x got=%d",
-                         cmd[2], cmd[1], size, target.Length());
+                         cmd[2], cmd[1], size, got);
           Fatal("RomFS read failed", error);
         }
         cmd[0] = Header(0x802, 2, 2);

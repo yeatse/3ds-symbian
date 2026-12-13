@@ -98,18 +98,17 @@ float lightLut(float table,float arg) {
     return out_;
   }
 
- private:
-  bool Uses(uint32_t source) const {
-    const uint32_t c = key_.lights.config;
-    if (key_.lights.count &&
+  static bool Uses(const FragmentKey& key, uint32_t source) {
+    const uint32_t c = key.lights.config;
+    if (key.lights.count &&
         (((c >> 28) & 3) && source == kTexture0 + ((c >> 22) & 3))) {
       return true;
     }
-    if (key_.lights.count && (c & 1) && source == kTexture0 + ((c >> 24) & 3)) {
+    if (key.lights.count && (c & 1) && source == kTexture0 + ((c >> 24) & 3)) {
       return true;
     }
     for (uint32_t i = 0; i < 6; ++i) {
-      const uint32_t s = key_.stage[i][0];
+      const uint32_t s = key.stage[i][0];
       for (uint32_t n = 0; n < 3; ++n) {
         if (Bits(s, 4 * n, 4) == source || Bits(s, 16 + 4 * n, 4) == source) {
           return true;
@@ -118,6 +117,17 @@ float lightLut(float table,float arg) {
     }
     return false;
   }
+
+  static bool PassThrough(const uint32_t* s) {
+    // Replace(Previous) for both color and alpha, scale 1.
+    return Bits(s[0], 0, 4) == kPrevious && Bits(s[0], 16, 4) == kPrevious &&
+           Bits(s[1], 0, 4) == 0 && Bits(s[1], 12, 3) == 0 &&
+           Bits(s[2], 0, 4) == 0 && Bits(s[2], 16, 4) == 0 &&
+           Bits(s[3], 0, 2) == 0 && Bits(s[3], 16, 2) == 0;
+  }
+
+ private:
+  bool Uses(uint32_t source) const { return Uses(key_, source); }
 
   void Textures() {
     const uint32_t enabled = key_.texture_config & 7;
@@ -259,13 +269,6 @@ float lightLut(float table,float arg) {
     }
   }
 
-  static bool PassThrough(const uint32_t* s) {
-    // Replace(Previous) for both color and alpha, scale 1.
-    return Bits(s[0], 0, 4) == kPrevious && Bits(s[0], 16, 4) == kPrevious &&
-           Bits(s[1], 0, 4) == 0 && Bits(s[1], 12, 3) == 0 && Bits(s[2], 0, 4) == 0 &&
-           Bits(s[2], 16, 4) == 0 && Bits(s[3], 0, 2) == 0 && Bits(s[3], 16, 2) == 0;
-  }
-
   void Stage(uint32_t i) {
     const uint32_t* s = key_.stage[i];
     if (!PassThrough(s)) {
@@ -373,6 +376,12 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
     key.stage[i][1] = regs[kStageBase[i] + 1];
     key.stage[i][2] = regs[kStageBase[i] + 2];
     key.stage[i][3] = regs[kStageBase[i] + 4];
+    if (Generator::PassThrough(key.stage[i])) {
+      key.stage[i][0] = 0x000F000Fu;
+      key.stage[i][1] = 0;
+      key.stage[i][2] = 0;
+      key.stage[i][3] = 0;
+    }
   }
   key.buffer_update = regs[kRegTexEnvUpdateBuffer] & 0xFF00;
   const uint32_t alpha = regs[kRegAlphaTest];
@@ -380,8 +389,23 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
   key.texture_config = regs[kRegTexUnitConfig] & 0x2007;
   key.tex0_type = Bits(regs[kRegTexUnit0Param], 28, 3);
   key.lights = ReadLights(regs);
+  const bool use[3] = {
+      Generator::Uses(key, kTexture0) && (key.texture_config & 1u),
+      Generator::Uses(key, kTexture1) && (key.texture_config & 2u),
+      Generator::Uses(key, kTexture2) && (key.texture_config & 4u),
+  };
+  if (!use[0]) {
+    key.texture_config &= ~1u;
+    key.tex0_type = 0;
+  }
+  if (!use[1]) {
+    key.texture_config &= ~2u;
+  }
+  if (!use[2]) {
+    key.texture_config &= ~(4u | (1u << 13));
+  }
   for (uint32_t unit = 0; unit < 3; ++unit) {
-    if (key.texture_config & (1u << unit)) {
+    if (use[unit]) {
       const uint32_t param = regs[kTexUnitBase[unit] + 2];
       key.border |= (Bits(param, 12, 3) == 1 ? 1u : 0u) << (2 * unit);
       key.border |= (Bits(param, 8, 3) == 1 ? 2u : 0u) << (2 * unit);
@@ -395,6 +419,26 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
     key.fog = regs[kRegTexEnvUpdateBuffer] & 0x1000f;
   }
   return key;
+}
+
+uint32_t FragmentTexCoordMask(const FragmentKey& key) {
+  if (key.alpha_func == 0) {
+    return 0;
+  }
+  uint32_t mask = 0;
+  if (Generator::Uses(key, kTexture0) && (key.texture_config & 1u)) {
+    mask |= 1u;
+  }
+  if ((Generator::Uses(key, kTexture1) && (key.texture_config & 2u)) ||
+      (Generator::Uses(key, kTexture2) && (key.texture_config & 4u) &&
+       (key.texture_config & (1u << 13)))) {
+    mask |= 2u;
+  }
+  if (Generator::Uses(key, kTexture2) && (key.texture_config & 4u) &&
+      !(key.texture_config & (1u << 13))) {
+    mask |= 4u;
+  }
+  return mask;
 }
 
 uint32_t HashFragmentKey(const FragmentKey& key) {

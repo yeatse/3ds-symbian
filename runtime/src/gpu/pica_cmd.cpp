@@ -8,6 +8,7 @@
 #include "gpu/gpu.h"
 #include "gpu/pica_regs.h"
 #include "gpu/renderer.h"
+#include "gpu/vshader_trans.h"
 #include "runtime.h"
 
 namespace oot3d::gpu {
@@ -24,15 +25,12 @@ uint32_t gUniformCount[2] = {};
 uint32_t gFixedWords[3];
 uint32_t gFixedCount = 0;
 
-uint32_t ExpandMask(uint32_t mask) {
-  uint32_t m = 0;
-  for (uint32_t i = 0; i < 4; ++i) {
-    if (mask & (1u << i)) {
-      m |= 0xFFu << (8 * i);
-    }
-  }
-  return m;
-}
+constexpr uint32_t kMaskTable[16] = {
+    0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu,
+    0x00FF0000u, 0x00FF00FFu, 0x00FFFF00u, 0x00FFFFFFu,
+    0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
+    0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu,
+};
 
 float Float32(uint32_t bits) {
   float f;
@@ -70,6 +68,13 @@ void UniformWord(uint32_t value, bool gs) {
       UnpackFloat24(words, u);
     }
     ++gState.uniform_generation;
+    if (!gs) {
+      if (index >= kSkinBoneBase && index < kSkinBoneBase + kSkinBoneRows) {
+        ++gState.bone_generation;
+      } else {
+        ++gState.static_uniform_generation;
+      }
+    }
   }
   index_reg = (index_reg & ~0x7Fu) | ((index + 1) & 0x7F);
 }
@@ -99,9 +104,12 @@ void Write(uint32_t id, uint32_t value, uint32_t mask) {
       !(gState.regs[kRegGeostageConfig] & 3)) {
     Write(id - 0x30, value, mask);
   }
-  const uint32_t m = ExpandMask(mask);
+  const uint32_t m = kMaskTable[mask & 15];
   uint32_t& reg = gState.regs[id];
   reg = (reg & ~m) | (value & m);
+  if (id >= kRegLight0 && id <= kRegLightAmbient) {
+    ++gState.light_reg_generation;
+  }
   if (id >= kRegVsFloatUniformData0 && id <= kRegVsFloatUniformData7) {
     UniformWord(value, false);
     return;
@@ -212,9 +220,20 @@ void RunCommandList(uint32_t addr, uint32_t size) {
     if (p + 2 + extra > end) {
       Fatal("PICA command runs past the list", header);
     }
-    Write(id, value, mask);
-    for (uint32_t i = 0; i < extra; ++i) {
-      Write(consecutive ? id + 1 + i : id, p[2 + i], mask);
+    if (!consecutive && mask == 0xF && id >= kRegVsFloatUniformData0 &&
+        id <= kRegVsFloatUniformData7 &&
+        ((gState.regs[kRegVsComMode] & 1) ||
+         (gState.regs[kRegGeostageConfig] & 3))) {
+      UniformWord(value, false);
+      for (uint32_t i = 0; i < extra; ++i) {
+        UniformWord(p[2 + i], false);
+      }
+      gState.regs[id] = extra ? p[2 + extra - 1] : value;
+    } else {
+      Write(id, value, mask);
+      for (uint32_t i = 0; i < extra; ++i) {
+        Write(consecutive ? id + 1 + i : id, p[2 + i], mask);
+      }
     }
     p += 2 + extra + (extra & 1);
     if (gJump >= 0) {
