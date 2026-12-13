@@ -1,6 +1,5 @@
 // Minimal 3DS kernel objects on top of Symbian threads. One process-wide lock
-// guards all kernel state; blocked threads sleep on one condition variable
-// and re-check their condition after every broadcast.
+// guards kernel state. Each waiter has a private wake semaphore.
 #pragma once
 
 #include <e32std.h>
@@ -26,7 +25,8 @@ enum class KType { kEvent, kThread, kArbiter, kProcess, kResourceLimit,
                    kSession, kPort, kMemoryBlock, kMutex, kSemaphore,
                    kTimer };
 
-void WakeAll();
+// Notify eligible waiters while holding the kernel lock.
+void WakeReady();
 
 class KObject {
  public:
@@ -94,7 +94,7 @@ class KMutex : public KObject {
     }
     if (--count_ == 0) {
       owner_ = nullptr;
-      WakeAll();
+      WakeReady();
     }
     return true;
   }
@@ -127,11 +127,17 @@ class KThread : public KObject {
   uint32_t entry = 0;
   uint32_t arg = 0;
   RThread host;
+  RSemaphore wake;
+  bool waiting = false;
+  bool notified = false;
+  std::span<KObject*> wait_objects;
+  bool wait_all = false;
   bool exited_ = false;
   // Address arbitration.
   uint32_t arbiter_address = 0;
   bool arbiter_woken = false;
   // Last SVC other than GetSystemTick, for DumpThreads().
+  uint32_t wait_handle = 0;
   uint32_t last_svc = 0;
   uint32_t last_args[4] = {};
   uint32_t last_lr = 0;
@@ -150,9 +156,6 @@ uint64_t SystemTicks();
 
 // Prints every live guest thread's last SVC; caller holds the lock.
 void DumpThreads();
-
-// Wakes every blocked thread so it can re-check; caller holds the lock.
-void WakeAll();
 
 // Blocks with the lock held (it is released while asleep). Returns false on
 // timeout; timeout_ns < 0 waits forever.

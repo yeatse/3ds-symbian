@@ -36,6 +36,7 @@ int main() {
   }
   if (err == KErrNone) {
     err = LoadImage(config);
+    gpu::WaitReady();
   }
   if (err != KErrNone) {
     Fatal("startup failed", static_cast<uint32_t>(err));

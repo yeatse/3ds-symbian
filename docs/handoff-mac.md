@@ -1,5 +1,54 @@
 # 交接：开发迁到 Mac（2026-12-12）
 
+## 2026-12-13 接手重点
+
+**`OoT3D-0.4.15.sisx` 已通过 Nokia 808 真机连续游玩验证，下一步针对真机低帧（低帧时 CPU 仅 50–60%）进行 `0.4.16` 性能优化**。用户实测 `0.4.15`（UID `0xe56eba06`，[D54](decisions.md) 全路径着色器特化+清理+内联，保留 D52 `SplitSkin` 与 D53 GL 保护）已可正常游玩一段时间且画面效果良好，未再触发 `1285` 或系统卡死；主要问题为真机帧数偏低，涉及大场景转换等 3D 效果时更明显，且低帧时 CPU 占用仅 50–60%，指向 GPU 管线同步等待、2× 超采样/隐藏下屏渲染、冗余状态/纹理带宽与场景加载阻塞。M3 已通过，M4 仍待性能改善后的进一步真机听感验收与 `dyncom` 三基址陷阱回归；M5 未开始。沿用当前工作树，不另开 worktree，不提交私有数据。
+
+### 先分清几个版本
+
+| 对象 | 已知状态 |
+| --- | --- |
+| Downloads 中的 `OoT3D-0.4.15.sisx`，UID `0xe56eba06` | 当前已提交基线完整版（`9e8e1200…` EXE / `fe035621…` SISX，128 MiB 堆）。Nokia 808 实测可连续游玩一段时间且画面良好，低帧时（尤其大场景转换/3D 效果）CPU 仅 50–60%；模拟器 `dynarmic` 已跑通开场至科奇里森林（78 程序、158,346 Draw 零错误）。 |
+| Downloads 中的 `OoT3D-0.4.14.sisx`（旧版） | 808 实测 136.5 秒 / 59 程序通过，程序 59（未特化 `path=1`）干净触发 `1285` 转储与退场未卡死（证据归档 `$PHONE/full0414/`）；已被 `0.4.15` 取代。 |
+| Downloads 中 `OoTCheck40.sisx`，UID `0xe56eba08` | 独立开场探针，真机日志已归档至 `$PHONE/check40/phone.txt`。 |
+| Downloads 中 `GPU-Draw2.sisx`，UID `0xe56eba09` | 独立绘制二分探针（0.6.0），真机日志已归档至 `$PHONE/draw2/phone.txt`。 |
+
+### 当前证据
+
+- **真机 `0.4.15` 连续游玩反馈**：已能持续游玩一段时间且画面效果良好；真机帧数偏低、大场景转换等 3D 效果尤为明显，低帧时 CPU 占 50–60%。
+- **真机 `0.4.14` 确认 GL 保护有效，并定位剩余 `1285`**：`VideoCore IV HW` 上三骨骼 `SplitSkin` 程序全部通过（1,441 帧、69,973 Draw）；唯一新增触发点为未走特化与 `CleanBody()` 的 `path=1` 刚体程序 59（`9bf3771624460575`，`10546 B`、21 `if`、13 `picaMul`），`AbortOnGlError` 即刻落盘退出后系统正常。见 [D53](decisions.md) 与 [D54](decisions.md)。
+- **模拟器 `0.4.15` 实测（至科奇里森林）**：共 78 个程序（最大 VS 降到 5,849 B、非蒙皮刚体 ≤4,493 B、`max_ifs=1`），`validate_shaders.py` 156/156 与 `glslangValidator -l` 78/78 全部通过。
+- **真机 `draw2` 与硬件上限**：见 [D51](decisions.md)、[D52](decisions.md) 与 [BCM2763 实测](bcm2763.md)。
+
+### 下一步重点（0.4.16 真机帧率与场景转换优化）
+
+1. 先行固化并提交 `0.4.15` 基线文档与代码，随后构建 `OoT3D-0.4.16.sisx` 消除每帧 `glGetError()` 同步阻塞、`BindFog` 重复 `glTexImage2D`、`480×400` 超采样及隐藏下屏绘制、32 位纹理拷贝带宽、冗余 GL 调用与 RomFS 小块 IPC 等待。
+2. 构建并验证 `0.4.16` 后交付真机复测帧率、大场景切换、触控下屏切换与声音效果；随后按 M4 门禁安排人耳听感验收与 `dyncom` 三基址陷阱回归。
+
+### 构建与历史回归
+
+- `$PHONE/full0412` 是旧完整包的构建目录。新构建使用新版本号和独立输出目录，按 [部署说明](../DEPLOY.md) 用 `scripts/phone_build.sh` 打包，核验 128 MiB 堆上限及设备声明。复用原四个数据文件，完整包存档在 `E:\Private\E56EBA06\save\`。不要提交游戏数据、存档、截图和导出的着色器。
+- SDK 已修复原构建目录切换 FPU 后残留旧 flags 的问题。用户允许在现有 symbian-platform checkout 修复。
+  配置 `SYMBIAN_TARGET_FPU=vfpv2`，不要直接塞入 `-mfpu=vfp`。工具链源码与安装副本已同步。
+  在 SDK 仓库执行 `~/.venvs/oot3d/bin/pytest -q symbian/tests/test_fpu_reconfigure.py symbian/tests/test_graphics_configuration.py`，30 项通过。
+- 触控操作见 [README](../README.md)。已实测多点输入、切换下屏、森林移动、第一人称视角、装备、暂停和返回。
+  用户确认偶发三角形来自 iOS 模拟器，暂不排查。下屏图标已按 D28 修复并在模拟器复验，历史修复包归档在 `$PHONE/d28`。光照与几何等扩展的范围见 D23。
+- D24 三基址回归用的 VFPv2 EXE 的 SHA-256 为 `fadbf10b5fd199ed9c0e3227aa93a8478b3f3c4204e5a50bf2d44d0c89ccad95`。
+  同一份带触控的 EXE 已完成 dyncom 三基址场景回归。d0、d4、d12 三份日志的末次回调计数分别为
+  9216、5120、5120，均无欠载、溢出或补帧锁超时。三份日志共 97 个不同程序，582/582 份源码通过严格校验。
+  用户允许从测试存档制作副本，跳过了部分剧情。第三槽从时光神殿出发，经过城邑和城门，最后在平原保存。
+  使用 `$OUT/d-save` 中的副本重测，原始两槽及 system.dat 在 `$OUT/original-save/`，本轮已备份到 m4-phone-1212/original-save。
+- 背景音乐与音效的听感仍待验收。保持用户系统音量设置。可在用户能试听时用 dynarmic 播放标题、
+  选档、进树屋并移动，核对音乐连续性、按键和脚步音效有无明显爆音。试用版已加入混响、延迟、软削波和分档多相插值近似，见 D26。
+  若需要排查，`dump_audio` 使用文件服务，关闭回调补帧，不能用其时序代表正常输出。
+- 复测时记录 EXE SHA-256、CPU 后端、陷阱基址、日志和场景截图。每个 pad 都要彻底重启 EKA2L1，
+  PATCH /v1/config 设 cpuBackend=dyncom、jitEnabled=false，再带环境变量启动。回到日常模式用
+  cpuBackend=dynarmic、jitEnabled=true，不带陷阱环境变量重启。用 `tools/check_m4_logs.py LOG0 LOG4 LOG12`
+  检查陷阱。用 `TMPDIR="$OUT/validation" tools/validate_shaders.py --log LOG DUMP_DIR` 验全部程序，多个日志重复传 --log。
+- DevSound 在首次非静音样本到来后启动。每 64 次回调打点到 1024，此后每 1024 次一次。
+  检查 underruns、overruns、priming、PlayError、device stalled 和 DSP 进度。Mac 为静音且音量为 0，
+  未动系统设置。PCM 统计不能代替人耳验收。
+
 `evoxt` 只有 2 核 2GB，构建 runtime 要好几分钟，EKA2L1 也跑得很慢，所以从这里开始开发改在用户的
 Mac 上进行：runtime 用本机的 symbian-platform 工具链构建，在 iOS 模拟器里的 EKA2L1（RM-807）上运行。
 服务器上的环境原样保留，可以作为对照，但不再是主力环境。
@@ -20,7 +69,7 @@ Mac 上进行：runtime 用本机的 symbian-platform 工具链构建，在 iOS 
 | `~/.symbian/config/active-sdk.json` | 指向 `~/symbian-sdk/sdk.json` |
 | `~/.venvs/oot3d` | 分析工具用的 Python 环境（`scripts/setup.sh` 创建） |
 | `~/Developer/Repo/EKA2L1` | 用户的 EKA2L1 fork（`ios-next`），iOS 模拟器版就是从这里构建的 |
-| `~/Developer/Repo/symbian-platform` | symbian-platform 源码（用户自己的 checkout，当前在 `sdl3-app-backend` 分支，不要改它） |
+| `~/Developer/Repo/symbian-platform` | symbian-platform 源码（用户自己的 checkout，当前在 `sdl3-app-backend` 分支，D20 在此修复） |
 
 `scripts/platform.sh` 按系统选择默认值（Linux 是服务器，macOS 是 Mac），其他脚本都通过它取路径。
 Mac 上的值：`OOT3D_LOCAL=~/Developer/oot3d-local`、`EKA2L1_CONTROL=http://127.0.0.1:8765`，
@@ -31,19 +80,20 @@ Mac 上的值：`OOT3D_LOCAL=~/Developer/oot3d-local`、`EKA2L1_CONTROL=http://1
 
 - 模拟器：iPhone 16 Pro（iOS 27.2，UDID `26D5FEDA-3BDC-4699-83ED-58B749D676DF`），已启动。
 - App：从 `~/Developer/Repo/EKA2L1` 的 `1fc998a29`（ios-next）构建的 **Release** 版，构建时临时打上了
-  `eka2l1-patch/0004-kernel-condvar-mutex-handover.patch` 和 `0005-gles-mirrored-repeat.patch`。构建装好以后，
-  这两个补丁已经从 EKA2L1 工作树撤掉了；那个仓库还有用户自己没提交的改动（`AGENTS.md`、`docs/ios-asphalt6-x7.md`），
+  `0001`（环境变量控制的陷阱）、`eka2l1-patch/0004-kernel-condvar-mutex-handover.patch` 和 `0005-gles-mirrored-repeat.patch`。构建装好以后，
+  这三个补丁已经从 EKA2L1 工作树撤掉了；那个仓库还有用户自己没提交的改动（`AGENTS.md`、`docs/ios-asphalt6-x7.md`），
   不要动它们。
-- 当前设备 RM-807（808 PureView，设备序号 17），CPU 后端 `ekalynx`（模拟器默认值，`config.yml` 里的 `cpu:`）。
+- 当前设备 RM-807（808 PureView，设备序号 17），日常 CPU 后端为 `dynarmic`。
   runtime 装在 `E:\sys\bin\oot3d.exe`（UID `0xE56EBA06`）。
 - 控制 API：`http://127.0.0.1:8765/v1`，接口说明见 EKA2L1 源码 `src/emu/ios/App/DebugControlServer.swift`
   开头的文档注释。和服务器 Qt 前端的 8767 是同一套 API（`/v1/session`、`/v1/input/key`、`/v1/screenshot`、
   `/v1/log`、`/v1/wait` 等）。
-- 要重新构建 EKA2L1 时（比如需要陷阱补丁 0001，或者 PR #1103 合入后不再需要 0005）：
+- 要重新构建 EKA2L1 时（比如 PR #1103 合入后不再需要 0005）：
 
   ```sh
   cd ~/Developer/Repo/EKA2L1
-  git apply ~/Developer/Repo/oot3d-symbian/eka2l1-patch/0004-kernel-condvar-mutex-handover.patch \
+  git apply ~/Developer/Repo/oot3d-symbian/eka2l1-patch/0001-*.patch \
+            ~/Developer/Repo/oot3d-symbian/eka2l1-patch/0004-kernel-condvar-mutex-handover.patch \
             ~/Developer/Repo/oot3d-symbian/eka2l1-patch/0005-gles-mirrored-repeat.patch
   EKA2L1_IOS_CONFIGURATION=Release ./scripts/build_ios.sh simulator
   xcrun simctl install booted build/ios-simulator/src/emu/ios/Release-iphonesimulator/EKA2L1.app
@@ -52,7 +102,7 @@ Mac 上的值：`OOT3D_LOCAL=~/Developer/oot3d-local`、`EKA2L1_CONTROL=http://1
   curl -s -X POST 127.0.0.1:8765/v1/devices/rm-807/boot
   ```
 
-  补丁 0001（陷阱）和 0003（gdbstub）在当前 ios-next 上也能干净应用，但还没在 iOS 上验证过。陷阱的 PC
+  补丁 0001 已通过 iOS 自检，0003（gdbstub）未验证。陷阱的 PC
   只在 dyncom 里精确；在模拟器上要给 app 传环境变量，用 `SIMCTL_CHILD_OOT3D_TRAP_ENABLE=1 xcrun simctl launch …`。
   M4 门禁的陷阱回归需要这套组合，第一次用时先跑 `scripts/selftest.sh --expect-trap` 确认陷阱真的生效。
 
@@ -61,23 +111,40 @@ Mac 上的值：`OOT3D_LOCAL=~/Developer/oot3d-local`、`EKA2L1_CONTROL=http://1
 ```sh
 cd ~/Developer/Repo/oot3d-symbian
 source scripts/env.sh
+export OOT3D_CTL_DIR="$OOT3D_LOCAL/drive"
 sh scripts/setup.sh                 # 可重复执行；生成 runtime/sdk-location.json、local_assets 链接、分析环境
 sh scripts/stage_drive.sh           # 把 code.bin、oot3d.reloc/patch 放进模拟器 E:\oot3d，romfs.bin 用软链接
 (cd runtime && symbian app build --project .)   # 完整构建约 40 秒
 scripts/run_runtime.sh 60           # 构建 + 打 SIS + 安装 + 启动，60 秒后关掉，打印 OOT3D 日志
 scripts/runtime_ctl.sh start        # 后台运行；之后 key/touch/shot/log/stop
-sh scripts/drive_kokiri.sh 60       # 从标题画面推进到存档 1 的树屋，截图在 /tmp/drive/kokiri.png
+sh scripts/drive_kokiri.sh 60       # 从标题画面推进到存档 1 的树屋，截图在 $OOT3D_CTL_DIR/kokiri.png
 pytest tests                        # 含 DSP 混音核心的主机单元测试（需要 c++）
 ```
+
+- `runtime_ctl.sh` 默认把证据存入 `$OOT3D_LOCAL/drive`。iOS 多点输入使用截图原始坐标。
+  在 360×640 窗口、上屏显示且控件可见时，用两个不同 ID 验证摇杆与 L 的同时按压和释放。
+
+  ```sh
+  ctl=scripts/runtime_ctl.sh
+  $ctl pointer down 0 102 94
+  $ctl pointer move 0 106 38
+  $ctl pointer down 1 315 42
+  sleep 2
+  $ctl shot joint
+  $ctl pointer up 0 106 38
+  $ctl pointer up 1 315 42
+  sleep 2
+  $ctl shot release
+  ```
 
 - 只换 runtime、不重新打包也可以：构建后把 `runtime/.symbian/build/oot3d.exe` 直接拷到模拟器数据目录的
   `drives/e/sys/bin/oot3d.exe`（先 `curl -X DELETE …/v1/session` 关掉正在运行的会话）。
 - `E:\oot3d\config.ini` 的键：`dummy_pad_mb`、`trace_svc`、`dump_shaders`、`dump_audio`（秒数，把最终混音写到
   `E:\oot3d\audio.raw`，s16 立体声 32728 Hz）。文件上限 256 字节。
-- 存档在 `E:\oot3d\save\`（已从服务器带过来，存档 1 在 Link 的树屋里）。
+- 存档在 `E:\Private\E56EBA06\save\`。测试前先备份，测试后逐文件比对。启动脚本不创建该目录。
 - **CPU 后端用 dynarmic。** 模拟器已经切到 dynarmic JIT（`PATCH /v1/config {"jitEnabled":true}` 后重启 app，
   日志里会出现 `iOS CPU backend: dynarmic (JIT opt-in: true, JIT permission: true)`）。实测游戏约 23.5 帧/秒，
-  VBlank 约 55 次/秒，接近实机速度。`ekalynx` 解释器约 1200 个 VBlank 才出 245 帧，太慢。
+  VBlank 约 55 次/秒，该历史数据不能外推到 808 真机。`ekalynx` 解释器约 1200 个 VBlank 才出 245 帧，太慢。
   陷阱回归仍然要 dyncom（PC 精确），到时再切。
 - `drive_kokiri.sh` 的按键节奏是按服务器的速度写死的，在 dynarmic 下对不上（跑完停在标题演示过场里，存档没动）。
   需要改成按画面状态推进，或者重新调等待时间。
@@ -85,40 +152,6 @@ pytest tests                        # 含 DSP 混音核心的主机单元测试�
 - 截图可以在本地看。游戏资源（贴图、音频、反汇编）只在本机做数值分析，不要大段贴进文档或日志。
 - `glslangValidator`：Mac 上用 `brew install glslang` 安装（`validate_shaders.py` 需要）。
   `gdb-multiarch` 在 Mac 上没有，需要 GDB 时用服务器。
-
-## 进度
-
-M0–M2 已完成。M3 只剩“随场景补渲染特性”（片元光照 LUT、气体雾、几何着色器、立方体贴图）和着色器收集，
-见 `docs/status.md`。M4 已经开工，最新提交是 `08e6bf5`：
-
-- **已完成**：`runtime/src/audio/dsp_core.{h,cpp}`（与平台无关的 DSP 音频帧：24 路声源、队列与内嵌缓冲区、
-  PCM8/PCM16/ADPCM、线性插值、简单和双二阶滤波、三路四声道混音、aux 总线、主音量和饱和）；
-  `audio_out.{h,cpp}`（DevSound 线程、无锁环形缓冲区、32728→32000 Hz 带水位调节的重采样）；
-  `srv_dsp.cpp` 的帧线程；`dump_audio`；`tests/dsp_core_test.cpp`。
-- **修掉的老缺陷**：`ConvertProcessAddressFromDspDram` 先把 `cmd[1]` 改成结果码再计算地址，所有结构都落在
-  DSP RAM 起点，混音器什么都读不到。修好后标题画面起就有声音：rms 1000–5000，帧边界（每 160 样本）
-  和其他位置的二阶差分均值是 172 和 169，没有边界爆音。
-- **没解决：实时输出欠载。** 转储（生产端）是连续的，但 DevSound 一直报欠载。已经查到的：
-  - 帧线程的 `AfterHighRes(4889)` 本身很准（实测每次约 5.3ms）。时间都花在等 runtime 的全局锁上：
-    客体线程持锁时间很长，47 秒里有 25 秒在等锁，单次最长 1.18 秒。Mac 和服务器上的表现一样，
-    所以不是服务器太慢造成的。
-  - 已经改成：混音只拿 DSP 自己的 `mixer_lock_`，每次唤醒只拿一次全局锁去发中断；补帧上限 64 帧。
-    改完后欠载从约 900/1024 降到 226/1024 个缓冲区。
-  - 环形缓冲区的目标水位改成“一个设备缓冲区 + 4096 帧”，环形缓冲区 1 秒（EKA2L1 的 DevSound 缓冲区是
-    4096 帧）。Mac + dynarmic 实测：前 1024 个缓冲区欠载 68、溢出 13（启动阶段），下一个 1024 个只欠载 9、
-    溢出 0。水位从 10523 涨到 14176 帧（约 0.43 秒延迟），说明设备消耗比 DSP 生产略慢，重采样调节还没收敛；
-    音效延迟偏大，可以考虑加大调节幅度或降低目标。ekalynx 下 DevSound 回调非常稀疏，那是模拟器整体太慢。
-  - 把 DSP 线程和输出线程提到 `EPriorityMuchMore` 没有帮助（游戏 0x18/0x1a 优先级的线程映射成
-    `EPriorityMore`）。
-  - 游戏每帧不会调 DSP 的 IPC，所以不能在 IPC 里同步补帧。
-  - 还要考虑的方向：一次补多帧时，游戏音频线程每次唤醒只处理一帧（事件会合并），流式 BGM 可能会被提前耗尽；
-    看客体持锁那么久的原因（GPU 线程？），缩小全局锁的范围；最终以 808 真机为准，EKA2L1 的调度特性
-    不一定能代表真机。
-- **M4 剩余**：
-  1. 音质：没有明显爆音、没有欠载（需要用户在 Mac 上听）。
-  2. 存档：重启模拟器后能读档。服务器上已经观察到重启会话后文件选择页能显示存档，还缺完整的证据。
-  3. 全流程回归：标题动画、科奇里森林、德库树内部、海拉鲁平原、暂停菜单、切换道具、存档读档；在 3 个
-     `dummy_pad_mb` 下都要 0 个 `MISSED_RELOC`，也没有因为未实现的 SVC/IPC 而崩溃（需要陷阱补丁 0001 + dyncom）。
 
 ## 注意事项
 

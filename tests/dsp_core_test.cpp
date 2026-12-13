@@ -1,12 +1,17 @@
 // Host checks of the DSP core against the shared memory contract; built and
 // run by test_dsp_core.py.
-#include <cmath>
+#include "audio/dsp_core.h"
+
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
-#include "audio/dsp_core.h"
+#include <cmath>
+
+#include "audio/output_ring.h"
+#include "audio/volume.h"
 
 using namespace oot3d::audio;
 
@@ -23,7 +28,10 @@ const uint8_t* Read(uint32_t paddr, uint32_t size) {
 }
 
 int gUnsupported = 0;
-void Unsupported(const char*, uint32_t) { ++gUnsupported; }
+
+void ReportUnsupported(const char*, uint32_t) {
+  ++gUnsupported;
+}
 
 int gFailures = 0;
 #define CHECK(cond)                                              \
@@ -88,7 +96,7 @@ void ConfigureUnity(uint8_t* region, int source) {
 // (linear interpolation starts from silence) and then reports completion.
 void TestPcm16Embedded() {
   Regions regions;
-  Core core(Read, Unsupported);
+  Core core(Read, ReportUnsupported);
   core.Reset();
   int16_t* samples = reinterpret_cast<int16_t*>(gArena.data() + 0x1000);
   for (int i = 0; i < 400; ++i) {
@@ -136,7 +144,7 @@ void TestPcm16Embedded() {
 // Two queued buffers play in order; statuses report each as it starts.
 void TestQueue() {
   Regions regions;
-  Core core(Read, Unsupported);
+  Core core(Read, ReportUnsupported);
   core.Reset();
   uint8_t* pcm8 = gArena.data() + 0x8000;
   for (int i = 0; i < 200; ++i) {
@@ -193,7 +201,7 @@ int16_t Reference(int nibble, int scale, int c1, int c2, int16_t (&yn)[2]) {
 // from the buffer.
 void TestAdpcm() {
   Regions regions;
-  Core core(Read, Unsupported);
+  Core core(Read, ReportUnsupported);
   core.Reset();
   uint8_t* data = gArena.data() + 0x10000;
   const int16_t coefficients[16] = {0, 0, 2048, 0, 4096, -2048, 1000, 500,
@@ -241,7 +249,7 @@ void TestAdpcm() {
 // With master volume left at zero, nothing is audible.
 void TestMasterVolumeDefault() {
   Regions regions;
-  Core core(Read, Unsupported);
+  Core core(Read, ReportUnsupported);
   core.Reset();
   int16_t* samples = reinterpret_cast<int16_t*>(gArena.data() + 0x20000);
   for (int i = 0; i < 320; ++i) {
@@ -270,7 +278,202 @@ void TestMasterVolumeDefault() {
 
 }  // namespace
 
+static void TestOutputRing() {
+  assert(Interpolate(-32768, 32767, 0) == -32768);
+  assert(Interpolate(-32768, 32767, kUnit / 2) == 0);
+  assert(Interpolate(-32768, 32767, kUnit / 4) == -16384);
+  assert(Interpolate(32767, -32768, kUnit / 4) == 16383);
+  static int16_t input[5000][2];
+  for (auto& frame : input) {
+    frame[0] = 120;
+    frame[1] = 80;
+  }
+  {
+    Ring ring;
+    int16_t out[4096] = {};
+    ring.Push(input, 5000);
+    ring.Push(input, 5000);
+    ring.Push(input, 5000);
+    ring.Push(input, 5000);
+    ring.Push(input, 5000);
+    assert(ring.Ahead());
+    ring.Render(out, 1, 1.0);
+    assert(!ring.Ahead() && !ring.Overruns() && !ring.Underruns());
+  }
+  {
+    Ring ring;
+    int16_t out[8192] = {};
+    const double ratio = 32728. / 32000;
+    assert(!ring.Missing(4096, ratio));
+    assert(Ring::RefillTarget(16384, 2.0) < kRingFrames);
+    ring.Push(input, 5000);
+    ring.Push(input, 5000);
+    for (int n = 0; n < 24; ++n) {
+      const auto missing = ring.Missing(4096, ratio);
+      // One missed refill must not silence the next request.
+      assert(missing <= 8384);
+      if (n == 1) {
+        assert(missing && ring.Fill() > 4192);
+        ring.Render(out, 2, ratio);
+        assert(!ring.Underruns());
+        continue;
+      }
+      if (missing) {
+        for (unsigned i = 0; i < missing; i += 160) {
+          ring.Push(input, 160);
+        }
+      }
+      ring.Render(out, 2, ratio);
+      assert(!ring.Underruns() && !ring.Overruns());
+      assert(out[0] == 120 && out[8191] == 80);
+    }
+  }
+  for (unsigned count = 4500; count < 4600; ++count) {
+    Ring ring;
+    int16_t out[128] = {1};
+    ring.Push(input, 100);
+    ring.Render(out, 1, 32728.0 / 16000);
+    assert(out[0] == 0 && ring.Fill() == 100 && ring.Priming() == 1);
+    ring.Push(input, count);
+    for (int i = 0; i < 20 && !ring.Underruns(); ++i) {
+      ring.Render(out, 1, 32728.0 / 16000);
+      assert(ring.Fill() <= 100 + count);
+      if (!i) {
+        assert(out[0] == 100);
+      }
+    }
+    assert(ring.Underruns() == 1 && out[127] == 0);
+    assert(ring.Missing(64, 1.) >= 64);
+    ring.Push(input, 500);
+    ring.Render(out, 2, 1.0);
+    assert(out[0] == 0 && out[1] == 0 && ring.Priming() == 1);
+    assert(out[126] == 118 && out[127] == 78 && !ring.Missing(64, 1.0));
+  }
+}
+
+static void TestVolumeKeys() {
+  Volume v;
+  CHECK(v.Level() == 2 && v.Indicator(0) == -1);
+  CHECK(Volume::DeviceLevel(v.Level(), 255) == 51);
+  CHECK(v.Change(-1, Volume::Remote, 20));
+  CHECK(!v.Change(-1, Volume::Window, 42));
+  CHECK(v.Level() == 1);
+  CHECK(v.Change(-1, Volume::Remote, 50));
+  CHECK(v.Change(1, Volume::Window, 80));
+  CHECK(v.Change(1, Volume::Remote, 200));
+  CHECK(v.Indicator(1599) == 2 && v.Indicator(1600) == -1);
+  CHECK(v.Indicator((1u << 25) + 200) == -1);
+  v.Focus(false);
+  CHECK(!v.Change(-1, Volume::Window, 1700));
+  CHECK(!v.Change(-1, Volume::Remote, 1710));
+  v.Focus(true);
+  for (int i = 0; i < 12; ++i) {
+    v.Change(-1, Volume::Remote, 2000 + i);
+  }
+  CHECK(v.Level() == 0 && Volume::DeviceLevel(0, 255) == 0);
+  for (int i = 0; i < 12; ++i) {
+    v.Change(1, Volume::Remote, 3000 + i);
+  }
+  CHECK(v.Level() == 10 && Volume::DeviceLevel(10, 255) == 255);
+  CHECK(Volume::DeviceLevel(5, 255) == 128);
+  CHECK(v.Change(-1, Volume::Remote, UINT32_MAX - 5));
+  CHECK(!v.Change(-1, Volume::Window, 16));
+  CHECK(v.Indicator(16) == 9 && v.Indicator(1500) == -1);
+}
+
+static void TestResampling() {
+  for (unsigned i = 0; i < 64; ++i) {
+    const unsigned phase = i * (kUnit / 64);
+    for (int n : {-32768, -1000, 1000, 32767}) {
+      for (unsigned bank = 0; bank < 3; ++bank) {
+        CHECK(Polyphase(n, n, n, n, phase, bank) == n);
+      }
+    }
+    CHECK(std::abs(Polyphase(-6400, 0, 6400, 12800, phase) - int(i * 100)) <=
+          2);
+  }
+  for (unsigned bank = 0; bank < 3; ++bank) {
+    CHECK(Polyphase(-8000, 8000, -8000, 8000, 0, bank) ==
+          4000 + 2000 * int(bank));
+  }
+  CHECK(Polyphase(-32768, 32767, 32767, -32768, kUnit / 2) == 32767);
+  CHECK(Polyphase(32767, -32768, -32768, 32767, kUnit / 2) == -32768);
+  CHECK(SoftClip(0) == 0 && SoftClip(24576) == 24576);
+  CHECK(SoftClip(32768) == 30720 && SoftClip(-32768) == -30720);
+  CHECK(SoftClip(INT32_MAX) == 32767 && SoftClip(INT32_MIN) == -32768);
+  for (int x = -42000; x < 42000; ++x) {
+    const int delta = SoftClip(x + 1) - SoftClip(x);
+    CHECK(delta >= 0 && delta <= 1);
+  }
+}
+
+// An impulse in the first aux send, with no direct signal in the main mix.
+static void TestEffects(bool reverb) {
+  Regions regions;
+  Core core(Read, ReportUnsupported);
+  core.Reset();
+  StereoFrame out;
+  auto tick = [&] {
+    core.Tick(regions.r[0].data(), regions.r[1].data(), out);
+  };
+  auto* r = regions.Next();
+  auto* cfg = r + kRegionDspConfiguration;
+  Put<uint32_t>(cfg, 0, (1u << 16) | (1u << 24) | (1u << (reverb ? 12 : 10)));
+  Put<float>(cfg, 4, 1.0f);
+  Put<float>(cfg, 8, 1.0f);
+  if (reverb) {
+    auto* fx = cfg + 84;
+    Put<uint16_t>(fx, 2, 1);
+    Put<uint16_t>(fx, 6, 2);
+    for (int i = 0; i < 5; ++i) {
+      Put<uint16_t>(fx, 28 + 2 * i, 1);
+    }
+    Put<int16_t>(fx, 38, 64);
+    Put<int16_t>(fx, 40, 64);
+    Put<int16_t>(fx, 42, 64);
+    Put<int16_t>(fx, 44, 64);
+    Put<int16_t>(fx, 46, 64);
+  } else {
+    auto* fx = cfg + 44;
+    Put<uint16_t>(fx, 2, 1);
+    Put<uint16_t>(fx, 6, 2);
+    Put<uint16_t>(fx, 12, 1);
+    Put<int16_t>(fx, 14, 64);
+  }
+  auto* s = Source(r, 0);
+  Put<float>(s, 20, 1.0f);
+  Put<float>(s, 52, 1.0f);
+  Put<uint8_t>(s, 56, 0);
+  Put<uint8_t>(s, 57, 2);
+  Put<uint8_t>(s, 160, 1);
+  PutDsp32(s, 172, 0x14000);
+  PutDsp32(s, 176, 80);
+  Put<int16_t>(gArena.data(), 0x14000, 16000);
+  Put<uint16_t>(s, 180, 1 | 1 << 2);
+  Put<uint32_t>(s, 0,
+                (1u << 16) | (1u << 17) | (1u << 18) | (1u << 26) | (1u << 30));
+  tick();
+  for (int frame = 0; frame < 4; ++frame) {
+    regions.Next();
+    tick();
+    const int echoes[] = {0, 16000, 8000, 4000};
+    const int reflections[] = {0, 8000, -4000, 4000};
+    CHECK(out[2][0] == (reverb ? reflections[frame] : echoes[frame]));
+    CHECK(out[2][1] == 0);
+  }
+  core.Reset();
+  regions.Next();
+  tick();
+  CHECK(out[2][0] == 0 && out[2][1] == 0);
+}
+
 int main() {
+  TestVolumeKeys();
+  TestResampling();
+  TestEffects(false);
+  TestEffects(true);
+  CHECK(!gUnsupported);
+  TestOutputRing();
   TestPcm16Embedded();
   TestQueue();
   TestAdpcm();

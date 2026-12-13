@@ -46,12 +46,35 @@ class Generator {
     out_ =
         "precision mediump float;\n"
         "uniform vec4 u_const[6];\nuniform vec4 u_buffer_color;\n"
-        "uniform float u_alpha_ref;\nuniform vec4 u_border[3];\n"
-        "uniform sampler2D u_tex0;\nuniform sampler2D u_tex1;\n"
-        "uniform sampler2D u_tex2;\nuniform sampler2D u_fog;\nuniform vec3 u_fog_color;\n"
+        "uniform float u_alpha_ref;\nuniform vec4 u_border[3];\n" +
+        string(key_.tex0_type == 1 ? "uniform samplerCube"
+                                   : "uniform sampler2D") +
+        " u_tex0;\nuniform sampler2D u_tex1;\n"
+        "uniform sampler2D u_tex2;\nuniform sampler2D u_fog;\nuniform vec3 "
+        "u_fog_color;\n"
         "varying vec4 v_color;\nvarying vec4 v_tc0;\nvarying vec4 v_tc12;\n"
-        "varying vec4 v_quat;\nvarying vec3 v_view;\n"
-        "void main() {\n";
+        "varying vec4 v_quat;\nvarying vec3 v_view;\n";
+    if (key_.lights.count) {
+      out_ += R"(uniform sampler2D u_lights;
+vec4 lightData(float x) {
+  return texture2D(u_lights,vec2((x+0.5)/256.,24.5/32.));
+}
+vec3 lightVector(vec4 hi,vec4 lo) {
+  return (hi.rgb*255.-128.+lo.rgb*(255./256.))*exp2(hi.a*255.-135.);
+}
+float lightLut(float table,float arg) {
+  float x = clamp(arg*256.,0.,256.);
+  vec4 v=texture2D(u_lights,vec2((min(floor(x),255.)+0.5)/256.,(table+0.5)/32.))*255.;
+  float slope = v.b + (mod(v.a,8.)*256.);
+  if (v.a>=8.) slope=-slope;
+  return (v.r+v.g*256.+2.*slope*(x-min(floor(x),255.)))/4096.;
+}
+)";
+    }
+    if ((key_.fog & 7) == 7) {
+      out_ += "uniform vec2 u_gas;\n";
+    }
+    out_ += "void main() {\n";
     if (key_.alpha_func == 0) {  // never
       out_ += "  discard;\n}\n";
       return out_;
@@ -65,6 +88,7 @@ class Generator {
         "  vec4 previous = vec4(0.0);\n"
         "  vec3 c1, c2, c3;\n"
         "  float a1, a2, a3;\n";
+    out_ += LightSource(key_.lights);
     for (uint32_t i = 0; i < 6; ++i) {
       Stage(i);
     }
@@ -76,6 +100,14 @@ class Generator {
 
  private:
   bool Uses(uint32_t source) const {
+    const uint32_t c = key_.lights.config;
+    if (key_.lights.count &&
+        (((c >> 28) & 3) && source == kTexture0 + ((c >> 22) & 3))) {
+      return true;
+    }
+    if (key_.lights.count && (c & 1) && source == kTexture0 + ((c >> 24) & 3)) {
+      return true;
+    }
     for (uint32_t i = 0; i < 6; ++i) {
       const uint32_t s = key_.stage[i][0];
       for (uint32_t n = 0; n < 3; ++n) {
@@ -92,12 +124,14 @@ class Generator {
     if (Uses(kTexture0)) {
       if (!(enabled & 1)) {
         out_ += "  vec4 tex0 = vec4(0.0);\n";
+      } else if (key_.tex0_type == 1) {
+        out_ += "  vec4 tex0 = textureCube(u_tex0, v_tc0.xyz);\n";
       } else if (key_.tex0_type == 3) {  // projection
         out_ += "  vec4 tex0 = texture2DProj(u_tex0, v_tc0.xyz);\n";
         Border(0, "(v_tc0.xy / v_tc0.z)");
       } else {
         if (key_.tex0_type != 0) {
-          RDebug::Printf("OOT3D gpu texture 0 type %u sampled as 2D", key_.tex0_type);
+          Fatal("unsupported texture 0 sampler type", key_.tex0_type);
         }
         out_ += "  vec4 tex0 = texture2D(u_tex0, v_tc0.xy);\n";
         Border(0, "v_tc0.xy");
@@ -293,7 +327,17 @@ class Generator {
     if (!key_.fog) {
       return;
     }
-    const string depth = key_.fog & 2 ? "1.0 - gl_FragCoord.z" : "gl_FragCoord.z";
+    const string depth =
+        key_.fog & 0x10000 ? "1.0 - gl_FragCoord.z" : "gl_FragCoord.z";
+    if ((key_.fog & 7) == 7) {
+      const string input = (key_.fog & 8) ? depth : "previous.a";
+      out_ += "  float density = clamp((" + input +
+              ") * u_gas.x,0.,1.);\n"
+              "  density *= exp2(-u_gas.y*density);\n"
+              "  vec3 gas = texture2D(u_fog,vec2(density,0.5)).rgb;\n"
+              "  previous.rgb = mix(previous.rgb,gas,density);\n";
+      return;
+    }
     out_ += "  float fog = texture2D(u_fog, vec2(" + depth + ", 0.5)).r;\n"
             "  previous.rgb = mix(u_fog_color, previous.rgb, fog);\n";
   }
@@ -335,7 +379,7 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
   key.alpha_func = alpha & 1 ? Bits(alpha, 4, 3) : 1;
   key.texture_config = regs[kRegTexUnitConfig] & 0x2007;
   key.tex0_type = Bits(regs[kRegTexUnit0Param], 28, 3);
-  key.lighting = regs[kRegLightingEnable0] & 1;
+  key.lights = ReadLights(regs);
   for (uint32_t unit = 0; unit < 3; ++unit) {
     if (key.texture_config & (1u << unit)) {
       const uint32_t param = regs[kTexUnitBase[unit] + 2];
@@ -344,15 +388,11 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
     }
   }
   const uint32_t fog_mode = regs[kRegTexEnvUpdateBuffer] & 7;
-  if (fog_mode == 5) {
-    key.fog = 1 | (Bits(regs[kRegTexEnvUpdateBuffer], 16, 1) << 1);
-  } else if (fog_mode != 0) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      RDebug::Printf("OOT3D gpu fog mode %u not rendered",
-                     regs[kRegTexEnvUpdateBuffer] & 7);
+  if (fog_mode) {
+    if (fog_mode != 5 && fog_mode != 7 && fog_mode != 1) {
+      Fatal("unknown fog mode", fog_mode);
     }
+    key.fog = regs[kRegTexEnvUpdateBuffer] & 0x1000f;
   }
   return key;
 }
@@ -367,13 +407,6 @@ uint32_t HashFragmentKey(const FragmentKey& key) {
 }
 
 std::string GenerateFragmentShader(const FragmentKey& key) {
-  if (key.lighting) {
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      RDebug::Printf("OOT3D gpu fragment lighting not rendered");
-    }
-  }
   return Generator(key).Run();
 }
 

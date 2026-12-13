@@ -27,8 +27,9 @@ enum PixelFormat : uint32_t {
   kRgba4 = 4,
 };
 
-// Opens the window and GL context on the GPU thread; returns once ready.
+// Overlap image loading with GPU setup. Join before running guest code.
 void Start();
+void WaitReady();
 
 void SetCompletion(CompleteFn complete);
 

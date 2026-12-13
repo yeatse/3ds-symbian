@@ -2,12 +2,13 @@
 // cached by address and re-validated against guest memory once per frame.
 // Memory row 0 is the top row; GL rows count from the bottom.
 
-#include <e32debug.h>
-
 #include <cstring>
 #include <vector>
 
+#include <e32debug.h>
+
 #include "gpu/gpu.h"
+#include "gpu/lookup.h"
 #include "gpu/renderer.h"
 #include "runtime.h"
 
@@ -197,13 +198,14 @@ uint64_t Hash(const uint8_t* data, uint32_t size) {
 }
 
 struct Entry {
-  const uint8_t* addr;
+  const uint8_t* addr[6];
   uint32_t format;
   uint32_t width;
   uint32_t height;
   GLuint texture;
-  uint64_t hash;
+  uint64_t hash[6];
   uint32_t checked_frame;
+  uint32_t sampler = ~0u;
 };
 
 std::vector<Entry> gTextures;
@@ -211,16 +213,17 @@ std::vector<uint32_t> gPixels;
 std::vector<uint32_t> gFlipped;
 uint32_t gFrame = 1;
 
-void Upload(Entry& e) {
+void Upload(Entry& e, uint32_t face, GLenum target) {
   gPixels.resize(e.width * e.height);
   gFlipped.resize(e.width * e.height);
-  Decode(e.format, e.addr, e.width, e.height, gPixels.data());
+  Decode(e.format, e.addr[face], e.width, e.height, gPixels.data());
   for (uint32_t y = 0; y < e.height; ++y) {
     std::memcpy(&gFlipped[(e.height - 1 - y) * e.width], &gPixels[y * e.width], e.width * 4);
   }
-  glBindTexture(GL_TEXTURE_2D, e.texture);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.width, e.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-               gFlipped.data());
+  glTexImage2D(
+      target == GL_TEXTURE_2D ? target : GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+      0, GL_RGBA, e.width, e.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+      gFlipped.data());
 }
 
 GLenum Wrap(uint32_t mode, bool pot) {
@@ -252,35 +255,54 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
     Fatal("unsupported texture", format);
   }
   const uint32_t bytes = width * height * kBitsPerPixel[format] / 8;
-  const uint8_t* addr = PhysicalPointer(r[4] << 3, bytes);
+  const bool cube = unit == 0 && Bits(param, 28, 3) == 1;
+  const GLenum target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+  if (cube && width != height) {
+    Fatal("non-square cube map", r[1]);
+  }
+  const uint8_t* addr[6] = {};
+  const uint32_t faces = cube ? 6 : 1;
+  for (uint32_t i = 0; i < faces; ++i) {
+    const uint32_t word = i ? CubeFaceWord(r[4], r[4 + i]) : r[4];
+    addr[i] = PhysicalPointer(word << 3, bytes);
+  }
   Entry* entry = nullptr;
   for (Entry& e : gTextures) {
-    if (e.addr == addr && e.format == format && e.width == width && e.height == height) {
+    if (std::memcmp(e.addr, addr, sizeof(addr)) == 0 && e.format == format &&
+        e.width == width && e.height == height) {
       entry = &e;
       break;
     }
   }
   if (!entry) {
-    Entry e{addr, format, width, height, 0, 0, 0};
+    Entry e{{}, format, width, height, 0, {}, 0};
+    std::memcpy(e.addr, addr, sizeof(addr));
     glGenTextures(1, &e.texture);
     gTextures.push_back(e);
     entry = &gTextures.back();
   }
-  glActiveTexture(GL_TEXTURE0 + unit);  // Upload binds on the active unit
+  glActiveTexture(GL_TEXTURE0 + unit);
+  glBindTexture(target, entry->texture);
   if (entry->checked_frame != gFrame) {
     entry->checked_frame = gFrame;
-    const uint64_t hash = Hash(addr, bytes);
-    if (hash != entry->hash || !entry->hash) {
-      entry->hash = hash;
-      Upload(*entry);
+    for (uint32_t face = 0; face < faces; ++face) {
+      const uint64_t hash = Hash(addr[face], bytes);
+      if (hash != entry->hash[face] || !hash) {
+        entry->hash[face] = hash;
+        Upload(*entry, face, target);
+      }
     }
   }
-  glBindTexture(GL_TEXTURE_2D, entry->texture);
+  const uint32_t sampler = param & 0x7706u;
+  if (entry->sampler == sampler) return;
+  entry->sampler = sampler;
   const bool pot = !(width & (width - 1)) && !(height & (height - 1));
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, param & 2 ? GL_LINEAR : GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, param & 4 ? GL_LINEAR : GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, Wrap(Bits(param, 12, 3), pot));
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, Wrap(Bits(param, 8, 3), pot));
+  glTexParameteri(target, GL_TEXTURE_MAG_FILTER,
+                  param & 2 ? GL_LINEAR : GL_NEAREST);
+  glTexParameteri(target, GL_TEXTURE_MIN_FILTER,
+                  param & 4 ? GL_LINEAR : GL_NEAREST);
+  glTexParameteri(target, GL_TEXTURE_WRAP_S, Wrap(Bits(param, 12, 3), pot));
+  glTexParameteri(target, GL_TEXTURE_WRAP_T, Wrap(Bits(param, 8, 3), pot));
 }
 
 }  // namespace oot3d::gpu

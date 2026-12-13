@@ -6,7 +6,8 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/platform.sh"
 ctl="$root/scripts/runtime_ctl.sh"
-out=${OOT3D_CTL_DIR:-/tmp/drive}
+umask 077
+out=${OOT3D_CTL_DIR:-"$OOT3D_LOCAL/drive"}
 rm -f "$out/kokiri.done"
 sh "$ctl" stop 2>/dev/null || true
 sleep 5

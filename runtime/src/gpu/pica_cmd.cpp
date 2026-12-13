@@ -19,8 +19,8 @@ uint32_t gLists = 0;
 uint32_t gDraws = 0;
 // Set by a CMDBUF_JUMP write: the list continues at that buffer.
 int gJump = -1;
-uint32_t gUniformWords[4];
-uint32_t gUniformCount = 0;
+uint32_t gUniformWords[2][4];
+uint32_t gUniformCount[2] = {};
 uint32_t gFixedWords[3];
 uint32_t gFixedCount = 0;
 
@@ -48,23 +48,26 @@ void UnpackFloat24(const uint32_t* w, float* out) {
   out[0] = Float24(w[2] & 0xFFFFFF);
 }
 
-void UniformWord(uint32_t value) {
-  uint32_t& index_reg = gState.regs[kRegVsFloatUniformIndex];
+void UniformWord(uint32_t value, bool gs) {
+  auto& words = gUniformWords[gs];
+  auto& count = gUniformCount[gs];
+  uint32_t& index_reg =
+      gState.regs[gs ? kRegGsFloatIndex : kRegVsFloatUniformIndex];
   const bool f32 = index_reg >> 31;
-  gUniformWords[gUniformCount++] = value;
-  if (gUniformCount < (f32 ? 4u : 3u)) {
+  words[count++] = value;
+  if (count < (f32 ? 4u : 3u)) {
     return;
   }
-  gUniformCount = 0;
+  count = 0;
   const uint32_t index = index_reg & 0x7F;
   if (index < 96) {
-    float* u = gState.uniforms[index];
+    float* u = gs ? gState.gs_uniforms[index] : gState.uniforms[index];
     if (f32) {
       for (int i = 0; i < 4; ++i) {
-        u[3 - i] = Float32(gUniformWords[i]);
+        u[3 - i] = Float32(words[i]);
       }
     } else {
-      UnpackFloat24(gUniformWords, u);
+      UnpackFloat24(words, u);
     }
     ++gState.uniform_generation;
   }
@@ -90,11 +93,29 @@ void Write(uint32_t id, uint32_t value, uint32_t mask) {
   if (id >= kRegCount) {
     Fatal("PICA register out of range", id);
   }
+  // The fourth shader unit follows VS uploads until it is dedicated to GS.
+  if (id >= kRegVsBoolUniform && id <= kRegVsSwizzleData7 &&
+      !(gState.regs[kRegVsComMode] & 1) &&
+      !(gState.regs[kRegGeostageConfig] & 3)) {
+    Write(id - 0x30, value, mask);
+  }
   const uint32_t m = ExpandMask(mask);
   uint32_t& reg = gState.regs[id];
   reg = (reg & ~m) | (value & m);
   if (id >= kRegVsFloatUniformData0 && id <= kRegVsFloatUniformData7) {
-    UniformWord(value);
+    UniformWord(value, false);
+    return;
+  }
+  if (id > kRegGsFloatIndex && id <= kRegGsFloatIndex + 8) {
+    UniformWord(value, true);
+    return;
+  }
+  if (id > kRegGsCodeOffset && id <= kRegGsCodeOffset + 8) {
+    gState.gs_code[gState.regs[kRegGsCodeOffset]++ & 4095] = value;
+    return;
+  }
+  if (id > kRegGsSwizzleOffset && id <= kRegGsSwizzleOffset + 8) {
+    gState.gs_swizzle[gState.regs[kRegGsSwizzleOffset]++ & 127] = value;
     return;
   }
   if (id >= kRegVsCodeData0 && id <= kRegVsCodeData7) {
@@ -115,9 +136,28 @@ void Write(uint32_t id, uint32_t value, uint32_t mask) {
     ++gState.fog_generation;
     return;
   }
+  if (id >= kRegLightData0 && id <= kRegLightData7) {
+    uint32_t& cursor = gState.regs[kRegLightIndex];
+    const uint32_t table = (cursor >> 8) & 31;
+    if (table >= 24) {
+      Fatal("lighting LUT out of range", cursor);
+    }
+    gState.lighting_lut[table][cursor & 255] = value;
+    cursor = (cursor & ~255u) | ((cursor + 1) & 255);
+    ++gState.light_generation;
+    return;
+  }
+  if (id == kRegGasData) {
+    gState.gas_lut[gState.regs[kRegGasIndex]++ & 15] = value;
+    ++gState.gas_generation;
+    return;
+  }
   switch (id) {
     case kRegVsFloatUniformIndex:
-      gUniformCount = 0;
+      gUniformCount[0] = 0;
+      break;
+    case kRegGsFloatIndex:
+      gUniformCount[1] = 0;
       break;
     case kRegFixedAttribIndex:
       gFixedCount = 0;

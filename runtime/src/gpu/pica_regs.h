@@ -13,6 +13,7 @@ enum Reg : std::uint32_t {
   kRegCullMode = 0x040,
   kRegViewportWidth = 0x041,
   kRegViewportHeight = 0x043,
+  kRegDepthTransform = 0x04C,
   kRegDepthScale = 0x04D,
   kRegDepthOffset = 0x04E,
   kRegOutmapTotal = 0x04F,
@@ -26,6 +27,10 @@ enum Reg : std::uint32_t {
   kRegLightingEnable0 = 0x08F,
   kRegTexEnvUpdateBuffer = 0x0E0,
   kRegFogColor = 0x0E1,
+  kRegFogSlope = 0x0E2,
+  kRegFogOffset = 0x0E3,
+  kRegGasAttenuation = 0x0E4,
+  kRegGasMax = 0x0E5,
   kRegFogLutIndex = 0x0E6,
   kRegFogLutData0 = 0x0E8,
   kRegFogLutData7 = 0x0EF,
@@ -45,6 +50,21 @@ enum Reg : std::uint32_t {
   kRegDepthBufferLoc = 0x11C,
   kRegColorBufferLoc = 0x11D,
   kRegFramebufferDims = 0x11E,
+  kRegGasIndex = 0x123,
+  kRegGasData = 0x124,
+  kRegLight0 = 0x140,
+  kRegLightAmbient = 0x1C0,
+  kRegLightCount = 0x1C2,
+  kRegLightConfig = 0x1C3,
+  kRegLightDisable = 0x1C4,
+  kRegLightIndex = 0x1C5,
+  kRegLightingEnable1 = 0x1C6,
+  kRegLightData0 = 0x1C8,
+  kRegLightData7 = 0x1CF,
+  kRegLightAbs = 0x1D0,
+  kRegLightInput = 0x1D1,
+  kRegLightScale = 0x1D2,
+  kRegLightOrder = 0x1D9,
   kRegAttribBufferBase = 0x200,
   kRegAttribFormatLow = 0x201,
   kRegAttribFormatHigh = 0x202,
@@ -62,6 +82,16 @@ enum Reg : std::uint32_t {
   kRegCmdBufAddr0 = 0x23A,
   kRegCmdBufJump0 = 0x23C,
   kRegCmdBufJump1 = 0x23D,
+  kRegVsComMode = 0x244,
+  kRegGsMisc = 0x252,
+  kRegGsInput = 0x289,
+  kRegGsEntry = 0x28A,
+  kRegGsMapLow = 0x28B,
+  kRegGsMapHigh = 0x28C,
+  kRegGsMask = 0x28D,
+  kRegGsFloatIndex = 0x290,
+  kRegGsCodeOffset = 0x29B,
+  kRegGsSwizzleOffset = 0x2A5,
   kRegPrimitiveConfig = 0x25E,
   kRegVsBoolUniform = 0x2B0,
   kRegVsIntUniform0 = 0x2B1,
@@ -89,8 +119,15 @@ struct PicaState {
   std::uint32_t code[4096];
   std::uint32_t swizzle[128];
   float uniforms[96][4];  // x, y, z, w
+  std::uint32_t gs_code[4096];
+  std::uint32_t gs_swizzle[128];
+  float gs_uniforms[96][4];
   float fixed[16][4];     // default attribute values
   std::uint32_t fog_lut[128];
+  std::uint32_t gas_lut[16];
+  std::uint32_t lighting_lut[24][256];
+  std::uint32_t light_generation;
+  std::uint32_t gas_generation;
   std::uint32_t code_generation;     // bumped on program or swizzle upload
   std::uint32_t uniform_generation;  // bumped on float uniform upload
   std::uint32_t fog_generation;      // bumped on fog LUT upload

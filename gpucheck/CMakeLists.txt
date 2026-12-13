@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.28)
+project(ootgpu LANGUAGES CXX ASM)
+include(SymbianApp)
+symbian_add_executable(ootgpu main.cpp)
+target_link_libraries(ootgpu PRIVATE Symbian::FileServer Symbian::GlesDisplay Symbian::GLES2)
+set_target_properties(ootgpu PROPERTIES SYMBIAN_HEAP_MAX 8388608)

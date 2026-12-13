@@ -4,6 +4,8 @@
 
 #include <e32debug.h>
 
+#include <atomic>
+
 #include "audio/audio_out.h"
 #include "audio/dsp_core.h"
 #include "gpu/gpu.h"
@@ -15,6 +17,14 @@ namespace oot3d {
 
 namespace {
 
+std::atomic<uint32_t> gRefills{0};
+std::atomic<uint32_t> gRefillTimeouts{0};
+std::atomic<uint32_t> gSkipped{0};
+std::atomic<uint32_t> gMixCount{0};
+std::atomic<uint32_t> gInterruptCount{0};
+std::atomic<uint32_t> gRegionPair{0};
+std::atomic<uint32_t> gDspPhase{0};
+
 constexpr TInt kDspRamSize = 0x80000;
 constexpr uint32_t kDspRamProcessOffset = 0x40000;  // DSP word 0 -> byte
 constexpr TInt kAudioFrameUs = 4889;  // 160 samples at 32728 Hz
@@ -24,6 +34,9 @@ constexpr uint32_t kInterruptPipe = 2;
 constexpr uint32_t kRegion0 = 0x50000;  // byte offsets in DSP RAM
 constexpr uint32_t kRegion1 = 0x70000;
 constexpr int64_t kMaxCatchUpFrames = 64;
+// Allow DevSound to finish asynchronous initialization, but keep the game
+// running if a device stops requesting buffers altogether.
+constexpr unsigned kDeviceStallTicks = 5000000 / kAudioFrameUs;
 
 const uint8_t* ReadPhysical(uint32_t paddr, uint32_t size) {
   return gpu::PhysicalPointer(paddr, size);
@@ -170,7 +183,6 @@ class Dsp : public Service {
       pipe_read_[kPipeAudio] = 0;
       on_ = true;
       mixer_lock_.Signal();
-      audio::StartOutput();
       StartTicks();
       Signal(kPipeAudio);
     } else if (state == 1 || state == 3) {  // Shutdown, Sleep
@@ -230,45 +242,111 @@ class Dsp : public Service {
     }
   }
 
-  // Paced by the wall clock, catching up after stalls. Guest threads hold the
-  // kernel lock for long stretches, so frames are mixed under the mixer lock
-  // and the kernel lock is taken once per wakeup to raise the interrupt.
+  // Only one event may be pending while the dispatcher queues for the lock.
+  static TInt InterruptThread(TAny* self) {
+    auto* dsp = static_cast<Dsp*>(self);
+    for (;;) {
+      dsp->interrupt_ready_.Wait();
+      Lock();
+      dsp->pending_.store(false, std::memory_order_release);
+      if (dsp->on_ && dsp->events_[kPipeAudio]) {
+        dsp->Signal(kPipeAudio);
+        ++gInterruptCount;
+      }
+      Unlock();
+    }
+  }
+
+  // Device pacing must not wait for guest kernel work.
   static TInt TickThread(TAny* self) {
     auto* dsp = static_cast<Dsp*>(self);
     TTime start;
     start.UniversalTime();
     int64_t frames = 0;
+    unsigned paced = 0;
     for (;;) {
+      gDspPhase.store(1, std::memory_order_relaxed);
       User::AfterHighRes(kAudioFrameUs);
       TTime now;
       now.UniversalTime();
       const int64_t due = now.MicroSecondsFrom(start).Int64() * audio::kSampleRate /
                           (audio::kFrameSamples * 1000000);
+      const auto assisted = dsp->credit_.exchange(0, std::memory_order_relaxed);
+      if (due > frames) {
+        frames += due - frames < assisted ? due - frames : assisted;
+      }
       if (due - frames > kMaxCatchUpFrames) {
-        frames = due - 1;
+        gSkipped.fetch_add(static_cast<uint32_t>(due - frames - kMaxCatchUpFrames));
+        frames = due - kMaxCatchUpFrames;
       }
       bool mixed = false;
       while (frames < due) {
+        // Rebase on device stalls. Never discard already mixed samples.
+        const bool ahead = audio::OutputAhead();
+        if (ahead && paced < kDeviceStallTicks) {
+          frames = due;
+          ++paced;
+          if (paced == kDeviceStallTicks) {
+            RDebug::Printf("OOT3D dsp device stalled, resuming free run");
+          }
+          break;
+        }
+        if (!ahead) {
+          paced = 0;
+        }
         ++frames;
-        mixed |= dsp->Frame();
+        gDspPhase.store(2, std::memory_order_relaxed);
+        dsp->mixer_lock_.Wait();
+        mixed |= dsp->MixLocked();
+        dsp->mixer_lock_.Signal();
       }
-      if (mixed) {
-        Lock();
-        dsp->Signal(kPipeAudio);
-        Unlock();
+      gDspPhase.store(5, std::memory_order_relaxed);
+      if (mixed && !dsp->pending_.exchange(true, std::memory_order_acq_rel)) {
+        dsp->interrupt_ready_.Signal();
       }
     }
   }
 
-  bool Frame() {
-    mixer_lock_.Wait();
+  // Bound priority inversion to one tick. Never take the guest kernel lock.
+  static void Refill(void* context, uint32_t needed) {
+    auto* dsp = static_cast<Dsp*>(context);
+    const TInt err = dsp->mixer_lock_.Wait(kAudioFrameUs);
+    if (err == KErrTimedOut) {
+      ++gRefillTimeouts;
+      return;
+    }
+    if (err != KErrNone) {
+      Fatal("DSP refill lock", err);
+    }
+    constexpr uint32_t n = audio::kFrameSamples;
+    // The producer may have published a block while we waited.
+    const uint32_t available = audio::OutputFill();
+    const uint32_t requested = needed > available ? (needed - available + n - 1) / n : 0;
+    uint32_t mixed = 0;
+    while (mixed < requested && mixed < 64 && dsp->MixLocked()) {
+      ++mixed;
+    }
+    dsp->credit_.fetch_add(mixed, std::memory_order_relaxed);
+    gRefills.fetch_add(mixed, std::memory_order_relaxed);
+    dsp->mixer_lock_.Signal();
+    if (mixed && !dsp->pending_.exchange(true, std::memory_order_acq_rel)) {
+      dsp->interrupt_ready_.Signal();
+    }
+  }
+
+  bool MixLocked() {
     const bool on = on_;
     if (on) {
       uint8_t* ram = ram_.Base();
+      gDspPhase.store(3, std::memory_order_relaxed);
+      auto counter = [ram](uint32_t region) {
+        return *reinterpret_cast<const uint16_t*>(ram + region + audio::kRegionFrameCounter);
+      };
+      gRegionPair.store((uint32_t{counter(kRegion0)} << 16) | counter(kRegion1),
+                        std::memory_order_relaxed);
       core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
-    }
-    mixer_lock_.Signal();
-    if (on) {
+      ++gMixCount;
+      gDspPhase.store(4, std::memory_order_relaxed);
       audio::PushOutput(frame_, audio::kFrameSamples);
     }
     return on;
@@ -279,16 +357,31 @@ class Dsp : public Service {
       return;
     }
     ticking_ = true;
-    _LIT(KName, "dsp-frame");
+    audio::SetRefill(Refill, this);
+    if (interrupt_ready_.CreateLocal(0) != KErrNone) {
+      Fatal("DSP interrupt semaphore", 0);
+    }
+    _LIT(KInterrupt, "dsp-irq");
     RThread thread;
-    if (thread.Create(KName, TickThread, 0x2000, nullptr, this) != KErrNone) {
-      Fatal("DSP frame thread", 0);
+    if (thread.Create(KInterrupt, InterruptThread, 0x2000, nullptr, this) != KErrNone) {
+      Fatal("DSP interrupt thread", 0);
     }
     thread.SetPriority(EPriorityMore);
     thread.Resume();
     thread.Close();
+    _LIT(KName, "dsp-frame");
+    if (thread.Create(KName, TickThread, 0x2000, nullptr, this) != KErrNone) {
+      Fatal("DSP frame thread", 0);
+    }
+    // Let the mixer finish its short critical section before the next device request.
+    thread.SetPriority(EPriorityMuchMore);
+    thread.Resume();
+    thread.Close();
   }
 
+  RSemaphore interrupt_ready_;
+  std::atomic<uint32_t> credit_{0};
+  std::atomic<bool> pending_{false};
   RChunk ram_;
   RMutex mixer_lock_;  // core_, on_ and DSP RAM resets; taken inside the kernel lock
   audio::Core core_;
@@ -303,6 +396,12 @@ class Dsp : public Service {
 };
 
 }  // namespace
+
+void DumpDspProgress() {
+  RDebug::Printf("OOT3D dsp mixes=%u interrupts=%u regions=0x%08x phase=%u skipped=%u refills=%u timeouts=%u",
+                 gMixCount.load(), gInterruptCount.load(), gRegionPair.load(), gDspPhase.load(),
+                 gSkipped.load(), gRefills.load(), gRefillTimeouts.load());
+}
 
 Service* NewDspService() { return new Dsp; }
 

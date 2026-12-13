@@ -1,4 +1,4 @@
-#include "input.h"
+#include "controls.h"
 
 namespace oot3d::input {
 
@@ -44,9 +44,8 @@ constexpr Mapping kMap[] = {
     {kUpArrow, 0, kStickUp},       {kDownArrow, 0, kStickDown},
 };
 
-constexpr std::int16_t kCircleMax = 0x9A;
-
 std::uint32_t gButtons = 0;
+std::uint32_t gPad = 0;  // 12 buttons and two biased 10-bit axes
 std::uint32_t gStick = 0;
 std::uint32_t gTouch = 0;  // bit 31 down, x in bits 0-15, y in 16-30
 
@@ -85,6 +84,18 @@ void Touch(bool down, int x, int y) {
   __atomic_store_n(&gTouch, value, __ATOMIC_SEQ_CST);
 }
 
+void SetPad(Pad pad) {
+  const auto word = pad.buttons |
+                    (static_cast<std::uint32_t>(pad.x + 512) << 12) |
+                    (static_cast<std::uint32_t>(pad.y + 512) << 22);
+  __atomic_store_n(&gPad, word, __ATOMIC_RELEASE);
+}
+
+void ReleaseKeys() {
+  __atomic_store_n(&gButtons, 0u, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&gStick, 0u, __ATOMIC_SEQ_CST);
+}
+
 State Snapshot() {
   State s;
   s.buttons = __atomic_load_n(&gButtons, __ATOMIC_SEQ_CST);
@@ -94,6 +105,12 @@ State Snapshot() {
   if (s.circle_x && s.circle_y) {  // keep diagonals on the rim
     s.circle_x = static_cast<std::int16_t>(s.circle_x * 181 / 256);
     s.circle_y = static_cast<std::int16_t>(s.circle_y * 181 / 256);
+  }
+  const auto pad = __atomic_load_n(&gPad, __ATOMIC_ACQUIRE);
+  s.buttons |= pad & 0xfff;
+  if (pad && !stick) {
+    s.circle_x = static_cast<int>((pad >> 12) & 1023) - 512;
+    s.circle_y = static_cast<int>(pad >> 22) - 512;
   }
   const std::uint32_t touch = __atomic_load_n(&gTouch, __ATOMIC_SEQ_CST);
   s.touch = touch >> 31;

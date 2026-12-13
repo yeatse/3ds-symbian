@@ -6,7 +6,7 @@ rejects it as `#version 100` ES, or when it uses a construct the target
 driver or the spec forbids. Exit status is the number of failing files.
 
 Usage:
-    validate_shaders.py FILE_OR_DIR...
+    validate_shaders.py [--log EMULATOR_LOG]... FILE_OR_DIR...
 """
 
 import argparse
@@ -28,6 +28,7 @@ FORBIDDEN = [
 ]
 FRAGMENT_DEFAULT = re.compile(r"^\s*precision\s+mediump\s+float\s*;", re.M)
 HIGHP_FLOAT = re.compile(r"^\s*precision\s+highp\s+float\s*;", re.M)
+PROGRAM = re.compile(r"OOT3D gpu program (\d+): key ([\da-fA-F]{16})\b")
 
 
 def lint(path: Path, source: str) -> list[str]:
@@ -59,7 +60,9 @@ def compile_es100(validator: str, path: Path, source: str) -> list[str]:
     if result.returncode == 0:
         return []
     output = (result.stdout + result.stderr).replace(str(staged), str(path))
-    return [line for line in output.splitlines() if line.strip()]
+    return [line for line in output.splitlines() if line.strip()] or [
+        f"{path}: validator exited with status {result.returncode}"
+    ]
 
 
 def shaders(arguments: list[Path]) -> list[Path]:
@@ -75,15 +78,50 @@ def shaders(arguments: list[Path]) -> list[Path]:
     return found
 
 
+def check_coverage(logs: list[Path], files: list[Path]) -> list[str]:
+    """Check one complete program sequence per log against paired dumps."""
+    problems = []
+    expected = set()
+    for log in logs:
+        records = PROGRAM.findall(log.read_text(errors="replace"))
+        if not records or any(
+            int(number) != i for i, (number, _) in enumerate(records)
+        ):
+            problems.append(f"{log}: missing or non-contiguous program log")
+        expected.update(key.lower() for _, key in records)
+    sources = {}
+    for path in files:
+        name = path.name.lower()
+        if name in sources and path.read_bytes() != sources[name].read_bytes():
+            problems.append(f"{path}: source differs from {sources[name]}")
+        sources[name] = path
+    for key in sorted(expected):
+        for stage in ("vert", "frag"):
+            if f"{key}.{stage}" not in sources:
+                problems.append(f"missing dump for {key}.{stage}")
+    if not problems:
+        print(f"{len(expected)} logged programs have both stages")
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("paths", type=Path, nargs="+")
+    parser.add_argument("--log", type=Path, action="append", default=[])
     args = parser.parse_args(argv)
     validator = shutil.which("glslangValidator")
     if validator is None:
         raise SystemExit("glslangValidator is not installed")
     failures = 0
     files = shaders(args.paths)
+    if not files:
+        print("no shaders found", file=sys.stderr)
+        return 1
+    if args.log:
+        problems = check_coverage(args.log, files)
+        if problems:
+            print("\n".join(problems), file=sys.stderr)
+            return 1
     for path in files:
         source = path.read_text()
         problems = lint(path, source) + compile_es100(validator, path, source)

@@ -8,6 +8,7 @@
       "toolchainFile": "${sourceDir}/.symbian/sdk.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "SYMBIAN_TARGET_FPU": "vfpv2",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     }

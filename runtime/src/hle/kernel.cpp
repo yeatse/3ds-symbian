@@ -1,5 +1,6 @@
 #include "hle/kernel.h"
 
+#include "hle/wait_refs.h"
 #include "runtime.h"
 
 namespace oot3d {
@@ -11,7 +12,6 @@ constexpr uint32_t kHandleBase = 0x1000;
 constexpr TInt kMaxThreads = 32;
 
 RMutex gLock;
-RCondVar gWake;
 KObject* gHandles[kMaxHandles];
 KThread* gThreads[kMaxThreads];  // indexed by slot
 
@@ -25,11 +25,11 @@ void KObject::Release() {
 
 void KEvent::Signal() {
   signaled_ = true;
-  WakeAll();
+  WakeReady();
 }
 
 void InitKernel() {
-  if (gLock.CreateLocal() != KErrNone || gWake.CreateLocal() != KErrNone) {
+  if (gLock.CreateLocal() != KErrNone) {
     Fatal("kernel lock", 0);
   }
 }
@@ -38,11 +38,43 @@ void Lock() { gLock.Wait(); }
 
 void Unlock() { gLock.Signal(); }
 
-void WakeAll() { gWake.Broadcast(); }
+void WakeReady() {
+  for (auto* t : gThreads) {
+    if (!t || !t->waiting || t->notified) continue;
+    const bool ready = t->arbiter_address
+                           ? t->arbiter_woken
+                           : ReadyIndex(t, t->wait_objects, t->wait_all) >= 0;
+    if (ready) {
+      t->notified = true;
+      t->wake.Signal();
+    }
+  }
+}
+
+static void Block(TInt timeout) {
+  KThread* t = CurrentThread();
+  t->waiting = true;
+  Unlock();
+  TInt err = KErrNone;
+  if (timeout < 0) {
+    t->wake.Wait();
+  } else {
+    err = t->wake.Wait(timeout);
+  }
+  Lock();
+  t->waiting = false;
+  if (err == KErrTimedOut && t->notified) {
+    // A signal arrived between timeout and reacquiring the lock.
+    const TInt drain = t->wake.Poll();
+    if (drain) Fatal("wake drain", drain);
+  }
+  if (err && err != KErrTimedOut) Fatal("thread wait", err);
+  t->notified = false;
+}
 
 bool Sleep(int64_t* remaining_ns) {
   if (*remaining_ns < 0) {
-    gWake.Wait(gLock);
+    Block(-1);
     return true;
   }
   if (*remaining_ns == 0) {
@@ -52,7 +84,7 @@ bool Sleep(int64_t* remaining_ns) {
   start.UniversalTime();
   const int64_t us = (*remaining_ns + 999) / 1000;
   const TInt timeout = us > KMaxTInt ? KMaxTInt : static_cast<TInt>(us);
-  gWake.TimedWait(gLock, timeout);
+  Block(timeout);
   TTime now;
   now.UniversalTime();
   const int64_t spent = now.MicroSecondsFrom(start).Int64() * 1000;
@@ -103,6 +135,8 @@ KThread* CurrentThread() {
 void RegisterThread(KThread* thread) {
   for (TInt i = 0; i < kMaxThreads; ++i) {
     if (!gThreads[i]) {
+      const TInt err = thread->wake.CreateLocal(0);
+      if (err) Fatal("create thread wake", err);
       gThreads[i] = thread;
       thread->AddRef();
       return;

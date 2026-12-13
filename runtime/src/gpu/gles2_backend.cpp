@@ -2,17 +2,23 @@
 // GSP commands in order, shows the top screen scaled to the window with the
 // bottom screen as a toggled overlay, and feeds window input to hid:USER.
 
-#include <GLES2/gl2.h>
-#include <e32debug.h>
-#include <e32std.h>
-
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 
+#include <GLES2/gl2.h>
+#include <e32debug.h>
+#include <e32keys.h>
+#include <e32std.h>
+#include <f32file.h>
+
+#include "audio/audio_out.h"
+#include "controls.h"
 #include "gpu/gpu.h"
+#include "gpu/pad_overlay.h"
 #include "gpu/renderer.h"
 #include "host_thread.h"
-#include "input.h"
 #include "runtime.h"
 #include "symbian/api/display/gles_window_context.h"
 #include "symbian/api/display/window_surface.h"
@@ -45,6 +51,125 @@ uint32_t gCount = 0;
 bool gPresent = false;
 ScreenSource gTop;
 ScreenSource gBottom;
+std::atomic<bool> gAborting{false};
+uint32_t gFrames = 0;
+TInt64 gStartUs = 0;
+display::WindowSurface* gWindow = nullptr;
+display::GlesWindowContext* gContext = nullptr;
+
+void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
+  RFile file;
+  if (file.Replace(fs, path, EFileWrite) != KErrNone) {
+    return;
+  }
+  file.Write(TPtrC8(reinterpret_cast<const TUint8*>(data),
+                    static_cast<TInt>(len)));
+  file.Flush();
+  file.Close();
+}
+
+[[noreturn]] void AbortOnGlError(const char* stage, uint32_t error) {
+  gAborting.store(true, std::memory_order_relaxed);
+  const GlFailureInfo info = LastGlFailureInfo();
+  TTime now;
+  now.UniversalTime();
+  const TInt64 uptime_us = gStartUs ? (now.Int64() - gStartUs) : 0;
+  RHeap& heap = User::Heap();
+  TInt heap_largest = 0;
+  const TInt heap_avail = heap.Available(heap_largest);
+  const TInt heap_size = heap.Size();
+  const TInt heap_max = heap.MaxLength();
+
+  RDebug::Printf(
+      "OOT3D FATAL gl %s err=%u (0x%04x) frame=%u draws=%u progs=%u cur=%u "
+      "key=%08x%08x split=%d c=%u cb=%u cn=%u cnt=%u max=%u",
+      stage ? stage : "", static_cast<unsigned>(error),
+      static_cast<unsigned>(error), static_cast<unsigned>(gFrames),
+      static_cast<unsigned>(info.draws), static_cast<unsigned>(info.programs),
+      static_cast<unsigned>(info.program_number),
+      static_cast<unsigned>(info.program_key >> 32),
+      static_cast<unsigned>(info.program_key), info.split_skin ? 1 : 0,
+      static_cast<unsigned>(info.c_count), static_cast<unsigned>(info.cb_count),
+      static_cast<unsigned>(info.cn_count), static_cast<unsigned>(info.count),
+      static_cast<unsigned>(info.max_index));
+
+  char report[2048];
+  int n = std::snprintf(
+      report, sizeof(report),
+      "OOT3D GL_ERROR stage=%s err=%u (0x%04x)\n"
+      "uptime_us=%lld frames=%u draws=%u programs=%u targets=%u\n"
+      "program=%u key=%08x%08x split=%d path=%u skin=0x%x in=0x%x out=0x%x\n"
+      "vs_bytes=%u fs_bytes=%u vs_dyn_reads=%u uniforms c=%u cb=%u cn=%u\n"
+      "draw indexed=%d expanded_gs=%d topo=%u count=%u max_index=%u\n"
+      "target=%ux%u color_fmt=%u depth_fmt=%u\n"
+      "heap size=%d max=%d avail=%d largest=%d\n",
+      stage ? stage : "", static_cast<unsigned>(error),
+      static_cast<unsigned>(error), static_cast<long long>(uptime_us),
+      static_cast<unsigned>(gFrames), static_cast<unsigned>(info.draws),
+      static_cast<unsigned>(info.programs), static_cast<unsigned>(info.targets),
+      static_cast<unsigned>(info.program_number),
+      static_cast<unsigned>(info.program_key >> 32),
+      static_cast<unsigned>(info.program_key), info.split_skin ? 1 : 0,
+      static_cast<unsigned>(info.vs_path),
+      static_cast<unsigned>(info.skin_bits),
+      static_cast<unsigned>(info.input_mask),
+      static_cast<unsigned>(info.output_mask),
+      static_cast<unsigned>(info.vs_bytes),
+      static_cast<unsigned>(info.fs_bytes),
+      static_cast<unsigned>(info.vs_dyn_reads),
+      static_cast<unsigned>(info.c_count), static_cast<unsigned>(info.cb_count),
+      static_cast<unsigned>(info.cn_count), info.indexed ? 1 : 0,
+      info.expanded_gs ? 1 : 0, static_cast<unsigned>(info.topology),
+      static_cast<unsigned>(info.count), static_cast<unsigned>(info.max_index),
+      static_cast<unsigned>(info.target_w),
+      static_cast<unsigned>(info.target_h),
+      static_cast<unsigned>(info.target_color_fmt),
+      static_cast<unsigned>(info.target_depth_fmt),
+      static_cast<int>(heap_size), static_cast<int>(heap_max),
+      static_cast<int>(heap_avail), static_cast<int>(heap_largest));
+  if (n < 0) {
+    n = 0;
+  }
+  int len = n < static_cast<int>(sizeof(report))
+                ? n
+                : static_cast<int>(sizeof(report)) - 1;
+  if (info.info_log && info.info_log[0] &&
+      len < static_cast<int>(sizeof(report)) - 1) {
+    const int extra =
+        std::snprintf(report + len, sizeof(report) - static_cast<size_t>(len),
+                      "info_log=%s\n", info.info_log);
+    if (extra > 0) {
+      len += (len + extra < static_cast<int>(sizeof(report)))
+                 ? extra
+                 : static_cast<int>(sizeof(report)) - 1 - len;
+    }
+  }
+
+  RFs fs;
+  if (fs.Connect() == KErrNone) {
+    _LIT(KFatalPath, "E:\\oot3d\\fatal.txt");
+    WriteTextFile(fs, KFatalPath, report, static_cast<size_t>(len));
+    if (info.vs_source) {
+      _LIT(KFailVert, "E:\\oot3d\\fail_gl.vert");
+      WriteTextFile(fs, KFailVert, info.vs_source, std::strlen(info.vs_source));
+    }
+    if (info.fs_source) {
+      _LIT(KFailFrag, "E:\\oot3d\\fail_gl.frag");
+      WriteTextFile(fs, KFailFrag, info.fs_source, std::strlen(info.fs_source));
+    }
+    fs.Close();
+  }
+
+  if (gContext) {
+    gContext->Close();
+  }
+  if (gWindow) {
+    gWindow->Close();
+  }
+  RProcess().Kill(KErrGeneral);
+  for (;;) {
+  }
+}
 
 void Check(const absl::Status& status, const char* what) {
   if (!status.ok()) {
@@ -52,6 +177,13 @@ void Check(const absl::Status& status, const char* what) {
                    static_cast<int>(status.message().size()),
                    status.message().data());
     Fatal(what, static_cast<uint32_t>(status.code()));
+  }
+}
+
+// GL_OUT_OF_MEMORY leaves the context state undefined. Never submit another frame.
+void CheckFrame(const char* stage) {
+  if (const GLenum error = glGetError()) {
+    AbortOnGlError(stage, error);
   }
 }
 
@@ -211,12 +343,11 @@ class Presenter {
     }
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
-    textures_[0] = NewTexture(kTopColumns);
-    textures_[1] = NewTexture(kBottomColumns);
+    pad_.Init(pixels_);
   }
 
-  void Draw(const Layout& layout, const ScreenSource& top, const ScreenSource& bottom,
-            bool show_bottom) {
+  void Draw(const Layout& layout, const ScreenSource& top,
+            const ScreenSource& bottom, const input::Controls& controls) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -235,12 +366,15 @@ class Presenter {
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     DrawScreen(layout, layout.top, top, 0, kTopColumns);
-    if (show_bottom) {
+    if (controls.Bottom()) {
       DrawScreen(layout, layout.bottom, bottom, 1, kBottomColumns);
     }
+    glViewport(0, 0, layout.window_w, layout.window_h);
+    pad_.Draw(controls, layout.sideways);
   }
 
  private:
+  PadOverlay pad_;
   static GLuint NewTexture(uint32_t columns) {
     GLuint texture;
     glGenTextures(1, &texture);
@@ -262,7 +396,10 @@ class Presenter {
     GLuint texture = textures_[slot];
     bool flipped = true;
     if (!DisplayAlias(source.addr, &texture, &flipped)) {
-      Upload(source, texture, columns);
+      if (!Upload(source, textures_[slot], columns, slot == 0)) {
+        return;
+      }
+      texture = textures_[slot];
     }
     layout.Viewport(rect);
     // Window corners to texel (u: along a column, bottom to top; v: column
@@ -288,12 +425,22 @@ class Presenter {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   }
 
-  void Upload(const ScreenSource& source, GLuint texture, uint32_t columns) {
+  bool Upload(const ScreenSource& source, GLuint& texture, uint32_t columns,
+              bool top) {
     const uint32_t bpp = BytesPerPixel(source.format);
     if (source.stride < kColumn * bpp) {
       Fatal("framebuffer stride too small", source.stride);
     }
-    const uint8_t* src = GuestPointer(source.addr, source.stride * columns);
+    const uint32_t length = source.stride * columns;
+    const uint8_t* src = GuestPointer(source.addr, length);
+    if (!texture) {
+      // The top viewport is already clear. The bottom overlays live content.
+      if (top && source.format == kRgb8 && source.stride == kColumn * 3 &&
+          src[0] == 0 && std::memcmp(src, src + 1, length - 1) == 0) {
+        return false;
+      }
+      texture = NewTexture(columns);
+    }
     for (uint32_t col = 0; col < columns; ++col) {
       const uint8_t* s = src + col * source.stride;
       uint16_t* d = pixels_ + col * kColumn;
@@ -304,6 +451,7 @@ class Presenter {
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kColumn, columns, GL_RGB,
                     GL_UNSIGNED_SHORT_5_6_5, pixels_);
+    return true;
   }
 
   static uint16_t ToRgb565(uint32_t format, const uint8_t* p) {
@@ -360,14 +508,21 @@ bool TakePresent(ScreenSource* top, ScreenSource* bottom) {
 }
 
 TInt GpuThread(TAny*) {
+  TTime start;
+  start.UniversalTime();
+  gStartUs = start.Int64();
   auto window = display::WindowSurface::CreateUnique(
-      "OoT3D", display::WindowSurfaceOptions{.prefer_landscape = true});
+      "OoT3D", display::WindowSurfaceOptions{.multi_touch = true,
+                                             .prefer_landscape = true});
   Check(window.status(), "create window");
   auto context = display::GlesWindowContext::CreateUnique(window->get(), 2);
   Check(context.status(), "create GLES2 context");
+  gWindow = window->get();
+  gContext = context->get();
   Check((*context)->MakeCurrent(), "make context current");
   Check((*context)->SetSwapInterval(0), "set swap interval");
   InitRenderer();
+  SetGlAbortHandler(AbortOnGlError);
   auto presenter = new Presenter;
   presenter->Init();
   auto size = (*context)->SurfaceSize();
@@ -375,19 +530,27 @@ TInt GpuThread(TAny*) {
   RDebug::Printf("OOT3D gpu window %dx%d", size->width, size->height);
   Layout layout;
   layout.Update(size->width, size->height);
-  bool show_bottom = false;
-  bool touching = false;
+  input::Controls controls;
+  presenter->Draw(layout, {}, {}, controls);
+  Check((*context)->Swap(), "startup swap");
+  CheckFrame("startup draw");
   gReady.Signal();
   uint32_t command[8];
   for (;;) {
     gWork.Wait(kPollUs);
-    while (PopCommand(command)) {
+    // Poll window events even when the guest keeps submitting commands.
+    unsigned batch = 0;
+    while (batch < 8 && PopCommand(command)) {
+      ++batch;
       Execute(command);
     }
     ScreenSource top, bottom;
-    if (TakePresent(&top, &bottom)) {
-      presenter->Draw(layout, top, bottom, show_bottom);
+    if (batch < 8 && TakePresent(&top, &bottom)) {
+      CheckFrame("game draw");
+      presenter->Draw(layout, top, bottom, controls);
       Check((*context)->Swap(), "swap");
+      ++gFrames;
+      CheckFrame("present draw");
       EndFrame();
     }
     for (;;) {
@@ -401,9 +564,14 @@ TInt GpuThread(TAny*) {
         case display::WindowInputKind::kKeyDown:
         case display::WindowInputKind::kKeyUp: {
           const bool down = in.kind == display::WindowInputKind::kKeyDown;
-          if (in.scan_code == kOverlayKey) {
+          if (in.scan_code == EStdKeyIncVolume ||
+              in.scan_code == EStdKeyDecVolume) {
+            if (down) {
+              audio::VolumeKey(in.scan_code == EStdKeyIncVolume ? 1 : -1);
+            }
+          } else if (in.scan_code == kOverlayKey) {
             if (down && in.repeats == 0) {
-              show_bottom = !show_bottom;
+              controls.Toggle();
             }
           } else {
             input::Key(in.scan_code, down);
@@ -411,28 +579,43 @@ TInt GpuThread(TAny*) {
           break;
         }
         case display::WindowInputKind::kPointerDown:
-        case display::WindowInputKind::kPointerMove: {
-          if (in.pointer != 0) {
-            break;
-          }
-          int x, y;
-          if (in.kind == display::WindowInputKind::kPointerDown) {
-            touching = show_bottom && layout.ToBottom(in.x, in.y, &x, &y);
-          } else if (touching && !layout.ToBottom(in.x, in.y, &x, &y)) {
-            break;  // keep the last position while the finger strays outside
-          }
-          if (touching) {
-            input::Touch(true, x, y);
-          }
+        case display::WindowInputKind::kPointerMove:
+        case display::WindowInputKind::kPointerUp: {
+          const int x = layout.sideways ? in.y : in.x;
+          const int y = layout.sideways ? layout.view_h - 1 - in.x : in.y;
+          const auto action = in.kind == display::WindowInputKind::kPointerDown
+                                  ? input::Action::Down
+                              : in.kind == display::WindowInputKind::kPointerUp
+                                  ? input::Action::Up
+                                  : input::Action::Move;
+          int bx = 0, by = 0;
+          const bool on_lcd = layout.ToBottom(in.x, in.y, &bx, &by);
+          controls.Pointer(action, in.pointer, x * 640 / layout.view_w,
+                           y * 360 / layout.view_h, on_lcd, bx, by);
           break;
         }
-        case display::WindowInputKind::kPointerUp:
-          if (in.pointer == 0 && touching) {
-            touching = false;
-            input::Touch(false, 0, 0);
+        case display::WindowInputKind::kCloseRequested:
+          RDebug::Printf("OOT3D window close requested");
+          gAborting.store(true, std::memory_order_relaxed);
+          if (gContext) {
+            gContext->Close();
           }
+          if (gWindow) {
+            gWindow->Close();
+          }
+          RProcess().Kill(KErrNone);
+          return KErrNone;
+        case display::WindowInputKind::kFocusGained:
+          audio::VolumeFocus(true);
+          break;
+        case display::WindowInputKind::kFocusLost:
+          audio::VolumeFocus(false);
+          controls.Cancel();
+          input::ReleaseKeys();
           break;
         case display::WindowInputKind::kDisplayChanged:
+          controls.Cancel();
+          input::ReleaseKeys();
           Check((*context)->RefreshSurface(), "refresh surface");
           size = (*context)->SurfaceSize();
           Check(size.status(), "surface size");
@@ -456,10 +639,16 @@ void Start() {
     Fatal("GPU queue", 0);
   }
   StartHostThread(_L("gpu"), GpuThread, nullptr, 0x10000);
+}
+
+void WaitReady() {
   gReady.Wait();
 }
 
 void Submit(const uint32_t* command) {
+  if (gAborting.load(std::memory_order_relaxed)) {
+    return;
+  }
   gQueueLock.Wait();
   if (gCount == kQueueSlots) {
     Fatal("GPU queue full", command[0]);
@@ -472,6 +661,9 @@ void Submit(const uint32_t* command) {
 }
 
 void Present(const ScreenSource& top, const ScreenSource& bottom) {
+  if (gAborting.load(std::memory_order_relaxed)) {
+    return;
+  }
   gQueueLock.Wait();
   gTop = top;
   gBottom = bottom;

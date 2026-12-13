@@ -1,0 +1,10 @@
+{
+  "preferences": {
+    "name": "ootcheck",
+    "uid3": 3849239048,
+    "architecture": "armv6",
+    "timer_tasks": true,
+    "ide": "none",
+    "port": 24690
+  }
+}

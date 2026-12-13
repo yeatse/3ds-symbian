@@ -1,6 +1,5 @@
 // fs:USER. Archive 3 (SelfNCCH) serves E:\oot3d\romfs.bin, the RomFS image
-// from IVFC level 3 on. Archive 4 (SaveData) is the directory E:\oot3d\save;
-// while it does not exist the archive reads as not formatted.
+// from IVFC level 3 on. SaveData lives under the process private path on drive E.
 
 #include <e32debug.h>
 #include <f32file.h>
@@ -33,7 +32,7 @@ constexpr uint32_t kResultFileAlreadyExists = 0xC82044B4;
 constexpr uint32_t kResultDirectoryAlreadyExists = 0xC82044B9;
 
 _LIT(KRomFsPath, "E:\\oot3d\\romfs.bin");
-_LIT(KSaveRoot, "E:\\oot3d\\save\\");
+TFileName gSaveRoot;
 
 RFs gFs;
 RFile gRomFs;
@@ -114,14 +113,38 @@ class RomFsFile : public Service {
 RomFsFile gRomFsFile;
 
 bool SaveFormatted() {
+  const TPtrC dir = gSaveRoot.Left(gSaveRoot.Length() - 1);
   TEntry entry;
-  const TPtrC dir = KSaveRoot().Left(KSaveRoot().Length() - 1);
-  return gFs.Entry(dir, entry) == KErrNone && entry.IsDir();
+  const TInt error = gFs.Entry(dir, entry);
+  if (error == KErrNotFound || error == KErrPathNotFound) {
+    return false;
+  }
+  if (error != KErrNone || !entry.IsDir()) {
+    RDebug::Print(_L("OOT3D fs invalid SaveData directory %S"), &dir);
+    Fatal("inspect SaveData directory", error ? error : KErrBadName);
+  }
+  return true;
 }
 
-// Maps an archive path ("/a/b") to E:\oot3d\save\a\b.
+void PrepareSaveRoot() {
+  TFileName path;
+  TInt error = gFs.PrivatePath(path);
+  if (error != KErrNone) {
+    Fatal("resolve private SaveData path", error);
+  }
+  error = gFs.CreatePrivatePath(EDriveE);
+  if (error != KErrNone && error != KErrAlreadyExists) {
+    Fatal("create private SaveData path", error);
+  }
+  gSaveRoot = _L("E:");
+  gSaveRoot.Append(path);
+  gSaveRoot.Append(_L("save\\"));
+  RDebug::Print(_L("OOT3D fs SaveData root %S"), &gSaveRoot);
+}
+
+// Resolve guest paths relative to the private archive.
 void SavePath(uint32_t type, uint32_t size, uint32_t address, TFileName& out) {
-  out = KSaveRoot;
+  out = gSaveRoot;
   const uint32_t unit = type == kPathAscii ? 1 : 2;
   if ((type != kPathAscii && type != kPathUtf16) || size < unit ||
       size / unit > static_cast<uint32_t>(out.MaxLength() - out.Length())) {
@@ -138,7 +161,7 @@ void SavePath(uint32_t type, uint32_t size, uint32_t address, TFileName& out) {
       Fatal("SaveData path escapes the archive", c);
     }
     if (c == '/') {
-      if (out.Length() == KSaveRoot().Length()) {
+      if (out.Length() == gSaveRoot.Length()) {
         continue;  // leading slash
       }
       c = '\\';
@@ -314,8 +337,8 @@ class FsUser : public Service {
         if (SaveFormatted()) {
           Fatal("formatting an existing SaveData directory", 0);
         }
-        if (const TInt error = gFs.MkDirAll(KSaveRoot); error != KErrNone) {
-          Fatal("cannot create E:\\oot3d\\save", error);
+        if (const TInt error = gFs.MkDirAll(gSaveRoot); error != KErrNone) {
+          Fatal("cannot create private SaveData", error);
         }
         RDebug::Printf("OOT3D fs SaveData formatted");
         cmd[0] = Header(cmd[0] >> 16, 1, 0);
@@ -433,6 +456,7 @@ class FsUser : public Service {
 
 Service* NewFsService() {
   OpenRomFs();
+  PrepareSaveRoot();
   return new FsUser;
 }
 

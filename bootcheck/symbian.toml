@@ -1,0 +1,20 @@
+[project]
+name = "ootcheck"
+kind = "e32-import"
+cmake_preset = "symbian-pic"
+uid3 = 0xe56eba08
+
+[package]
+uid = 0xe56eba08
+name = "ootcheck"
+vendor = "Local development"
+executable_name = "ootcheck.exe"
+version = [0, 8, 0]
+
+[application]
+caption = "ootcheck"
+short_caption = "ootcheck"
+icon = "icon.svg"
+
+# Add translations as [application.localizations.fr], with caption and
+# short_caption. The SDK compiles the menu resources; no RSS files are needed.

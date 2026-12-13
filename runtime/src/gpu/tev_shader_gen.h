@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 
+#include "gpu/lighting.h"
+
 namespace oot3d::gpu {
 
 // The register state a fragment shader depends on; constants that change per
@@ -14,9 +16,9 @@ struct FragmentKey {
   std::uint32_t alpha_func;     // 1 (always) when the test is off
   std::uint32_t texture_config;  // TEXUNIT_CONFIG bits 0-2 and 13
   std::uint32_t tex0_type;       // TEXUNIT0_PARAM bits 28-30
-  std::uint32_t lighting;        // LIGHTING_ENABLE0 bit 0
+  LightingKey lights;
   std::uint32_t border;          // bit 2u: unit u clamps s to border, 2u + 1: t
-  std::uint32_t fog;             // 1: fog on, 3: fog on with flipped depth
+  std::uint32_t fog;             // mode, density source and depth flip
 
   bool operator==(const FragmentKey& other) const;
 };

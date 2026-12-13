@@ -283,10 +283,12 @@ TInt LoadPatches(RFs& fs, PatchEntry** entries, TInt* count) {
 TInt ApplyRelocations(RFile& file, TInt count, const PatchEntry* patches,
                       TInt patch_count) {
   Reader reader(file);
-  RelocEntry batch[256];
+  // Keep the larger read buffer off the main thread stack.
+  constexpr TInt kBatch = 4096;
+  static RelocEntry batch[kBatch];
   TInt patch = 0;
   for (TInt done = 0; done < count;) {
-    const TInt n = count - done < 256 ? count - done : 256;
+    const TInt n = count - done < kBatch ? count - done : kBatch;
     const TInt err = reader.Read(batch, n * sizeof(RelocEntry));
     if (err != KErrNone) {
       return err;

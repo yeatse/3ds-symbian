@@ -1,79 +1,60 @@
 #include "audio/audio_out.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <span>
+
 #include <e32base.h>
 #include <e32debug.h>
 #include <f32file.h>
+#include <guest_pcm16.h>
+#include <guest_volume_keys.h>
 #include <mmf/common/mmffourcc.h>
 #include <mmf/server/sounddevice.h>
 
-#include <atomic>
-#include <span>
-
-#include <guest_pcm16.h>
-
 #include "audio/dsp_core.h"
+#include "audio/output_ring.h"
+#include "audio/volume.h"
 #include "runtime.h"
 
 namespace oot3d::audio {
 
 namespace {
 
-constexpr std::uint32_t kRingFrames = 1u << 15;  // 1 s at the DSP rate
-constexpr std::uint32_t kRingMask = kRingFrames - 1;
-// The DSP clock and the device clock drift apart; the resampler steers the
-// ring towards one device buffer plus this margin, changing the step by at
-// most 0.5%.
-constexpr std::uint32_t kFillMargin = 4096;
+Volume gVolume;
 
-class Ring {
- public:
-  void Push(const std::int16_t (*frames)[2], std::size_t count) {
-    const std::uint32_t head = head_.load(std::memory_order_relaxed);
-    const std::uint32_t tail = tail_.load(std::memory_order_acquire);
-    if (head - tail + count > kRingFrames) {
-      ++overruns_;
-      return;
-    }
-    for (std::size_t i = 0; i < count; ++i) {
-      samples_[(head + i) & kRingMask][0] = frames[i][0];
-      samples_[(head + i) & kRingMask][1] = frames[i][1];
-    }
-    head_.store(head + static_cast<std::uint32_t>(count), std::memory_order_release);
-  }
+std::uint32_t Milliseconds() {
+  TTime now;
+  now.UniversalTime();
+  return static_cast<std::uint32_t>(now.Int64() / 1000);
+}
 
-  std::uint32_t Fill() const {
-    return head_.load(std::memory_order_acquire) - tail_.load(std::memory_order_relaxed);
-  }
-
-  const std::int16_t* At(std::uint32_t offset) const {
-    return samples_[(tail_.load(std::memory_order_relaxed) + offset) & kRingMask];
-  }
-
-  void Drop(std::uint32_t count) { tail_.fetch_add(count, std::memory_order_release); }
-
-  std::uint32_t Overruns() const { return overruns_; }
-
- private:
-  std::int16_t samples_[kRingFrames][2] = {};
-  std::atomic<std::uint32_t> head_{0};
-  std::atomic<std::uint32_t> tail_{0};
-  std::uint32_t overruns_ = 0;
-};
+Refill gRefill = nullptr;
+void* gRefillContext = nullptr;
 
 class Player final : public MDevSoundObserver {
  public:
   static TInt Run(TAny* self) {
+    auto* player = static_cast<Player*>(self);
     CTrapCleanup* cleanup = CTrapCleanup::New();
     if (!cleanup) {
       RDebug::Printf("OOT3D audio output: no cleanup stack, audio off");
+      player->running_.store(false, std::memory_order_relaxed);
       return KErrNoMemory;
     }
-    TRAPD(err, static_cast<Player*>(self)->RunL());
+    TRAPD(err, player->RunL());
+    player->running_.store(false, std::memory_order_relaxed);
     if (err != KErrNone) {
       RDebug::Printf("OOT3D audio output stopped: %d, audio off", err);
     }
     delete cleanup;
     return err;
+  }
+
+  std::uint32_t Fill() const { return ring_.Fill(); }
+
+  bool Ahead() const {
+    return running_.load(std::memory_order_relaxed) && ring_.Ahead();
   }
 
   void Push(const std::int16_t (*frames)[2], std::size_t count) {
@@ -83,6 +64,33 @@ class Player final : public MDevSoundObserver {
   }
 
  private:
+  static void RemoteKey(void* context, int direction) {
+    if (gVolume.Change(direction, Volume::Remote, Milliseconds())) {
+      static_cast<Player*>(context)->ApplyVolume();
+    }
+  }
+
+  void ApplyVolume() {
+    const int level = gVolume.Level();
+    if (maximum_ <= 0 || applied_ == level) {
+      return;
+    }
+    const int value = Volume::DeviceLevel(level, maximum_);
+    device_->SetVolume(value);
+    applied_ = level;
+    RDebug::Printf("OOT3D game volume request=%d actual=%d max=%d", value,
+                   device_->Volume(), maximum_);
+  }
+
+  TInt StartPlayback() {
+    // SDK StartPcm16 resets DevSound to maximum on every start.
+    applied_ = -1;
+    ApplyVolume();
+    TRAPD(err, device_->PlayInitL());
+    applied_ = -1;  // Reapply before submitting the first buffer.
+    return err;
+  }
+
   void RunL() {
     CActiveScheduler* scheduler = new (ELeave) CActiveScheduler;
     CleanupStack::PushL(scheduler);
@@ -90,7 +98,16 @@ class Player final : public MDevSoundObserver {
     device_ = CMMFDevSound::NewL();
     CleanupStack::PushL(device_);
     device_->InitializeL(*this, TFourCC(KMMFFourCCCodePCM16), EMMFStatePlaying);
+    CBase* listener = nullptr;
+    TRAPD(key_error, listener = symbian::OpenVolumeKeysL(RemoteKey, this));
+    RDebug::Printf("OOT3D RemCon volume listener status=%d", key_error);
+    if (listener) {
+      CleanupStack::PushL(listener);
+    }
     CActiveScheduler::Start();
+    if (listener) {
+      CleanupStack::PopAndDestroy(listener);
+    }
     CleanupStack::PopAndDestroy(device_);
     device_ = nullptr;
     CActiveScheduler::Install(nullptr);
@@ -114,64 +131,70 @@ class Player final : public MDevSoundObserver {
       Fail("configure", err);
       return;
     }
-    device_->SetVolume(device_->MaxVolume());
+    maximum_ = device_->MaxVolume();
+    if (maximum_ <= 0) {
+      Fail("volume range", KErrNotSupported);
+      return;
+    }
     step_ = static_cast<double>(kSampleRate) / format_.rate;
     RDebug::Printf("OOT3D audio output %d Hz, %d channels", format_.rate, format_.channels);
-    running_.store(true, std::memory_order_relaxed);
-    err = symbian::StartPcm16(device_);
+    err = StartPlayback();
     if (err != KErrNone) {
       Fail("start", err);
     }
   }
 
   void BufferToBeFilled(CMMFBuffer* buffer) override {
+    ApplyVolume();
     std::span<std::int16_t> out = symbian::RequestPcm16Samples(buffer, format_.channels);
     const std::size_t frames = out.size() / format_.channels;
     const std::uint32_t fill = ring_.Fill();
-    const double target = frames * step_ + kFillMargin;
     if (!buffers_) {
       RDebug::Printf("OOT3D audio output buffer %u frames", static_cast<unsigned>(frames));
     }
-    double steer = (fill - target) / target * 0.005;
-    steer = steer > 0.005 ? 0.005 : (steer < -0.005 ? -0.005 : steer);
-    const double step = step_ * (1.0 + steer);
-    std::size_t written = 0;
-    for (; written < frames; ++written) {
-      // Linear interpolation between ring frames 0 and 1, then advance.
-      if (ring_.Fill() < 2) {
-        ++underruns_;
-        break;
-      }
-      const std::int16_t* a = ring_.At(0);
-      const std::int16_t* b = ring_.At(1);
-      std::int16_t mixed[2];
-      for (int c = 0; c < 2; ++c) {
-        mixed[c] = static_cast<std::int16_t>(a[c] + (b[c] - a[c]) * phase_);
-      }
-      if (format_.channels == 2) {
-        out[2 * written] = mixed[0];
-        out[2 * written + 1] = mixed[1];
-      } else {
-        out[written] = static_cast<std::int16_t>((mixed[0] + mixed[1]) >> 1);
-      }
-      phase_ += step;
-      const std::uint32_t advance = static_cast<std::uint32_t>(phase_);
-      phase_ -= advance;
-      ring_.Drop(advance);
+    const auto missing = ring_.Missing(frames, step_);
+    if (missing && gRefill) {
+      gRefill(gRefillContext, Ring::RefillTarget(frames, step_));
     }
-    for (std::size_t i = written * format_.channels; i < out.size(); ++i) {
-      out[i] = 0;
+    ring_.Render(out, format_.channels, step_);
+    // Compare adjacent samples at buffer joins with the same channel inside.
+    if (frames >= 2) {
+      for (int c = 0; c < format_.channels; ++c) {
+        const int first = out[c];
+        const int second = out[format_.channels + c];
+        const int last = out[(frames - 1) * format_.channels + c];
+        if (have_tail_) {
+          joins_ += std::abs(first - tail_[c]);
+          inside_ += std::abs(second - first);
+          ++pairs_;
+        }
+        tail_[c] = last;
+        if (first != 0 || last != 0) {
+          ++active_channels_;
+        }
+      }
+      have_tail_ = true;
     }
-    if (++buffers_ % 1024 == 0) {
-      RDebug::Printf("OOT3D audio output buffers=%u underruns=%u overruns=%u fill=%u",
-                     buffers_, underruns_, ring_.Overruns(), fill);
+    if (++buffers_ % 1024 == 0 || (buffers_ <= 1024 && buffers_ % 64 == 0)) {
+      RDebug::Printf(
+          "OOT3D audio output buffers=%u underruns=%u overruns=%u fill=%u "
+          "priming=%u",
+          buffers_, ring_.Underruns(), ring_.Overruns(), fill, ring_.Priming());
+      if (pairs_) {
+        RDebug::Printf(
+            "OOT3D pcm pairs=%u active_edges=%u mean_delta_join=%u inside=%u",
+            pairs_, active_channels_, joins_ / pairs_, inside_ / pairs_);
+      }
+      pairs_ = joins_ = inside_ = active_channels_ = 0;
     }
     symbian::SubmitPcm16(device_, buffer, out.size());
   }
 
   void PlayError(TInt err) override {
-    if (err == KErrUnderflow && symbian::StartPcm16(device_) == KErrNone) {
-      return;
+    RDebug::Printf("OOT3D audio PlayError %d", err);
+    if (err == KErrUnderflow) {
+      err = StartPlayback();
+      if (err == KErrNone) return;
     }
     Fail("play", err);
   }
@@ -182,14 +205,19 @@ class Player final : public MDevSoundObserver {
   void ConvertError(TInt) override {}
   void DeviceMessage(TUid, const TDesC8&) override {}
 
+  int maximum_ = 0, applied_ = -1;
   CMMFDevSound* device_ = nullptr;
   symbian::Pcm16Format format_;
-  std::atomic<bool> running_{false};
+  std::atomic<bool> running_{true};
   Ring ring_;
   double step_ = 1.0;
-  double phase_ = 0.0;
   std::uint32_t buffers_ = 0;
-  std::uint32_t underruns_ = 0;
+  bool have_tail_ = false;
+  int tail_[2] = {};
+  std::uint32_t pairs_ = 0;
+  std::uint32_t joins_ = 0;
+  std::uint32_t inside_ = 0;
+  std::uint32_t active_channels_ = 0;
 };
 
 Player* gPlayer = nullptr;
@@ -243,22 +271,49 @@ Dump* gDump = nullptr;
 
 }  // namespace
 
-void StartOutput() {
-  if (gPlayer) {
-    return;
-  }
-  gPlayer = new Player;
+void VolumeKey(int direction) {
+  gVolume.Change(direction, Volume::Window, Milliseconds());
+}
+
+void VolumeFocus(bool focused) {
+  gVolume.Focus(focused);
+}
+
+int VolumeIndicator() {
+  return gVolume.Indicator(Milliseconds());
+}
+
+static void StartOutput() {
+  auto* player = new Player;
   _LIT(KName, "dsp-out");
   RThread thread;
   // The thread shares this heap: the ring lives in it.
-  const TInt err = thread.Create(KName, Player::Run, 0x4000, nullptr, gPlayer);
+  const TInt err = thread.Create(KName, Player::Run, 0x4000, nullptr, player);
   if (err != KErrNone) {
+    delete player;
     RDebug::Printf("OOT3D audio output thread: %d, audio off", err);
     return;
   }
+  gPlayer = player;
   thread.SetPriority(EPriorityMore);
   thread.Resume();
   thread.Close();
+}
+
+bool OutputAhead() {
+  return gPlayer && gPlayer->Ahead();
+}
+
+std::uint32_t OutputFill() {
+  return gPlayer->Fill();
+}
+
+void SetRefill(Refill refill, void* context) {
+  // The dump owns a file server session local to the tick thread.
+  if (!gDump) {
+    gRefill = refill;
+    gRefillContext = context;
+  }
 }
 
 void EnableDump(int seconds) { gDump = new Dump(seconds); }
@@ -266,6 +321,17 @@ void EnableDump(int seconds) { gDump = new Dump(seconds); }
 void PushOutput(const std::int16_t (*frames)[2], std::size_t count) {
   if (gDump) {
     gDump->Write(frames, count);
+  }
+  // The DSP runs through a long silent boot before the first sound.
+  static bool attempted = false;
+  if (!attempted) {
+    for (std::size_t i = 0; i < count; ++i) {
+      if (frames[i][0] || frames[i][1]) {
+        attempted = true;
+        StartOutput();
+        break;
+      }
+    }
   }
   if (gPlayer) {
     gPlayer->Push(frames, count);

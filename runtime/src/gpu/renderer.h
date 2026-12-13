@@ -32,6 +32,42 @@ bool DisplayAlias(std::uint32_t addr, GLuint* texture, bool* flipped);
 // per frame.
 void EndFrame();
 
+using GlAbortFn = void (*)(const char* stage, std::uint32_t error);
+void SetGlAbortHandler(GlAbortFn handler);
+
+struct GlFailureInfo {
+  std::uint32_t draws = 0;
+  std::uint32_t programs = 0;
+  std::uint32_t targets = 0;
+  std::uint32_t program_number = 0;
+  std::uint64_t program_key = 0;
+  std::uint32_t vs_bytes = 0;
+  std::uint32_t fs_bytes = 0;
+  std::uint32_t vs_dyn_reads = 0;
+  std::uint32_t skin_bits = 0;
+  std::uint32_t vs_path = 0;
+  std::uint32_t input_mask = 0;
+  std::uint32_t output_mask = 0;
+  std::uint32_t c_count = 0;
+  std::uint32_t cb_count = 0;
+  std::uint32_t cn_count = 0;
+  bool split_skin = false;
+  bool indexed = false;
+  bool expanded_gs = false;
+  std::uint32_t topology = 0;
+  std::uint32_t count = 0;
+  std::uint32_t max_index = 0;
+  std::uint32_t target_w = 0;
+  std::uint32_t target_h = 0;
+  std::uint32_t target_color_fmt = 0;
+  std::uint32_t target_depth_fmt = 0;
+  const char* vs_source = nullptr;
+  const char* fs_source = nullptr;
+  const char* info_log = nullptr;
+};
+
+GlFailureInfo LastGlFailureInfo();
+
 // Decodes a PICA texture into a GL texture bound to `unit`.
 void BindTexture(std::uint32_t unit, const std::uint32_t* regs);
 

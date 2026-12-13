@@ -1,7 +1,10 @@
 #include "audio/dsp_core.h"
 
-#include <cmath>
 #include <cstring>
+
+#include <cmath>
+
+#include "audio/interpolate.h"
 
 namespace oot3d::audio {
 
@@ -216,7 +219,7 @@ class Source {
       sync_count_ = config.sync_count;
     }
     if (dirty & kRateDirty) {
-      rate_ = config.rate_multiplier;
+      rate_ = ToFixed(config.rate_multiplier, kFractionBits, UINT32_MAX);
     }
     if (dirty & kAdpcmCoefficientsDirty) {
       std::memcpy(coefficients_, coefficients, sizeof(coefficients_));
@@ -246,7 +249,14 @@ class Source {
     if (dirty & kInterpolationDirty) {
       interpolation_ = config.interpolation_mode;
       if (interpolation_ == kPolyphase) {
-        unsupported_("audio polyphase interpolation drawn as linear", config.polyphase_table);
+        bank_ = config.polyphase_table;
+        if (bank_ > 2) {
+          unsupported_("audio polyphase using default bank", bank_);
+          bank_ = 2;
+        }
+      } else if (interpolation_ > kNone) {
+        unsupported_("audio unknown interpolation mode", interpolation_);
+        interpolation_ = kLinear;
       }
     }
     if (dirty & (kFormatDirty | kEmbeddedDirty)) {
@@ -458,6 +468,7 @@ class Source {
   }
 
   void ClearHistory() {
+    std::memset(past_, 0, sizeof(past_));
     std::memset(x0_, 0, sizeof(x0_));
     std::memset(x1_, 0, sizeof(x1_));
     fraction_ = 0;
@@ -466,7 +477,7 @@ class Source {
 
   void GenerateFrame() {
     std::memset(frame_, 0, sizeof(frame_));
-    if (!(rate_ > 0.0f)) {
+    if (!rate_) {
       return;  // a zero rate holds the position
     }
     if (!primed_) {
@@ -477,13 +488,20 @@ class Source {
     }
     for (size_t s = 0; s < kFrameSamples; ++s) {
       for (int c = 0; c < 2; ++c) {
-        frame_[s][c] = interpolation_ == kNone
-                           ? x0_[c]
-                           : static_cast<int16_t>(x0_[c] + (x1_[c] - x0_[c]) * fraction_);
+        if (interpolation_ == kPolyphase) {
+          frame_[s][c] = Polyphase(past_[1][c], past_[0][c], x0_[c], x1_[c],
+                                   fraction_, bank_);
+        } else {
+          frame_[s][c] = interpolation_ == kNone
+                             ? x0_[c]
+                             : Interpolate(x0_[c], x1_[c], fraction_);
+        }
       }
-      fraction_ += rate_;
-      while (fraction_ >= 1.0f) {
-        fraction_ -= 1.0f;
+      const auto next = std::uint64_t{fraction_} + rate_;
+      fraction_ = static_cast<uint32_t>(next) & (kUnit - 1);
+      for (auto steps = next >> kFractionBits; steps; --steps) {
+        std::memcpy(past_[1], past_[0], sizeof(x0_));
+        std::memcpy(past_[0], x0_, sizeof(x0_));
         x0_[0] = x1_[0];
         x0_[1] = x1_[1];
         if (!Next(x1_)) {
@@ -546,8 +564,9 @@ class Source {
 
   bool enabled_ = false;
   uint16_t sync_count_ = 0;
-  float rate_ = 1.0f;
+  uint32_t rate_ = kUnit;
   uint8_t interpolation_ = kPolyphase;
+  uint8_t bank_ = 2;
   uint32_t format_ = kPcm8;
   bool stereo_ = false;
   bool surround_front_ = false;
@@ -573,8 +592,9 @@ class Source {
   uint32_t position_ = 0;  // next input sample of the current buffer
   int16_t adpcm_[2] = {};  // decoder history y[n-1], y[n-2]
 
+  int16_t past_[2][2] = {};
   int16_t x0_[2] = {}, x1_[2] = {};
-  float fraction_ = 0;
+  uint32_t fraction_ = 0;
   bool primed_ = false;
   int16_t frame_[kFrameSamples][2] = {};
 
@@ -583,13 +603,136 @@ class Source {
   uint16_t last_id_ = 0;
 };
 
+// Q7 coefficients and delays in DSP frames. Storage belongs to the core,
+// never to the small stack or heap of the DevSound callback thread.
+class Effects {
+ public:
+  void Reset() { delay_.enable = reverb_.enable = 0; }
+
+  bool Active() const { return delay_.enable || reverb_.enable; }
+
+  void Configure(const DelayConfig& cfg, Unsupported unsupported) {
+    if (cfg.enable && !Valid(cfg.frame_count, kDelayFrames)) {
+      unsupported("audio delay frame count", cfg.frame_count);
+      delay_.enable = 0;
+      return;
+    }
+    if (cfg.enable &&
+        (!delay_.enable || cfg.frame_count != delay_.frame_count)) {
+      delay_line_.Reset();
+      delay_filter_[0] = delay_filter_[1] = 0;
+    }
+    delay_ = cfg;
+  }
+
+  void Configure(const ReverbConfig& cfg, Unsupported unsupported) {
+    if (cfg.enable) {
+      for (uint16_t n : cfg.frame_counts) {
+        if (!Valid(n, kReverbFrames)) {
+          unsupported("audio reverb frame count", n);
+          reverb_.enable = 0;
+          return;
+        }
+      }
+      if (!reverb_.enable || std::memcmp(cfg.frame_counts, reverb_.frame_counts,
+                                         sizeof(cfg.frame_counts))) {
+        for (auto& line : lines_) {
+          line.Reset();
+        }
+        reverb_filter_[0] = reverb_filter_[1] = 0;
+      }
+    }
+    reverb_ = cfg;
+  }
+
+  void Process(Quad& buffer) {
+    if (delay_.enable) {
+      auto& frame = delay_line_.Next(delay_.frame_count);
+      for (size_t i = 0; i < kFrameSamples; ++i) {
+        for (int c = 0; c < 2; ++c) {
+          const int16_t echo = frame[i][c];
+          const int16_t input = Saturate16(buffer[i][c]);
+          const int16_t feedback = Saturate16(input + Gain(echo, delay_.g));
+          frame[i][c] = Filter(feedback, delay_filter_[c], delay_.a, delay_.b);
+          buffer[i][c] = echo;
+        }
+      }
+    }
+    if (reverb_.enable) {
+      const auto& v = reverb_;
+      auto& early = lines_[0].Next(v.frame_counts[0]);
+      auto& late = lines_[1].Next(v.frame_counts[1]);
+      auto& comb0 = lines_[2].Next(v.frame_counts[2]);
+      auto& comb1 = lines_[3].Next(v.frame_counts[3]);
+      auto& ap = lines_[4].Next(v.frame_counts[4]);
+      for (size_t i = 0; i < kFrameSamples; ++i) {
+        for (int c = 0; c < 2; ++c) {
+          const int16_t input =
+              Filter(Saturate16(buffer[i][c]), reverb_filter_[c], v.a, v.b);
+          const int16_t reflection = early[i][c];
+          const int16_t feed = late[i][c];
+          early[i][c] = late[i][c] = input;
+          const int16_t sum = (comb0[i][c] + comb1[i][c]) / 2;
+          comb0[i][c] = Saturate16(feed + Gain(comb0[i][c], v.comb_coef[0]));
+          comb1[i][c] = Saturate16(feed + Gain(comb1[i][c], v.comb_coef[1]));
+          const int16_t diffuse =
+              Saturate16(ap[i][c] - Gain(sum, v.all_pass_coef));
+          ap[i][c] = Saturate16(sum + Gain(diffuse, v.all_pass_coef));
+          buffer[i][c] = Gain(reflection, v.early_g) + Gain(diffuse, v.fused_g);
+        }
+      }
+    }
+  }
+
+ private:
+  static constexpr unsigned kDelayFrames = 128, kReverbFrames = 32;
+
+  static bool Valid(unsigned count, unsigned limit) {
+    return count > 0 && count <= limit;
+  }
+
+  template <unsigned N>
+  struct Line {
+    StereoFrame frames[N];
+    unsigned pos;
+
+    void Reset() {
+      std::memset(frames, 0, sizeof(frames));
+      pos = 0;
+    }
+
+    StereoFrame& Next(unsigned count) {
+      auto& frame = frames[pos];
+      if (++pos == count) {
+        pos = 0;
+      }
+      return frame;
+    }
+  };
+
+  static int32_t Gain(int16_t x, int16_t g) { return (x * g) / 128; }
+
+  static int16_t Filter(int16_t x, int16_t& y, int16_t a, int16_t b) {
+    y = !a && !b ? x : Saturate16(Gain(x, a) + Gain(y, b));
+    return y;
+  }
+
+  DelayConfig delay_ = {};
+  ReverbConfig reverb_ = {};
+  Line<kDelayFrames> delay_line_;
+  Line<kReverbFrames> lines_[5];
+  int16_t delay_filter_[2], reverb_filter_[2];
+};
+
 class Mixer {
  public:
-  explicit Mixer(Unsupported unsupported) : unsupported_(unsupported) {}
+  Mixer(Unsupported unsupported, Effects* effects)
+      : unsupported_(unsupported), effects_(effects) {}
 
   void Reset() {
-    const Unsupported unsupported = unsupported_;
-    *this = Mixer(unsupported);
+    effects_[0].Reset();
+    effects_[1].Reset();
+    *this = Mixer(unsupported_, effects_);
   }
 
   void Tick(DspConfig& config, uint8_t* aux_samples, Quad* mixes, StereoFrame out) {
@@ -601,7 +744,9 @@ class Mixer {
   }
 
  private:
-  bool Active(int bus) const { return aux_enable_[bus] || effects_[bus]; }
+  bool Active(int bus) const {
+    return aux_enable_[bus] || effects_[bus].Active();
+  }
 
   // The aux bus input goes to the application through the intermediate mix
   // samples; with aux_bus_enable it returns, processed, one frame later.
@@ -624,6 +769,7 @@ class Mixer {
         return;
       }
     }
+    effects_[bus].Process(buffer);
     if (aux_volume_[bus]) {
       for (auto& sample : buffer) {
         for (auto& v : sample) {
@@ -687,7 +833,7 @@ class Mixer {
   int16_t Sample(int32_t v) const {
     const int64_t scaled = (int64_t{v} * master_volume_) >> 15;
     const int32_t wrapped = static_cast<int32_t>(static_cast<uint32_t>(scaled) << 8) >> 8;
-    return Saturate16(wrapped);
+    return soft_clip_ ? SoftClip(wrapped) : Saturate16(wrapped);
   }
 
   void ParseConfig(DspConfig& config) {
@@ -703,10 +849,10 @@ class Mixer {
         aux_enable_[bus] = config.aux_bus_enable[bus] != 0;
       }
       if (dirty & (1u << (10 + bus))) {
-        Effect(bus, 0, config.delay[bus].enable != 0, "audio delay effect not rendered");
+        effects_[bus].Configure(config.delay[bus], unsupported_);
       }
       if (dirty & (1u << (12 + bus))) {
-        Effect(bus, 1, config.reverb[bus].enable != 0, "audio reverb effect not rendered");
+        effects_[bus].Configure(config.reverb[bus], unsupported_);
       }
       if (dirty & (1u << (24 + bus))) {
         aux_volume_[bus] = static_cast<uint16_t>(ToFixed(config.aux_return_volume[bus], 15, 0xFFFF));
@@ -721,8 +867,11 @@ class Mixer {
         unsupported_("audio surround output mixed as stereo", output_format_);
       }
     }
-    if (dirty & (1u << 27) && config.clipping_mode) {
-      unsupported_("audio soft clipping drawn as saturation", config.clipping_mode);
+    if (dirty & (1u << 27)) {
+      soft_clip_ = config.clipping_mode == 1;
+      if (config.clipping_mode > 1) {
+        unsupported_("audio clipping mode", config.clipping_mode);
+      }
     }
     if (dirty & (1u << 31)) {
       rear_ratio_ = config.rear_ratio == 0x8000 ? 0x8000 : static_cast<int16_t>(config.rear_ratio);
@@ -730,21 +879,13 @@ class Mixer {
     config.dirty = 0;
   }
 
-  // Effects are not rendered; an enabled one still makes its bus audible.
-  void Effect(int bus, int kind, bool enable, const char* what) {
-    const uint8_t bit = static_cast<uint8_t>(1u << kind);
-    effects_[bus] = enable ? effects_[bus] | bit : effects_[bus] & ~bit;
-    if (enable) {
-      unsupported_(what, static_cast<uint32_t>(bus));
-    }
-  }
-
   Unsupported unsupported_;
   uint16_t master_volume_ = 0;
   uint16_t aux_volume_[2] = {};
   bool aux_enable_[2] = {};
   bool aux_front_bypass_[2] = {};
-  uint8_t effects_[2] = {};
+  Effects* effects_;
+  bool soft_clip_ = false;
   uint16_t output_format_ = 1;
   int32_t rear_ratio_ = 0;
   Quad aux_[2] = {};
@@ -767,13 +908,15 @@ int ReadRegionIndex(const uint8_t* region0, const uint8_t* region1) {
 }  // namespace
 
 struct Core::Impl {
-  Impl(PhysicalReader read, Unsupported unsupported) : mixer(unsupported) {
+  Impl(PhysicalReader read, Unsupported unsupported)
+      : mixer(unsupported, effects) {
     for (Source& s : sources) {
       s.Bind(read, unsupported);
     }
   }
 
   Source sources[kSources];
+  Effects effects[2];
   Mixer mixer;
   Quad mixes[3];
 };

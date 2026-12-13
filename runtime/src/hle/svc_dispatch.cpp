@@ -6,10 +6,14 @@
 #include "hle/svc_dispatch.h"
 
 #include <e32debug.h>
+#include <f32file.h>
+
+#include <cstdio>
 
 #include "hle/ipc.h"
 #include "hle/kernel.h"
 #include "hle/memory.h"
+#include "hle/wait_refs.h"
 #include "patch_format.h"
 #include "runtime.h"
 #include "stack_tls.h"
@@ -70,7 +74,7 @@ void ExitCurrentThread() {
   KThread* thread = CurrentThread();
   thread->exited_ = true;
   RDebug::Printf("OOT3D thread %u exits", thread->id);
-  WakeAll();
+  WakeReady();
   Unlock();
   User::Exit(KErrNone);
 }
@@ -133,34 +137,27 @@ void WaitSynchronizationN(SvcFrame& f) {
       return;
     }
   }
+  const auto targets = std::span(objects, static_cast<unsigned>(count));
+  const WaitRefs<KObject> refs(targets);
   for (;;) {
-    TInt ready = -1;
-    if (wait_all) {
-      bool all = count > 0;
-      for (TInt i = 0; i < count && all; ++i) {
-        all = !objects[i]->ShouldWait(self);
-      }
-      if (all) {
-        for (TInt i = 0; i < count; ++i) {
-          objects[i]->Acquire(self);
-        }
-        ready = 0;
-      }
-    } else {
-      for (TInt i = 0; i < count; ++i) {
-        if (!objects[i]->ShouldWait(self)) {
-          objects[i]->Acquire(self);
-          ready = i;
-          break;
-        }
-      }
-    }
+    const TInt ready = ReadyIndex(self, targets, wait_all);
     if (ready >= 0) {
+      if (wait_all) {
+        for (auto* object : targets) object->Acquire(self);
+      } else {
+        objects[ready]->Acquire(self);
+      }
       f.r[0] = kResultSuccess;
       f.r[1] = static_cast<uint32_t>(ready);
       return;
     }
-    if (!Sleep(&remaining)) {
+    self->wait_handle = count ? handles[0] : 0;
+    self->wait_objects = targets;
+    self->wait_all = wait_all;
+    const bool woke = Sleep(&remaining);
+    self->wait_objects = {};
+    self->wait_handle = 0;
+    if (!woke) {
       f.r[0] = kResultTimeout;
       f.r[1] = 0xFFFFFFFF;
       return;
@@ -198,7 +195,7 @@ void ArbitrateAddress(SvcFrame& f) {
       best->arbiter_woken = true;
       --left;
     }
-    WakeAll();
+    WakeReady();
     return;
   }
   if (type > 4) {
@@ -443,6 +440,12 @@ void DumpThreads() {
         "r3=0x%x lr=0x%08x (orig 0x%08x)",
         t->id, t->priority, t->last_svc, t->last_args[0], t->last_args[1],
         t->last_args[2], t->last_args[3], t->last_lr, HostToOrig(t->last_lr));
+    if (t->arbiter_address) {
+      const auto* word = reinterpret_cast<const volatile int32_t*>(t->arbiter_address);
+      RDebug::Printf("OOT3D   arbiter value=%d woken=%d", *word, t->arbiter_woken);
+    } else if (t->wait_handle) {
+      RDebug::Printf("OOT3D   waiting first handle=0x%x", t->wait_handle);
+    }
     // Stack words that look like return addresses into the image.
     const auto* stack = reinterpret_cast<const uint32_t*>(t->last_sp);
     TBuf8<160> chain;
@@ -462,6 +465,25 @@ void Fatal(const char* what, uint32_t detail) {
   RDebug::Printf("OOT3D FATAL %s detail=0x%08x", what, detail);
   if (gCurrentFrame) {
     Dump(*gCurrentFrame);
+  }
+  RFs fs;
+  if (fs.Connect() == KErrNone) {
+    RFile file;
+    _LIT(KFatalPath, "E:\\oot3d\\fatal.txt");
+    if (file.Replace(fs, KFatalPath, EFileWrite) == KErrNone) {
+      char buf[160];
+      const int n = std::snprintf(buf, sizeof(buf),
+                                  "OOT3D FATAL %s detail=0x%08x\n",
+                                  what ? what : "", detail);
+      if (n > 0) {
+        const int len = n < static_cast<int>(sizeof(buf))
+                            ? n
+                            : static_cast<int>(sizeof(buf)) - 1;
+        file.Write(TPtrC8(reinterpret_cast<const TUint8*>(buf), len));
+      }
+      file.Close();
+    }
+    fs.Close();
   }
   _LIT(KCategory, "OOT3D");
   RProcess().Panic(KCategory, 1);

@@ -9,6 +9,8 @@
 
 namespace oot3d {
 
+void DumpDspProgress();
+
 inline constexpr uint32_t kResultNotFound = 0xD8E06406;
 
 inline constexpr uint32_t Header(uint32_t id, uint32_t normal,
