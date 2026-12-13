@@ -4,6 +4,7 @@
 #include <e32debug.h>
 #include <f32file.h>
 
+#include "gpu/perf_stats.h"
 #include "hle/ipc.h"
 #include "runtime.h"
 
@@ -85,7 +86,10 @@ class RomFsFile : public Service {
         }
         TInt error = KErrNone;
         TInt got = 0;
+        bool cache_hit = false;
+        uint32_t io_us = 0;
         if (size > 0) {
+          const bool perf = gpu::PerfEnabled();
           // The file server is slow next to everything else; other threads
           // keep running meanwhile. gRomFs is never closed.
           Unlock();
@@ -102,7 +106,15 @@ class RomFsFile : public Service {
                   avail > kRomCacheSize ? kRomCacheSize
                                         : static_cast<uint32_t>(avail);
               TPtr8 cache_ptr(gRomCache, to_read);
+              TTime t0;
+              if (perf) t0.UniversalTime();
               error = gRomFs.Read(static_cast<TInt>(base), cache_ptr, to_read);
+              if (perf) {
+                TTime t1;
+                t1.UniversalTime();
+                const TInt64 dt = t1.MicroSecondsFrom(t0).Int64();
+                io_us = dt > 0 ? static_cast<uint32_t>(dt) : 0u;
+              }
               got = cache_ptr.Length();
               if (error == KErrNone && static_cast<uint32_t>(got) == to_read) {
                 gRomCacheOffset = base;
@@ -114,6 +126,8 @@ class RomFsFile : public Service {
                   error = KErrEof;
                 }
               }
+            } else {
+              cache_hit = true;
             }
             if (error == KErrNone && gRomCacheOffset >= 0) {
               Mem::Copy(buffer, gRomCache + (offset - gRomCacheOffset), size);
@@ -121,10 +135,21 @@ class RomFsFile : public Service {
             }
           } else {
             TPtr8 target(buffer, size);
+            TTime t0;
+            if (perf) t0.UniversalTime();
             error = gRomFs.Read(static_cast<TInt>(offset), target, size);
+            if (perf) {
+              TTime t1;
+              t1.UniversalTime();
+              const TInt64 dt = t1.MicroSecondsFrom(t0).Int64();
+              io_us = dt > 0 ? static_cast<uint32_t>(dt) : 0u;
+            }
             got = target.Length();
           }
           gRomCacheLock.Signal();
+          if (perf) {
+            gpu::PerfRecordFsRead(size, cache_hit, io_us);
+          }
           Lock();
         }
         if (error != KErrNone || static_cast<uint32_t>(got) != size) {

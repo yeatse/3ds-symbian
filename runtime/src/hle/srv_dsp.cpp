@@ -9,6 +9,7 @@
 #include "audio/audio_out.h"
 #include "audio/dsp_core.h"
 #include "gpu/gpu.h"
+#include "gpu/perf_stats.h"
 #include "hle/ipc.h"
 #include "runtime.h"
 #include "stack_tls.h"
@@ -264,9 +265,16 @@ class Dsp : public Service {
     start.UniversalTime();
     int64_t frames = 0;
     unsigned paced = 0;
+    uint64_t ticks = 0;
     for (;;) {
       gDspPhase.store(1, std::memory_order_relaxed);
       User::AfterHighRes(kAudioFrameUs);
+      if (gpu::PerfDetailed() && (++ticks % 100u) == 0u) {
+        TTimeIntervalMicroSeconds cpu;
+        if (RThread().GetCpuTime(cpu) == KErrNone && cpu.Int64() >= 0) {
+          gpu::PerfSetDspCpuUs(cpu.Int64());
+        }
+      }
       TTime now;
       now.UniversalTime();
       const int64_t due = now.MicroSecondsFrom(start).Int64() * audio::kSampleRate /
@@ -344,7 +352,16 @@ class Dsp : public Service {
       };
       gRegionPair.store((uint32_t{counter(kRegion0)} << 16) | counter(kRegion1),
                         std::memory_order_relaxed);
-      core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
+      if (gpu::PerfEnabled()) {
+        TTime t0, t1;
+        t0.UniversalTime();
+        core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
+        t1.UniversalTime();
+        const int64_t us = t1.MicroSecondsFrom(t0).Int64();
+        gpu::PerfRecordDspMix(us > 0 ? static_cast<uint32_t>(us) : 0u);
+      } else {
+        core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
+      }
       ++gMixCount;
       gDspPhase.store(4, std::memory_order_relaxed);
       audio::PushOutput(frame_, audio::kFrameSamples);

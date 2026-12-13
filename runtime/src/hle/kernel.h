@@ -130,6 +130,7 @@ class KThread : public KObject {
   RSemaphore wake;
   bool waiting = false;
   bool notified = false;
+  bool has_host_handle = false;
   std::span<KObject*> wait_objects;
   bool wait_all = false;
   bool exited_ = false;
@@ -179,6 +180,10 @@ bool CloseHandle(uint32_t handle);
 KThread* CurrentThread();
 
 void RegisterThread(KThread* thread);
+
+// Cumulative CPU time across all guest threads (us), or -1 if unsupported.
+int64_t GuestCpuTimeUs();
+void AddExitedGuestCpuUs(int64_t cpu_us);
 
 // Every registered thread; entries may be null. Caller holds the lock.
 std::span<KThread* const> AllThreads();

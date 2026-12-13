@@ -12,6 +12,8 @@ struct LoaderConfig {
   TInt dump_shaders = 0;  // write generated GLSL under the game directory
   TInt dump_audio = 0;    // seconds of final mix to write to E:\oot3d\audio.raw
   TInt aa_2x = 0;         // 1 keeps 480x400 2x AA top FBO; 0 renders native 240x400
+  TInt show_fps = 0;      // 0=off, 1=FPS+ms, 2=2-line breakdown HUD
+  TInt perf_log = 0;      // 1=write 1s quantitative CSV to E:\oot3d\perf.csv
 };
 
 TInt ReadConfig(LoaderConfig* config);

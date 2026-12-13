@@ -2,28 +2,37 @@
 
 ## 2026-12-13 接手重点
 
-**请用 `~/Downloads/OoT3D-0.4.16.sisx` 在 Nokia 808 上实测帧率、3D 特效与大场景切换性能**。前版 `0.4.15`（已提交 `50efeb2`）在真机上已可连续游玩一段时间且画面良好，但真机帧数偏低（大场景转换等 3D 效果更明显）且低帧时 CPU 仅 50–60%；`0.4.16`（UID `0xe56eba06`，覆盖安装）按 [D55](decisions.md) 消除稳态 `glGetError()` 同步阻塞、`BindFog` 重复重建、默认原生 `240×400` 上屏与隐藏下屏重绘、引入 `GlStateCache`、紧凑 16/8 位纹理与 LRU 淘汰、减少场景切换着色器编译并加入 RomFS 64 KiB 预读与全量 `-O2`/热路径 `-marm`，同时完整保留 `first_draw_post` + `AbortOnGlError` GL 保护与 D52/D54 顶点代码生成。模拟器 `dynarmic` 已跑通标题、选档、树屋至科奇里森林及下屏即时切换（74 对程序全部通过校验，标题与树屋帧率在纯软件 GL 受限的模拟器上仍从 11.97/11.90 FPS 升至 14.99/17.36 FPS）。M3 已通过，M4 仍待真机测速后安排人耳听感验收与 `dyncom` 三基址陷阱回归；M5 未开始。
+**请用 `~/Downloads/OoT3D-0.4.17.sisx` 在 Nokia 808 上开启 HUD 与 CSV 采样，回传真机 `E:\oot3d\perf.csv`**。前版 `0.4.16` 真机已更流畅且流程完整，但出树屋到门口平台跑动时仍明显偏慢，同时真机 CPU 升至 90%+；`0.4.17`（UID `0xe56eba06`，覆盖安装）按 [D56](decisions.md) 新增私有目录 `config.ini` 控制的屏幕上实时 HUD（`show_fps=1|2`）与每秒 1 行的 53 列性能 CSV（`perf_log=1` → `E:\oot3d\perf.csv`），且未改动 D52/D54 顶点代码生成与 D53 GL 保护。我们在 EKA2L1 完成树屋与户外门口平台定量对照，已初步锁定三处单核 ARM11 CPU 热点（每帧零上传仍扫 `45–47` 张纹理约 `580–795 KB` 的 `FastHash`、每帧 `407–415 KB` 客户端指针顶点上传及 `2.3×–3.9×` 绘制提交、户外客体模拟按帧 +74% + `~212/s` DSP 混音）。拿到 Nokia 808 真机 `perf.csv`（含 EKA2L1 不可用的真实 `guest_cpu_pct` 与实机 `cmd_us` / `swap_us`）即可直接排定 `0.4.18` 优化顺序。M3 已通过，M4 仍待速度优化收尾后做人耳听感验收与 `dyncom` 三基址回归；M5 未开始。
 
 ### 先分清几个版本
 
 | 对象 | 已知状态 |
 | --- | --- |
-| Downloads 中的 `OoT3D-0.4.16.sisx`，UID `0xe56eba06` | 最新完整版（`8144458b…` EXE / `b24da8b4…` SISX，128 MiB 堆）。D55 真机性能与场景切换优化，保留 D52 `SplitSkin`、D54 全路径特化与 D53 GL 保护；默认上屏 1× `240×400`（可在 `E:\oot3d\config.ini` 设 `aa_2x=1` 对比 `480×400`）。模拟器 `dynarmic` 已跑通开场至科奇里森林及下屏切换（74 程序零错误）。待 808 实测。 |
-| Downloads 中的 `OoT3D-0.4.15.sisx`（旧版） | 808 实测可连续游玩一段时间且画面良好、无 `1285`/卡死，但低帧（尤以大场景切换/3D 为甚）时 CPU 仅 50–60%；已被 `0.4.16` 取代。 |
+| Downloads 中的 `OoT3D-0.4.17.sisx`，UID `0xe56eba06` | 最新完整版（`535e8aa8…` EXE / `f880cebb…` SISX，128 MiB 堆）。D56 真机 HUD + CSV 定量分析版，支持 `E:\Private\E56EBA06\config.ini` 覆盖（`show_fps=1\|2`、`perf_log=1`）。保留 D55 全部优化与 D52/D54/D53 保护。模拟器 `dynarmic` 已通过 `show_fps=1`/`2`、`perf_log=0`/`1` 及树屋至户外平台实测（74 程序零错误）。待 808 实测采 `perf.csv`。 |
+| Downloads 中的 `OoT3D-0.4.16.sisx`（前版） | 808 实测更流畅且流程完整，树屋内尚可、出门平台跑动仍偏慢且 CPU 达 90%+；已被 `0.4.17` 取代。 |
 | Downloads 中 `OoTCheck40.sisx`，UID `0xe56eba08` | 独立开场探针，真机日志已归档至 `$PHONE/check40/phone.txt`。 |
 | Downloads 中 `GPU-Draw2.sisx`，UID `0xe56eba09` | 独立绘制二分探针（0.6.0），真机日志已归档至 `$PHONE/draw2/phone.txt`。 |
 
 ### 当前证据
 
-- **模拟器 `0.4.16` 实测（至科奇里森林 + 下屏切换）**：共 74 个程序（比 `0.4.15` 减少 4 个、`max_vs_bytes=5658`），`validate_shaders.py` 148/148 与 `glslangValidator -l` 74/74 全部通过；标题/树屋/森林实时帧率 14.99/17.36/15.97 FPS，音频 `underruns=0 overruns=0`，下屏切换即时生效，0 错误。
-- **真机 `0.4.15` 连续游玩反馈**：已能持续游玩一段时间且画面效果良好；真机帧数偏低、大场景转换等 3D 效果尤为明显，低帧时 CPU 占 50–60%。
-- **真机 `0.4.14` 确认 GL 保护有效，并定位剩余 `1285`**：`VideoCore IV HW` 上三骨骼 `SplitSkin` 程序全部通过（1,441 帧、69,973 Draw）；唯一新增触发点为未走特化与 `CleanBody()` 的 `path=1` 刚体程序 59（`9bf3771624460575`，`10546 B`、21 `if`、13 `picaMul`），`AbortOnGlError` 即刻落盘退出后系统正常。见 [D53](decisions.md) 与 [D54](decisions.md)。
+- **模拟器 `0.4.17` 树屋 vs 户外门口平台对照（[D56](decisions.md)）**：
+  - 树屋内稳态（`59` 程序、`33–40` draws/f、`12.6K` verts/f、`123.5 KB/f` 顶点、`21–24` 次 `FastHash` = `507–518 KB/f`、`tex_us=3.87–5.25 ms/f`）→ 走出到门口平台（`74` 程序、`75.1–129.0` draws/f、`30.6K–31.0K` verts/f、`407–415 KB/f` 顶点、**`45–47` 次 `FastHash` = `580–795 KB/f`（`8.82–14.30 MB/s`）**、`tex_us=5.75–7.17 ms/f`、`attr_us` 升 `2.8×–3.3×`）。
+  - macOS `sample` 显示模拟器 `Graphics thread` 58.9%–64.1% 耗时在软件光栅 `GLRendererFloat`（真机无此项），但 `Symbian OS thread` 非等待活跃采样按每帧仍在户外增长 **+74%**、`dsp_cpu_pct` 从 `7.7%–9.4%` 升至 **`16.2%–18.3%`**；全流程 4 次运行 0 条错误。
+- **真机 `0.4.16` 连续游玩反馈**：较 `0.4.15` 明显更流畅，游戏流程正常；树屋内尚可，出树屋在门口平台跑动仍明显慢且 CPU 占 90%+。
+- **真机 `0.4.14` 确认 GL 保护有效，并定位剩余 `1285`**：`VideoCore IV HW` 上三骨骼 `SplitSkin` 程序全部通过（1,441 帧、69,973 Draw）；唯一新增触发点为 `program=59`（`9bf3771624460575`），`AbortOnGlError` 即刻落盘退出后系统正常。见 [D53](decisions.md) 与 [D54](decisions.md)。
 - **真机 `draw2` 与硬件上限**：见 [D51](decisions.md)、[D52](decisions.md) 与 [BCM2763 实测](bcm2763.md)。
 
-### 下一步在 Nokia 808 验证 0.4.16
+### 下一步在 Nokia 808 验证 0.4.17 并回传 `perf.csv`
 
-1. 安装并运行 `~/Downloads/OoT3D-0.4.16.sisx`（覆盖同 UID `0xe56eba06`，数据仍在 `E:\oot3d\`），重点对比正常游玩、大场景切换（进出屋/森林）、3D 特效时的流畅度及左下屏切换开关是否正常；如需对比原 `480×400` 超采样与 `240×400` 清晰度/帧率，可在 `E:\oot3d\config.ini` 临时加一行 `aa_2x=1`。
-2. 如流畅度达标且无异常，继续按 M4 门禁安排人耳听感验收与 `dyncom` 三基址陷阱回归；如仍有未知新程序触发 `AbortOnGlError`，把 `E:\oot3d\fatal.txt` 与 `fail_gl.*` 传回 `~/Downloads/`。
+1. 覆盖安装 `~/Downloads/OoT3D-0.4.17.sisx`（同 UID `0xe56eba06`，不丢存档）。
+2. 在手机 **私有目录** 新建或编辑 `E:\Private\E56EBA06\config.ini`（优先级高于 `E:\oot3d\config.ini`，测完删掉即可恢复零开销）：
+   ```ini
+   show_fps=2
+   perf_log=1
+   ```
+   （只需轻量单行帧率显示时改设 `show_fps=1`；不采集 CSV 时改 `perf_log=0` 或删除该文件）。
+3. 启动游戏进存档 1：在 **树屋里** 站或小步走 **约 10 秒**，再走出门口到 **户外木平台** 跑动 **约 15–20 秒**，然后按右软键或菜单退出（让 `perf.csv` 刷盘并写齐所有指标），把手机上的 `E:\oot3d\perf.csv` 传回电脑 `~/Downloads/`。
+4. 如需对比原 `480×400` 超采样与 `240×400`，可在同一 INI 临时加 `aa_2x=1`；如遇到任何新 `AbortOnGlError`，请一并传回 `E:\oot3d\fatal.txt` 与 `fail_gl.*`。
 
 ### 构建与历史回归
 

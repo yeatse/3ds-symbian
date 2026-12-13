@@ -3,6 +3,7 @@
 #include <e32debug.h>
 #include <f32file.h>
 
+#include "config_parse.h"
 #include "hle/kernel.h"
 #include "hle/memory.h"
 #include "patch_format.h"
@@ -436,13 +437,39 @@ TInt InitSharedPages() {
 
 namespace {
 
-TInt ReadKey(const TDesC8& text, const TDesC8& key, TInt* value) {
-  const TInt at = text.Find(key);
-  if (at < 0) {
+void ApplyConfigKey(const TBuf8<1024>& text, const char* key, TInt* out) {
+  int val = 0;
+  if (ParseIniInt(reinterpret_cast<const char*>(text.Ptr()),
+                  static_cast<std::size_t>(text.Length()), key, &val)) {
+    *out = val;
+  }
+}
+
+TInt ReadConfigFile(RFs& fs, const TDesC& path, LoaderConfig* config,
+                    bool* loaded) {
+  RFile file;
+  TInt err = file.Open(fs, path, EFileRead | EFileShareReadersOnly);
+  if (err == KErrNotFound || err == KErrPathNotFound) {
     return KErrNone;
   }
-  TLex8 lex(text.Mid(at + key.Length()));
-  return lex.Val(*value);
+  if (err != KErrNone) {
+    return err;
+  }
+  TBuf8<1024> text;
+  err = file.Read(text);
+  file.Close();
+  if (err != KErrNone) {
+    return err;
+  }
+  *loaded = true;
+  ApplyConfigKey(text, "dummy_pad_mb", &config->dummy_pad_mb);
+  ApplyConfigKey(text, "trace_svc", &config->trace_svc);
+  ApplyConfigKey(text, "dump_shaders", &config->dump_shaders);
+  ApplyConfigKey(text, "dump_audio", &config->dump_audio);
+  ApplyConfigKey(text, "aa_2x", &config->aa_2x);
+  ApplyConfigKey(text, "show_fps", &config->show_fps);
+  ApplyConfigKey(text, "perf_log", &config->perf_log);
+  return KErrNone;
 }
 
 }  // namespace
@@ -453,39 +480,30 @@ TInt ReadConfig(LoaderConfig* config) {
   if (err != KErrNone) {
     return err;
   }
-  RFile file;
-  err = file.Open(fs, KConfigFile, EFileRead | EFileShareReadersOnly);
-  if (err == KErrNotFound || err == KErrPathNotFound) {
-    fs.Close();
-    return KErrNone;
-  }
-  TBuf8<256> text;
+  bool loaded_global = false;
+  bool loaded_e_priv = false;
+  bool loaded_c_priv = false;
+  err = ReadConfigFile(fs, KConfigFile, config, &loaded_global);
   if (err == KErrNone) {
-    err = file.Read(text);
-    file.Close();
+    TFileName priv;
+    if (fs.PrivatePath(priv) == KErrNone) {
+      TFileName path;
+      path.Copy(_L("E:"));
+      path.Append(priv);
+      path.Append(_L("config.ini"));
+      err = ReadConfigFile(fs, path, config, &loaded_e_priv);
+      if (err == KErrNone) {
+        path.Copy(_L("C:"));
+        path.Append(priv);
+        path.Append(_L("config.ini"));
+        err = ReadConfigFile(fs, path, config, &loaded_c_priv);
+      }
+    }
   }
   fs.Close();
-  if (err != KErrNone) {
-    return err;
-  }
-  _LIT8(KPad, "dummy_pad_mb=");
-  _LIT8(KTrace, "trace_svc=");
-  _LIT8(KDump, "dump_shaders=");
-  _LIT8(KDumpAudio, "dump_audio=");
-  _LIT8(KAa2x, "aa_2x=");
-  err = ReadKey(text, KPad, &config->dummy_pad_mb);
-  if (err == KErrNone) {
-    err = ReadKey(text, KTrace, &config->trace_svc);
-  }
-  if (err == KErrNone) {
-    err = ReadKey(text, KDump, &config->dump_shaders);
-  }
-  if (err == KErrNone) {
-    err = ReadKey(text, KDumpAudio, &config->dump_audio);
-  }
-  if (err == KErrNone) {
-    err = ReadKey(text, KAa2x, &config->aa_2x);
-  }
+  RDebug::Printf("OOT3D config global=%d e_priv=%d c_priv=%d aa_2x=%d show_fps=%d perf_log=%d",
+                 loaded_global, loaded_e_priv, loaded_c_priv, config->aa_2x,
+                 config->show_fps, config->perf_log);
   return err;
 }
 

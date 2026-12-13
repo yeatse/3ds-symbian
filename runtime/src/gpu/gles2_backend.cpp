@@ -17,6 +17,8 @@
 #include "controls.h"
 #include "gpu/gpu.h"
 #include "gpu/pad_overlay.h"
+#include "gpu/perf_hud.h"
+#include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
 #include "host_thread.h"
 #include "runtime.h"
@@ -161,6 +163,7 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
     fs.Close();
   }
 
+  PerfClose();
   if (gContext) {
     gContext->Close();
   }
@@ -189,6 +192,8 @@ void CheckFrame(const char* stage) {
 }
 
 void Execute(const uint32_t* command) {
+  const bool detailed = PerfDetailed();
+  const uint64_t t0 = detailed ? PerfNowUs() : 0;
   switch (command[0] & 0xFF) {
     case 0:  // RequestDma(src, dst, size)
       if (command[3]) {
@@ -196,10 +201,17 @@ void Execute(const uint32_t* command) {
                      GuestPointer(command[1], command[3]), command[3]);
       }
       gComplete(kDma);
+      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
     case 1:  // SubmitGpuCommandList(addr, size, ...)
       RunCommandList(command[1], command[2]);
       gComplete(kP3d);
+      if (PerfEnabled()) {
+        auto& acc = PerfAccum();
+        ++acc.cmd_lists;
+        acc.cmd_bytes += command[2];
+        if (detailed) acc.cmd_us += PerfNowUs() - t0;
+      }
       return;
     case 2: {  // MemoryFill: buf0 start/value/end, buf1 start/value/end,
                // control0 | control1 << 16
@@ -220,6 +232,7 @@ void Execute(const uint32_t* command) {
       } else if (command[4]) {
         gComplete(kPsc1);
       }
+      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
     }
     case 3:
@@ -227,10 +240,12 @@ void Execute(const uint32_t* command) {
         DisplayTransfer(command);
       }
       gComplete(kPpf);
+      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
     case 4:
       TextureCopy(command);
       gComplete(kPpf);
+      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
     default:
       Fatal("unknown GSP command", command[0]);
@@ -349,6 +364,14 @@ class Presenter {
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
     pad_.Init(pixels_);
+    if (PerfHudMode() > 0) {
+      hud_.Init(pixels_);
+    }
+  }
+
+  void SetHudLines(const char* line1, const char* line2) {
+    std::snprintf(hud_line1_, sizeof(hud_line1_), "%s", line1 ? line1 : "");
+    std::snprintf(hud_line2_, sizeof(hud_line2_), "%s", line2 ? line2 : "");
   }
 
   void Draw(const Layout& layout, const ScreenSource& top,
@@ -376,11 +399,17 @@ class Presenter {
     }
     glViewport(0, 0, layout.window_w, layout.window_h);
     pad_.Draw(controls, layout.sideways);
+    if (PerfHudMode() > 0) {
+      hud_.Draw(hud_line1_, hud_line2_, layout.sideways);
+    }
     InvalidateGlState();
   }
 
  private:
   PadOverlay pad_;
+  PerfHud hud_;
+  char hud_line1_[64]{};
+  char hud_line2_[64]{};
   static GLuint NewTexture(uint32_t columns) {
     GLuint texture;
     glGenTextures(1, &texture);
@@ -528,6 +557,7 @@ TInt GpuThread(TAny*) {
   Check((*context)->MakeCurrent(), "make context current");
   Check((*context)->SetSwapInterval(0), "set swap interval");
   InitRenderer();
+  PerfInitOnGpuThread();
   SetGlAbortHandler(AbortOnGlError);
   auto presenter = new Presenter;
   presenter->Init();
@@ -543,8 +573,13 @@ TInt GpuThread(TAny*) {
   CheckFrame("startup draw");
   gReady.Signal();
   uint32_t command[8];
+  char hud_line1[64]{};
+  char hud_line2[64]{};
   for (;;) {
+    const bool detailed = PerfDetailed();
+    const uint64_t wait_t0 = detailed ? PerfNowUs() : 0;
     gWork.Wait(kPollUs);
+    if (detailed) PerfAccum().wait_us += PerfNowUs() - wait_t0;
     gQueueLock.Wait();
     gWorkPending = false;
     gQueueLock.Signal();
@@ -556,13 +591,24 @@ TInt GpuThread(TAny*) {
     }
     ScreenSource top, bottom;
     if (batch < 32 && TakePresent(&top, &bottom)) {
+      const uint64_t pres_t0 = detailed ? PerfNowUs() : 0;
       presenter->Draw(layout, top, bottom, controls);
+      const uint64_t swap_t0 = detailed ? PerfNowUs() : 0;
+      if (detailed) PerfAccum().present_us += swap_t0 - pres_t0;
       Check((*context)->Swap(), "swap");
+      if (detailed) PerfAccum().swap_us += PerfNowUs() - swap_t0;
       ++gFrames;
       if ((gFrames & 31u) == 0) {
         CheckFrame("present draw");
       }
       EndFrame();
+      if (PerfEnabled()) {
+        PerfOnFrameEnd(hud_line1, sizeof(hud_line1), hud_line2,
+                       sizeof(hud_line2));
+        if (PerfHudMode() > 0 && (hud_line1[0] || hud_line2[0])) {
+          presenter->SetHudLines(hud_line1, hud_line2);
+        }
+      }
     }
     if (batch == 32) {
       bool wake = false;
@@ -577,6 +623,7 @@ TInt GpuThread(TAny*) {
       }
     }
     const bool prev_bottom = controls.Bottom();
+    const uint64_t poll_t0 = detailed ? PerfNowUs() : 0;
     for (;;) {
       auto polled = (*window)->PollInput();
       Check(polled.status(), "poll input");
@@ -621,6 +668,7 @@ TInt GpuThread(TAny*) {
         case display::WindowInputKind::kCloseRequested:
           RDebug::Printf("OOT3D window close requested");
           gAborting.store(true, std::memory_order_relaxed);
+          PerfClose();
           if (gContext) {
             gContext->Close();
           }
@@ -650,6 +698,7 @@ TInt GpuThread(TAny*) {
           break;
       }
     }
+    if (detailed) PerfAccum().poll_us += PerfNowUs() - poll_t0;
     if (controls.Bottom() != prev_bottom) {
       SetBottomVisible(controls.Bottom());
     }

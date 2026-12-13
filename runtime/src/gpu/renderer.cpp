@@ -14,6 +14,7 @@
 #include "gpu/geometry.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
+#include "gpu/perf_stats.h"
 #include "gpu/shader_dump.h"
 #include "gpu/tev_shader_gen.h"
 #include "gpu/vshader_trans.h"
@@ -179,6 +180,9 @@ struct GlStateCache {
       glUseProgram(id);
       program = id;
       program_valid = true;
+      if (PerfEnabled()) {
+        ++PerfAccum().prog_switches;
+      }
     }
   }
 
@@ -499,6 +503,13 @@ const Program& GetProgram(const PicaState& state) {
   if (found != gPrograms.end()) {
     return found->second;
   }
+  const bool detailed = PerfDetailed();
+  const uint64_t compile_t0 = detailed ? PerfNowUs() : 0;
+  if (PerfEnabled()) {
+    auto& acc = PerfAccum();
+    ++acc.compiles;
+    acc.total_programs = static_cast<uint32_t>(gPrograms.size()) + 1u;
+  }
   Program p;
   const std::string vs_source =
       TranslateVertexShader(vs, &p.constants, path, skin);
@@ -620,6 +631,9 @@ const Program& GetProgram(const PicaState& state) {
   p.fog_color = glGetUniformLocation(p.id, "u_fog_color");
   RDebug::Printf("OOT3D gpu program %u: key %08x%08x", static_cast<uint32_t>(gPrograms.size()),
                  static_cast<uint32_t>(key >> 32), static_cast<uint32_t>(key));
+  if (detailed) {
+    PerfAccum().compile_us += PerfNowUs() - compile_t0;
+  }
   return gPrograms.emplace(key, p).first->second;
 }
 
@@ -1153,6 +1167,7 @@ void SetAttributes(const PicaState& state, const Program& p,
   const uint32_t count = Bits(regs[kRegAttribFormatHigh], 28, 4) + 1;
   const uint64_t map =
       static_cast<uint64_t>(regs[kRegVsAttribMapHigh]) << 32 | regs[kRegVsAttribMapLow];
+  const bool count_vbuf = !inputs && PerfEnabled();
   bool bound[16] = {};
   for (uint32_t j = 0; j < 12; ++j) {
     const uint32_t* loader = regs + kRegAttribLoader0 + 3 * j;
@@ -1160,6 +1175,7 @@ void SetAttributes(const PicaState& state, const Program& p,
     const uint32_t stride = Bits(loader[2], 16, 8);
     const uint32_t start = base + Bits(loader[0], 0, 28);
     uint32_t offset = 0;
+    bool loader_used = false;
     for (uint32_t k = 0; k < components; ++k) {
       const uint32_t attr = k < 8 ? Bits(loader[1], 4 * k, 4) : Bits(loader[2], 4 * (k - 8), 4);
       if (attr >= 12) {  // 4, 8, 12 or 16 bytes of padding
@@ -1183,11 +1199,15 @@ void SetAttributes(const PicaState& state, const Program& p,
             gGl.EnableAttrib(location);
             glVertexAttribPointer(location, size, AttribType(format), GL_FALSE,
                                   stride, data);
+            loader_used = true;
           }
           bound[location] = true;
         }
       }
       offset += size * bytes;
+    }
+    if (count_vbuf && loader_used) {
+      PerfAccum().vbuf_bytes += vertex_end * stride;
     }
   }
   for (uint32_t attr = 0; attr < count; ++attr) {
@@ -1276,10 +1296,15 @@ void Draw(const PicaState& state, bool indexed) {
   const uint32_t* regs = state.regs;
   Target& target = GetTarget(regs);
   if (!gBottomVisible && target.is_bottom && target.has_rendered) {
+    if (PerfEnabled()) {
+      ++PerfAccum().skipped_bottom;
+    }
     return;
   }
   target.drawn_this_frame = true;
   ++gTotalDraws;
+  const bool perf = PerfEnabled();
+  const bool detailed = PerfDetailed();
   const bool expanded = (regs[kRegGeostageConfig] & 3) == 2;
   // Without a geometry shader, the shader topology assembles a triangle list.
   const uint32_t topology = Bits(regs[kRegPrimitiveConfig], 8, 2);
@@ -1300,10 +1325,13 @@ void Draw(const PicaState& state, bool indexed) {
   gLastInfo.target_color_fmt = target.color_format;
   gLastInfo.target_depth_fmt = target.depth_format;
 
+  const uint64_t t_prog0 = detailed ? PerfNowUs() : 0;
   Program& p = const_cast<Program&>(GetProgram(state));
   RecordProgramInfo(p);
   gGl.UseProgram(p.id);
+  const uint64_t t_uni0 = detailed ? PerfNowUs() : 0;
   SetUniforms(p, state);
+  const uint64_t t_tex0 = detailed ? PerfNowUs() : 0;
   for (uint32_t unit = 0; unit < 3; ++unit) {
     if (p.tex[unit] >= 0 && (regs[kRegTexUnitConfig] & (1u << unit))) {
       BindTexture(unit, regs);
@@ -1312,12 +1340,34 @@ void Draw(const PicaState& state, bool indexed) {
   if (p.lights >= 0) {
     BindLights(state);
   }
-  if (p.fog_sampler >= 0 && (regs[kRegTexEnvUpdateBuffer] & 7)) {
+  const bool has_fog = p.fog_sampler >= 0 && (regs[kRegTexEnvUpdateBuffer] & 7);
+  if (has_fog) {
     BindFog(state);
   }
+  const uint64_t t_state0 = detailed ? PerfNowUs() : 0;
   SetFixedFunction(regs, target);
+  const uint64_t t_attr0 = detailed ? PerfNowUs() : 0;
+  if (detailed) {
+    auto& acc = PerfAccum();
+    acc.prog_us += t_uni0 - t_prog0;
+    acc.uniform_us += t_tex0 - t_uni0;
+    acc.tex_us += t_state0 - t_tex0;
+    acc.state_us += t_attr0 - t_state0;
+  }
   if (!count) {
     return;
+  }
+  if (perf) {
+    auto& acc = PerfAccum();
+    ++acc.draws;
+    acc.verts += count;
+    if (expanded) ++acc.gs_draws;
+    if (p.constants.split_skin || p.vs_dyn_reads > 0) {
+      ++acc.skin_draws;
+      acc.skin_verts += count;
+    }
+    if (has_fog) ++acc.fog_draws;
+    if (regs[kRegColorOperation] & 0x100) ++acc.blend_draws;
   }
   auto after = [&] {
     if (!p.tested) {
@@ -1333,6 +1383,7 @@ void Draw(const PicaState& state, bool indexed) {
     triangles.clear();
     ExpandGeometry(state, attrs, indices, shorts, first, count, triangles);
     if (triangles.empty()) {
+      if (detailed) PerfAccum().attr_us += PerfNowUs() - t_attr0;
       return;
     }
     for (int i = 0; i < gMaxAttribs; ++i) {
@@ -1348,7 +1399,14 @@ void Draw(const PicaState& state, bool indexed) {
       glVertexAttribPointer(location, 4, GL_FLOAT, GL_FALSE, sizeof(Emitted),
                             triangles[0].output[i].v);
     }
+    const uint64_t t_draw0 = detailed ? PerfNowUs() : 0;
     glDrawArrays(GL_TRIANGLES, 0, triangles.size());
+    if (detailed) {
+      const uint64_t t_end = PerfNowUs();
+      auto& acc = PerfAccum();
+      acc.attr_us += t_draw0 - t_attr0;
+      acc.draw_us += t_end - t_draw0;
+    }
     after();
   };
   if (indexed) {
@@ -1357,6 +1415,9 @@ void Draw(const PicaState& state, bool indexed) {
     const bool shorts = index_reg >> 31;
     const uint8_t* indices =
         PhysicalPointer(base + Bits(index_reg, 0, 28), count * (shorts ? 2 : 1));
+    if (perf) {
+      PerfAccum().vbuf_bytes += count * (shorts ? 2u : 1u);
+    }
     uint32_t max = 0;
     if (shorts) {
       for (uint32_t i = 0; i < count; ++i) {
@@ -1374,8 +1435,15 @@ void Draw(const PicaState& state, bool indexed) {
       return geometry(max + 1, indices, shorts, 0);
     }
     SetAttributes(state, p, max + 1);
+    const uint64_t t_draw0 = detailed ? PerfNowUs() : 0;
     glDrawElements(kModes[topology], count, shorts ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                    indices);
+    if (detailed) {
+      const uint64_t t_end = PerfNowUs();
+      auto& acc = PerfAccum();
+      acc.attr_us += t_draw0 - t_attr0;
+      acc.draw_us += t_end - t_draw0;
+    }
     after();
   } else {
     const uint32_t first = regs[kRegVertexOffset];
@@ -1384,7 +1452,14 @@ void Draw(const PicaState& state, bool indexed) {
       return geometry(first + count, nullptr, false, first);
     }
     SetAttributes(state, p, first + count);
+    const uint64_t t_draw0 = detailed ? PerfNowUs() : 0;
     glDrawArrays(kModes[topology], first, count);
+    if (detailed) {
+      const uint64_t t_end = PerfNowUs();
+      auto& acc = PerfAccum();
+      acc.attr_us += t_draw0 - t_attr0;
+      acc.draw_us += t_end - t_draw0;
+    }
     after();
   }
 }

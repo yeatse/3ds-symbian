@@ -12,6 +12,7 @@
 
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
+#include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
 #include "runtime.h"
 
@@ -407,6 +408,11 @@ void Upload(Entry& e, uint32_t face, GLenum target) {
     e.gpu_bytes += face_bytes;
     gTotalTexBytes += face_bytes;
   }
+  if (PerfEnabled()) {
+    auto& acc = PerfAccum();
+    ++acc.tex_uploads;
+    acc.tex_upload_bytes += face_bytes;
+  }
 }
 
 GLenum Wrap(uint32_t mode, bool pot) {
@@ -433,15 +439,27 @@ void EndTextureFrame() {
         glDeleteTextures(1, &it->second.texture);
         gTotalTexBytes -= it->second.gpu_bytes;
         it = gTextures.erase(it);
+        if (PerfEnabled()) {
+          ++PerfAccum().tex_evictions;
+        }
       } else {
         ++it;
       }
     }
   }
+  if (PerfEnabled()) {
+    auto& acc = PerfAccum();
+    acc.tex_count = static_cast<uint32_t>(gTextures.size());
+    acc.tex_vram_bytes = gTotalTexBytes;
+  }
   ++gFrame;
 }
 
 void BindTexture(uint32_t unit, const uint32_t* regs) {
+  const bool perf = PerfEnabled();
+  if (perf) {
+    ++PerfAccum().tex_binds;
+  }
   const uint32_t* r = regs + kTexUnitBase[unit];  // border, dim, param, lod, addr
   const uint32_t height = Bits(r[1], 0, 11);
   const uint32_t width = Bits(r[1], 16, 11);
@@ -474,12 +492,22 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
   if (entry.checked_frame != gFrame) {
     entry.checked_frame = gFrame;
     for (uint32_t face = 0; face < faces; ++face) {
+      if (perf) {
+        auto& acc = PerfAccum();
+        ++acc.tex_hashes;
+        acc.tex_hash_bytes += bytes;
+      }
       const uint64_t hash = FastHash(key.addr[face], bytes);
       if (hash != entry.hash[face]) {
         entry.hash[face] = hash;
         Upload(entry, face, target);
       }
     }
+  }
+  if (perf) {
+    auto& acc = PerfAccum();
+    acc.tex_count = static_cast<uint32_t>(gTextures.size());
+    acc.tex_vram_bytes = gTotalTexBytes;
   }
   const uint32_t sampler = param & 0x7706u;
   if (entry.sampler == sampler) {

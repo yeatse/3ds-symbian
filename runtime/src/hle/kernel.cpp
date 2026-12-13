@@ -14,6 +14,7 @@ constexpr TInt kMaxThreads = 32;
 RMutex gLock;
 KObject* gHandles[kMaxHandles];
 KThread* gThreads[kMaxThreads];  // indexed by slot
+int64_t gExitedGuestCpuUs = 0;
 
 }  // namespace
 
@@ -146,5 +147,30 @@ void RegisterThread(KThread* thread) {
 }
 
 std::span<KThread* const> AllThreads() { return gThreads; }
+
+void AddExitedGuestCpuUs(int64_t cpu_us) {
+  if (cpu_us > 0) {
+    gExitedGuestCpuUs += cpu_us;
+  }
+}
+
+int64_t GuestCpuTimeUs() {
+  Lock();
+  int64_t total = gExitedGuestCpuUs;
+  bool ok = true;
+  for (const KThread* t : gThreads) {
+    if (!t || t->exited_ || !t->has_host_handle) {
+      continue;
+    }
+    TTimeIntervalMicroSeconds cpu;
+    if (t->host.GetCpuTime(cpu) != KErrNone || cpu.Int64() < 0) {
+      ok = false;
+      break;
+    }
+    total += cpu.Int64();
+  }
+  Unlock();
+  return ok ? total : -1;
+}
 
 }  // namespace oot3d

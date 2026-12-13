@@ -10,6 +10,7 @@
 
 #include <cstdio>
 
+#include "gpu/perf_stats.h"
 #include "hle/ipc.h"
 #include "hle/kernel.h"
 #include "hle/memory.h"
@@ -72,6 +73,14 @@ void Created(SvcFrame& f, KObject* object) {
 void ExitCurrentThread() {
   Lock();
   KThread* thread = CurrentThread();
+  if (gpu::PerfEnabled() && thread->has_host_handle) {
+    TTimeIntervalMicroSeconds cpu;
+    if (thread->host.GetCpuTime(cpu) == KErrNone && cpu.Int64() >= 0) {
+      AddExitedGuestCpuUs(cpu.Int64());
+    }
+    thread->has_host_handle = false;
+    thread->host.Close();
+  }
   thread->exited_ = true;
   RDebug::Printf("OOT3D thread %u exits", thread->id);
   WakeReady();
@@ -110,6 +119,7 @@ void CreateThread(SvcFrame& f) {
   if (err != KErrNone) {
     Fatal("RThread::Create", static_cast<uint32_t>(err));
   }
+  thread->has_host_handle = true;
   thread->host.SetPriority(HostPriority(thread->priority));
   RDebug::Printf("OOT3D CreateThread id=%u prio=0x%x entry=0x%08x (orig "
                  "0x%08x) arg=0x%08x core=%d",
@@ -500,6 +510,9 @@ void Fatal(const char* what, uint32_t detail) {
   if (AllocateSlot(&thread->slot) != KErrNone) {
     Fatal("no slot for the main thread", 0);
   }
+  if (thread->host.Open(RThread().Id(), EOwnerProcess) == KErrNone) {
+    thread->has_host_handle = true;
+  }
   RegisterThread(thread);
   RDebug::Printf("OOT3D enter _start=0x%08x sp=0x%08x", entry,
                  thread->slot.top);
@@ -511,6 +524,9 @@ void Fatal(const char* what, uint32_t detail) {
 
 extern "C" void oot3d_svc_dispatch(std::uint32_t number,
                                    oot3d::SvcFrame* frame) {
+  if (oot3d::gpu::PerfEnabled()) {
+    oot3d::gpu::PerfRecordSvc(number);
+  }
   oot3d::Lock();
   oot3d::gCurrentFrame = frame;
   oot3d::Dispatch(number, *frame);

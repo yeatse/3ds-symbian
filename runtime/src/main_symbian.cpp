@@ -6,6 +6,7 @@
 
 #include "audio/audio_out.h"
 #include "gpu/gpu.h"
+#include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
 #include "gpu/shader_dump.h"
 #include "hle/memory.h"
@@ -27,6 +28,7 @@ int main() {
   TInt err = ReadConfig(&config);
   if (err == KErrNone) {
     gpu::SetTopHalfScale(config.aa_2x == 0);
+    gpu::ConfigurePerf(config.show_fps, config.perf_log);
     err = InitSlots(kSlotCount);
   }
   if (err == KErrNone) {
