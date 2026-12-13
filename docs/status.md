@@ -718,3 +718,205 @@ SPEC M0 按 D2、D6 修订后的内容：
   3. EKA2L1 四次运行完整切片 `$PHONE/full0417/emulator.log`（4,075 行）0 条 `FATAL`/panic/`access violation`/`MISSED_RELOC`/`glGetError`，未生成 `fatal.txt`/`fail_gl.*`；临时私有 `config.ini` 与 `perf.csv` 已删除，`config.ini.bak`、`save00.bin`、`save01.bin`、`system.dat` SHA-256 核对完全一致，会话已 `exited`。
 - EKA2L1 定量对照结论（详情见 [D56](decisions.md)）：从树屋（`total_programs=59`、`33.0–40.0` draws/f、`12.6K` verts/f、`123.5 KB/f` 顶点、每帧 `21–24` 次 `FastHash` = `507–518 KB/f`、`tex_us=3.87–5.25 ms/f`）走到户外门口平台（`total_programs=74`、`75.1–129.0` draws/f、`30.6K–31.0K` verts/f、`407–415 KB/f` 顶点、每帧 **`45–47` 次 `FastHash` = `580–795 KB/f` (`8.82–14.30 MB/s`)**、`tex_us=5.75–7.17 ms/f`、`attr_us` 升 `2.8×–3.3×`），且 `sample` 排除 Mac 软件 GL 渲染后（`GLRendererFloat` 占 `Graphics thread` 58.9%–64.1%），`Symbian OS thread` 活跃 CPU 按每帧仍涨 **+74%**，`dsp_cpu_pct` 由 `7.7%–9.4%` 升至 **`16.2%–18.3%`**。待用户在 Nokia 808 实测 `OoT3D-0.4.17.sisx` 并回传 `E:\oot3d\perf.csv`。
 
+
+## 2026-12-13 · 0.4.18 macOS Qt 桌面对照（D57）
+
+- EKA2L1 1fc998a29，RM-807、Dynarmic。本地构建后撤回 0004/0005 和 Qt 自动翻译变动。两版安装 EXE 均与构建产物 cmp 一致。保留在 `~/Developer/oot3d-local/m4-phone-1212/desktop` 的 buildqt.log、baseline.sample、18.log（两次启动）、in{17,18}.csv、out{17,18}.csv、out{17,18}.png、move18.png 和 compare.py 可复核。两版从标题进入存档 1、树屋、莎莉亚过场、户外平台，另测新版平台移动。已关闭游戏，两个存档和 system.dat SHA-256 未变。
+- show_fps=2、perf_log=1。树屋取移动前末 11 行，34 draws/f。平台取 74 programs、83–84 draws/f、无上传且扫描量低于 580000 B/f 的稳定视角，约 579710 B/f。耗时按总帧数加权，CPU 为各行 total_cpu_pct 均值。
+
+|场景 0.4.17 → 0.4.18|帧数|纹理 ms/f|属性 ms/f|命令 ms/f|CPU|FPS|
+|---|---|---|---|---|---|---|
+|树屋|339 → 337|3.92 → 1.01|0.33 → 0.15|5.90 → 2.83|29.8 → 21.3%|30.01 → 30.01|
+|平台|184 → 154|4.17 → 1.57|0.75 → 0.30|7.76 → 4.90|37.7 → 31.0%|30.01 → 30.01|
+
+- swap_us 在树屋 1.80 → 8.41 ms/f，平台 3.09 → 4.34 ms/f。桌面节拍与等待变化明显，尚不能判断真机 FPS。两次启动前均见 EKA2L1 Invalid bitmap handle to draw，运行日志未见 FATAL、panic、access violation、MISSED_RELOC 或 glGetError，未产生 fatal.txt / fail_gl.*。
+- pytest -q tests 65 passed。scripts/phone_build.sh 产物在 full0418，Downloads 副本 cmp 和 phone_sis.py --verify-only 通过，声明 Symbian^3、Belle、Nokia 808。SISX SHA-256 `f2a688dddb6dbd6455be69c650c9279e5f9b81f139c46eb91a0de3d965537980`。等待 808 实测。
+
+## 2026-12-13 · 0.4.19 采样启动修复（D58）
+
+- 用户反馈开启 Downloads/config.ini 后手机启动即退。修复采样访问未创建的 RMutex。旧版在桌面未复现闪退，仍需 808 复测同一配置。
+- 本地 Qt RM-807 依次测试 (show_fps, perf_log) = (0,0)、(2,0)、(0,1)、(2,1)，各启动 8 秒均进入开场，截图 HUD 与设置一致。证据在 $PHONE/full0419/{00,20,01,21}.png、desktop.log。未见 panic、access violation、MISSED_RELOC、FATAL、glGetError。01.csv、21.csv 各 7 行数据、53 列，短测部分 CPU 列为 -1。已恢复配置，存档哈希一致。
+- 65 tests passed，安装 EXE 及 Downloads 副本 cmp 通过，phone_sis.py --verify-only 确认三项设备声明。OoT3D-0.4.19.sisx SHA-256 df2b897fa852a74ea3d498e73e3048a9882105183c26be97118dc19b6b735d4a。
+
+## 2026-12-13 · 0.4.20 真机低帧优化（D59）
+
+- 用户真机日志归档 $PHONE/full0419/phone.csv，按上一包推定 0.4.19，CSV 自身不带版本。户外稳态 14.88 FPS。新版仍待手机测量。
+- 同一 macOS Qt RM-807 Dynarmic 开详细采样，0.4.19 → 0.4.20。$PHONE/full0420/compare.py 分析两个版本的 inside.csv 末 10 窗及 out.csv 首 10 个匹配窗口（75–84 draws/f，579000–581000 B/f，程序数 ≥70，无新编译或上传）。树屋 305 → 306 帧，命令 3.22 → 2.64 ms/f，纹理 1.15 → 0.48。户外平台各 307 帧，80.51 → 82.32 draws/f，命令 4.65 → 2.74 ms/f，纹理 1.51 → 0.38，DSP 440 → 344 µs/块。属性 0.27 → 0.33，绘制 0.165 → 0.171 ms/f。两版均 30.01 FPS，桌面 CPU 部分列为 -1，不能外推真机。
+- full0420 的 in.png、out.png、move.png、move.csv 和 desktop.log 记录进档、树屋、莎莉亚过场、平台移动。55 列齐全，未见 panic、MISSED_RELOC、access violation、FATAL、glGetError。关闭游戏后两档和 system.dat 哈希未变。pytest -q tests 65 passed，含 LUT 重写/换行、跨包 uniform 镜像和 CSV 检查。EXE 和 Downloads 包 cmp 通过，phone_sis.py --verify-only 三项设备声明通过。SISX SHA-256 fe1b691beb3b6f539fba457f26746a853ad322cf7e3cb9f2a127e24cfc0ba459。
+
+## 2026-12-13 · 0.4.20 真机数据与 0.4.21 顶点缓存（D60）
+
+- 用户 perf (1).csv（55 列，版本按上次交付推定）已核对并归档 $PHONE/full0420/phone.csv。full0421b/phone_compare.py 同条件重算，旧版 118 帧 / 8414 ms → 新版 325 帧 / 17337 ms，户外 14.02 → 18.75 FPS，约 +34%。取所有 67 程序窗口为 13.86 → 18.74 FPS，室内 58–59 程序、33–43 draws/f、无编译为 18.08 → 21.49 FPS。新版户外匹配窗口等待 22.31 ms/f，GL 绘制 9.85 ms/f，纹理哈希 5.51 ms/f。已记录 D60。
+- full0421 为逐字节 memcmp 试验版，不交付。full0421b 为 16 字节分块比对版，pytest -q tests 65 passed（含任一字节变化、非对齐地址、跨帧上传和 CSV 末列测试）。Qt RM-807 树屋内末 10 窗每帧复用 58242 B，属性设置由试验版 0.55 降到 0.29 ms。构建和安装 EXE cmp 通过。
+- full0421b/compare.py 采用 D59 的桌面平台窗口筛选。0.4.20 与 0.4.21 各 307 帧，均 30.01 FPS，绘制量 82.32 → 76.00 draws/f，命令 2.74 → 2.69 ms/f，绘制 0.17 → 0.15，属性 0.33 → 0.54。新版复用 251467 B/f，vbuf_bytes 408171 B/f（包含索引），这段没有 VBO 新上传。桌面总耗时接近，不能推断手机收益。证据 in.png、forest.png、out.png、move.png、move.csv、desktop.log。59 列，选档、树屋、科奇里森林、平台走动后关闭会话。
+- Downloads 的 OoT3D-0.4.21.sisx 已 cmp 和 phone_sis.py --verify-only，三项机型/平台声明保留，SHA-256 2078c462b00b5de1e29c128b2fb9263bf8d778355a9058fffb64eb57ab0e68c5。待 808 同配置对比，先看 attr_us + draw_us 与 cmd_us 总量，留意图形和帧率回退。
+
+## 2026-12-13 808 第三轮采样与 0.4.22
+
+- perf (2).csv 共 59 列，按交付顺序推定 0.4.21，归档 $PHONE/full0421b/phone.csv。full0422/phone_compare.py 按 D60 筛选，0.4.20 户外 325 帧 / 17337 ms → 221 帧 / 12323 ms，18.75 → 17.93 FPS，室内 21.49 → 20.29。户外命令处理 27.42 → 28.29 ms/f。样本有限，无法归因全部差异。见 D61。
+- pytest -q tests 65 passed。scripts/phone_build.sh "$PHONE/full0422" 构建。源码版 Qt EKA2L1 RM-807 Dynarmic 用 cache_mode=2 和默认配置分别经选档、树屋、森林平台移动。full0422/{audit/,}desktop.log 未见 cache audit miss、panic、access violation、MISSED_RELOC、FATAL 或 glGetError。核对 in.png、out.png、move.png，存档三文件 SHA-256 未变。
+- full0422/compare.py 户外取至少 70 程序、75–84 draws/f、30.5–31.1K 顶点/f、无编译和普通纹理上传。核对模式 277 帧 → 默认 308 帧，均 30.01 FPS。纹理哈希 579688 → 72173 B/f，顶点比对 258691 → 40500 B/f。默认命令 2.76 ms/f，旧版 2.69 ms/f，绘制数 80.87 对 76.00。仅证实减少扫描，尚无手机提速证据。
+- Downloads/OoT3D-0.4.22.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 06adad82987c795a44baff3ee9fff23fa502ffc7fa5dde6583d9c7eca524ea33。默认采样 60 列，等待子项未越界。待 808 回传相同路线数据。
+
+## 2026-12-13 808 第四轮采样与 0.4.23
+
+- Downloads/perf (3).csv 已 cmp 归档 $PHONE/full0422/phone.csv，按 60 列与交付顺序推定 0.4.22。full0423/phone_compare.py 同口径，室内 187 帧 / 9217 ms → 305 帧 / 11264 ms（20.29 → 27.08 FPS）。户外 221 帧 / 12323 ms → 419 帧 / 22379 ms（17.93 → 18.72 FPS），22 个匹配窗口，约 76 draws、30701 顶点/f，无编译、普通纹理上传或文件读取。单独排除 77.798 秒的 4 帧窗则为 415 / 21351 ms，19.44 FPS。主结果保留慢窗。
+- 户外 cmd_us 28.29 → 20.97 ms/f，hash_us 5.39 → 0.80，attr_us 6.93 → 3.11，wait_us 23.53 → 26.38。纹理哈希 75367 B/f，顶点比对 41426 B/f。混音墙钟 701 µs/块。尚未到 30 FPS，见 D62。
+- scripts/phone_build.sh "$PHONE/full0423" 和 pytest -q tests（65 passed）。full0423/diff.cpp 合成数据对照 before.cpp 和新实现，PCM8/16、ADPCM × 三种插值 × 七档速率，各 24 块，含循环，cmp before.bin after.bin 样本与状态相同。测试新增 ADPCM 377 样本跨块核对。
+- 源码版桌面 Qt RM-807 Dynarmic 直接替换模拟器 EXE 并 cmp。选档、树屋、森林平台移动截图 in/out/move.png 已查，desktop.log 未见 panic、access violation、MISSED_RELOC、GL 报错或写失败，存档三文件哈希不变。move.csv 全部 66 列、等待分项逐窗加总正确。compare.py 同筛选户外 308 → 307 帧，均 30.01 FPS，80.87 → 80.85 draws/f，混音墙钟 343.9 → 197.6 µs/块。模拟器调度有波动，不能外推手机。
+- Downloads/OoT3D-0.4.23.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 4704aff1ced0568ca48a56534c0bc19c7eeb23b9dcb75c92cf9771fd6f305608。待 808 原配置和路线验证。
+
+## 2026-12-13 808 第五轮采样与 0.4.24
+
+- Downloads/perf (4).csv 共 57 窗、66 列，已 cmp 归档 $PHONE/full0423/phone.csv，按交付顺序推定 0.4.23。full0424/phone_compare.py 按 D63 重算 0.4.22 → 0.4.23。室内 305 帧 / 11264 ms → 223 帧 / 8065 ms（27.08 → 27.65 FPS），户外 419 帧 / 22397 ms → 295 帧 / 15244 ms（18.71 → 19.35 FPS）。末两窗 17.0 和 14.6 FPS 均保留。户外混音墙钟 674 → 343 µs/块，DSP 线程 CPU 窗均 18.9% → 14.0%。cmd_us 21.18 → 20.47 ms/f，列表 5 以后队列等待 18.89 ms/f。
+- scripts/phone_build.sh "$PHONE/full0424" 和 pytest -q tests（65 passed）。full0424/diff.cpp 对照 before.cpp 和当前 pica_cmd.cpp，固定种子合成 100000 条命令，每百条比较一次状态快照流，排除三个 uniform 更新计数器，两版 SHA-1 均为 d9f1d7be3450258faf64cc77d23ae0d314715446。
+- 桌面 Qt RM-807 Dynarmic 直接替换 EXE 并 cmp。选档、树屋、平台移动截图 in/out/move.png 已查，desktop.log 未见 panic、access violation、MISSED_RELOC 或 GL 报错。三份存档哈希不变。move.csv 72 列，等待与间隔计数逐窗一致。compare.py 桌面户外两版同为 307 帧，30.01 → 29.97 FPS，命令 2.67 → 2.93 ms/f，未测到提速。新版 307 帧均间隔两个模拟 VBlank，无合并，呈现排队均值 13.77 µs。待手机采样。
+- Downloads/OoT3D-0.4.24.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 682862919142f91af522976b7ce93b479512b0f79dc01caad48e162603db42f5。
+
+## 2026-12-13 808 第六轮采样与 0.4.25
+
+- Downloads/perf (5).csv 共 62 窗、72 列，已 cmp 归档 $PHONE/full0424/phone.csv，按交付顺序推定 0.4.24。full0425/phone_compare.py 采用 D63。室内 230 帧 / 8164 ms，27.65 → 28.17 FPS。户外 343 帧 / 17447 ms，19.35 → 19.66 FPS。户外命令 20.47 → 20.98 ms/f，属性处理 3.15 → 3.84 ms/f，draw 5.51 ms/f，Swap 1.52 ms/f。帧率小幅变化不足以认定解析优化有效。
+- 户外 vb_gap1/2/3/4plus = 0/32/269/42，室内 8/184/38/0，两场景均无合并。户外第 5 列表以后等待 16.97 ms/f。见 D64。
+- scripts/phone_build.sh "$PHONE/full0425" 和 pytest -q tests（65 passed），包括索引宽度变化、尾部变化、同帧变动、非对齐与 CSV 格式。
+- 源码 Qt 桌面 RM-807 Dynarmic 直接替换 EXE 并 cmp。核对选档后树屋、户外平台和移动截图 in/out/move.png，三份存档哈希不变。compare.py 户外 0.4.24 → 0.4.25 为 29.97 → 30.01 FPS，属性处理 0.53 → 0.49 ms/f。check.py 核验 77 列与分项，匹配 309 帧每帧复用约 14193 个索引的最大值，第 5 列表完成回调返回平均在上次请求后 19.54 ms，309 次均在 33.334 ms 内。桌面数据不能外推 808。
+- Downloads/OoT3D-0.4.25.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 808bfdd0ad33d6fb16debd88be105994d75d62a8ec8136b4651d2d032035026d。待 808 原配置采样。
+
+## 2026-12-13 808 第七轮采样与 0.4.26
+
+- Downloads/perf (6).csv 共 52 窗 77 列，已 cmp 归档 $PHONE/full0425/phone.csv，按交付顺序推定 0.4.25。full0425/check.py 行与分项检查通过。D63 室内 4 窗 113 帧 / 4099 ms，28.17 → 27.57 FPS。户外 8 窗 163 帧 / 8199 ms，19.66 → 19.88 FPS。另将末 3 窗约 31.1K 顶点纳入共 222 帧 / 11265 ms，19.71 FPS，三周期帧 100/181 在名义时限内。短样本不足以判定提速。
+- 户外主样本第 5 个列表完成回调返回均值 30.76 ms，97/163 在 33.334 ms 内，其中 85 个相隔 3 周期。室内均值 17.41 ms。户外无合并，平均呈现排队 0.049 ms，Swap 1.31 ms。D65 记录新统计口径与优先级试验。
+- scripts/phone_build.sh "$PHONE/full0426" 和 pytest -q tests 65 passed，含刷新边界、计数器回绕、重置与 CSV 列测试。
+- 源码 Qt RM-807 Dynarmic 替换 EXE 后 cmp，核对树屋、户外平台和移动截图 in/out/move.png，存档哈希不变，desktop.log 无 panic、access violation、MISSED_RELOC 或 GL 报错。full0426/check.py 82 列计数通过。桌面户外 307 帧 30.01 FPS，回调返回均值从 19.54 增至 23.25 ms，307 帧均在名义阈值内。桌面无帧率提升，优先级调整有推迟渲染的风险，待真机复测。
+- Downloads/OoT3D-0.4.26.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 f72995d97933e40633fe57c3afa329b0029c38389a634260a29d3269e71855bb。
+
+## 2026-12-13 808 第八轮采样与 0.4.27
+
+- Downloads/perf (7).csv 66 窗、82 列，cmp 归档 $PHONE/full0426/phone.csv，按交付顺序推定 0.4.26。full0426/check.py 行与计数检查通过。D63 室内 11 窗 338 帧 / 11245 ms，27.57 → 30.06 FPS。户外 14 窗 375 帧 / 14276 ms，19.88 → 26.27 FPS（+32.1%）。保留最后 18.3 FPS 窗，取全部 67 程序无编译和普通纹理上传窗口为 436 帧 26.76 FPS。
+- 户外模拟刷新间隔 1/2/3/≥4 依次 0/284/84/7。三周期帧中末次提交 10/84 赶上第二次刷新，末次完成 0/84，末次显示传输完成 1/84。有效墙钟样本 359，平均回调返回 32.36 ms。D66 记录限制与优化。
+- scripts/phone_build.sh "$PHONE/full0427" 和 pytest -q tests（65 passed）。llvm-objdump 核对 renderer.cpp.obj 含 usub8、usub16、sel。主机测试使用标量分支，ARM 分支随桌面 EKA2L1 运行。
+- Qt 桌面 RM-807 Dynarmic 直接替换 EXE 后 cmp，核对树屋、户外平台和移动截图 in/out/move.png，存档哈希不变。full0427/check.py 核验 90 列。树屋 30.02 FPS，平台 305 帧 30.01 FPS。第五列表平均从上次呈现到提交 22.94 ms，排队 0.146 ms，执行到回调返回 0.013 ms，分项和与 7046332 µs 相等。两版桌面均约 30 FPS，命令处理 2.62 → 2.77 ms/f，未证实提速。
+- Downloads/OoT3D-0.4.27.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 d6b693f8506cdc2f489c1fd7b10fab91308fd25cc9627fe9b75a142eb0a21ac7。待 808 原配置复测。
+
+## 2026-12-13 808 第九轮采样与 0.4.28
+
+- Downloads/perf (8).csv 67 窗、90 列，cmp 归档 $PHONE/full0427/phone.csv，按上版交付推定 0.4.27。full0427/check.py 通过。D63 室内 11 窗 333 帧 / 11104 ms，30.06 → 29.99 FPS。户外 18 窗 500 帧 / 18426 ms，26.27 → 27.14 FPS（+3.3%），保留末窗 18.6 FPS。全部 67 程序无编译、无普通纹理上传窗口 496 帧 26.94 FPS。
+- 户外 vb_gap1/2/3/4plus = 0/409/85/6，未合并。属性 3.79 → 2.98 ms/f，绘制 4.87 → 5.61 ms/f，总命令 19.84 → 19.63 ms/f，无法归因全部帧率差异。D67 记录 470 帧三段时间与新指标。
+- scripts/phone_build.sh "$PHONE/full0428" 和 pytest -q tests 65 passed，覆盖等待对象变化、时间段裁剪、累加和 CSV 末列。
+- 源码版 Qt RM-807 Dynarmic 直接替换 EXE 后 cmp，核对树屋、平台、移动截图 in/out/move.png，存档哈希不变。full0428/check.py 104 列计数通过。树屋 30.02 FPS，平台 307 帧 30.01 FPS。平台前四个列表分项加总 7021175 µs 与末次提交总时间相同，均为非三周期样本，桌面未测出帧率差异。
+- Downloads/OoT3D-0.4.28.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 30b85a39fc1978b775a0e895bf89aff240353b3a5dd2791809b11a73673c43ac。待 808 原配置复测。
+
+## 2026-12-13 0.4.28 手机采样与 0.4.29 第二列表计时
+
+- Downloads/perf (9).csv 61 窗 104 列，按上版交付推定 0.4.28，cmp 归档 $PHONE/full0428/phone.csv，check.py 通过。按 D63 手机树屋 8 窗 240 帧 / 8069 ms，29.99 → 29.74 FPS。户外 13 窗 349 帧 / 13261 ms，27.14 → 26.32 FPS。保留末窗 17.8 FPS，仅排除此窗为 27.03 FPS，单次样本无法判定版本退化。
+- 户外 vb_gap1/2/3/4plus = 0/264/80/5，无合并。三周期中仅 9 帧在第二次刷新处理前提交完，0 帧完成全部列表。第二列表在末次提交前的均值差约 6.29 ms，见 D68。
+- scripts/phone_build.sh "$PHONE/full0429" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.29.sisx 与产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 36251d4bc919131f95efdf9e0fe93cb1bd7713e875d4bad6969bdc6b8a40cde1。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 直接替换 EXE 后 cmp，核对 full0429/in.png、out.png、move.png。树屋 10 窗 305 帧 30.01 FPS，平台静止 out.csv 9 窗 276 帧 30.01 FPS，第二列表墙钟 2.15、线程 CPU 2.00 ms/f，均非三周期。move.csv 110 列校验通过。desktop.log 未见 panic、access violation、MISSED_RELOC 或 GL 错误，三份存档哈希不变。桌面已在帧率上限，手机收益未知。
+
+## 2026-12-13 0.4.29 手机采样与 0.4.30 程序键缓存
+
+- Downloads/perf (10).csv 64 窗 110 列，按交付推定 0.4.29，cmp 归档 $PHONE/full0429/phone.csv，check.py 通过。按 D63 树屋 8 窗 245 帧 / 8155 ms，29.74 → 30.04 FPS。户外 16 窗 414 帧 / 16332 ms，26.32 → 25.35 FPS。vb_gap1/2/3/4plus = 0/263/150/1，无合并。uniform_us 2.90 → 2.80 ms/f，cmd_us 20.08 → 20.52 ms/f，未证实净收益。
+- full0430/segments.py 将户外匹配窗口按累计程序数分段，前 4 窗 82 帧 / 4116 ms，19.92 FPS，后 12 窗 332 帧 / 12216 ms，27.18 FPS。两段绘制量相近。后段第二列表三周期帧比其余帧多用约 3.94 ms 线程 CPU，见 D69。
+- scripts/phone_build.sh "$PHONE/full0430" 成功。pytest -q tests 65 passed，覆盖程序键输入变化、分组累加和 CSV 列顺序。Downloads/OoT3D-0.4.30.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 9818e667a75a58bae244367bccc2467e25bd2487772bd0417c40bf576570671a。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 替换 EXE 并 cmp。full0430/stable.py 对照上版，树屋 306 帧 30.01 FPS，户外静止 275 帧 30.01 FPS，缓存分别命中 34/34、76/76 次每帧，prog_us 分别 208.65 → 183.95、360.71 → 339.52 µs/f。核对 in/out/move.png。out.csv 和 move.csv 的 123 列及分项和校验通过。desktop.log 未见 panic、access violation、MISSED_RELOC 或 GL 错误，三份存档哈希未变。待真机复测。
+
+## 2026-12-13 0.4.30 手机采样与 0.4.31 分散缓存复查
+
+- Downloads/perf (11).csv 61 窗 123 列，按交付推定 0.4.30，cmp 归档 $PHONE/full0430/phone.csv，check.py 通过。树屋程序数只有 57，full0431/phone_compare.py 将室内程序下限从 58 放宽至 57，其他条件不变，10 窗 305 帧 / 10154 ms，30.04 FPS。户外按 D63 含末窗 17.5 FPS 共 19 窗 521 帧 / 19314 ms，25.35 → 26.98 FPS。上版后段 27.18 FPS，本次后段 26.88 FPS，样本组成不同，不能把整体差值都归于缓存。
+- 户外 vb_gap1/2/3/4plus = 0/420/95/6，无合并。哈希复用 37655/39396 次绘制，prog_us 1.55 → 1.17 ms/f。第二列表慢帧差值主要出现在属性、纹理两段，详见 D70。
+- scripts/phone_build.sh "$PHONE/full0431" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.31.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 582a79881706533e18bf6e2030415ec25485bae17c7b34c75517c4247f06b19d。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 替换 EXE 并 cmp，核对 full0431/in.png、out.png、move.png。stable.py 树屋 304 帧和平台 276 帧均 30.01 FPS。平台前 9 个匹配窗单帧校验平均 114113 B，峰值 227324 B，上版平均 112395 B、未记录峰值。out.csv 和 move.csv 的 128 列检查通过，desktop.log 未见 panic、access violation、MISSED_RELOC 或 GL 错误，存档哈希不变。待真机采样。
+
+## 2026-12-13 0.4.31 手机采样与 0.4.32 校验时序
+
+- Downloads/perf (12).csv 72 窗 128 列，按上版交付推定 0.4.31，cmp 归档 $PHONE/full0431/phone.csv，check.py 通过。沿用上版筛选，树屋 14 窗 426 帧 / 14201 ms，30.00 FPS。户外 21 窗 582 帧 / 21404 ms，26.98 → 27.19 FPS，三周期占比 95/521 → 103/582（18.2% → 17.7%）。vb_gap1/2/3/4plus = 0/474/103/5，无合并。
+- 户外每帧平均校验 119566 B，峰值 854659 B。第二列表三周期与其他有效样本的校验量均值分别 457803、11606 B。0.4.31 的首次分配不能保证后续复查始终错开，见 D71。
+- scripts/phone_build.sh "$PHONE/full0432" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.32.sisx 与产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 4528d9740952e5f845c15a8311ee89e1a18d5cd0481479b905aa123df54bad7c。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 替换 EXE 并 cmp，核对 full0432/in.png、out.png、move.png。stable.py 树屋 306 帧、平台 276 帧均 30.01 FPS。平台校验峰值 227324 → 211697 B，第二列表平均每帧周期复查 75917 B、页变化 0 B。树屋和平台 cmd_us 分别 1.26 → 1.61、2.06 → 2.68 ms/f。单轮桌面结果不能确认真机收益。move.csv 132 列校验通过，desktop.log 未见 panic、access violation、MISSED_RELOC 或 GL 错误，存档哈希不变。
+
+## 2026-12-13 0.4.32 手机采样与 0.4.33 缓存连续性
+
+- Downloads/perf (13).csv 81 窗 132 列，按交付推定 0.4.32，cmp 归档 $PHONE/full0432/phone.csv，check.py 通过。沿用上版筛选，树屋 15 窗 455 帧 / 15195 ms，29.94 FPS。户外 25 窗 695 帧 / 25355 ms，27.19 → 27.41 FPS，三周期占比 103/582 → 116/695（17.7% → 16.7%）。vb_gap1/2/3/4plus = 0/574/116/5，无合并。
+- 户外平均校验 119566 → 139832 B/f，峰值 854659 → 840835 B。第二列表三周期帧平均 22.18 → 19.47 ms，其余有效帧 15.54 → 16.18 ms。页变化校验均为零，见 D72。
+- scripts/phone_build.sh "$PHONE/full0433" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.33.sisx 与构建产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 d9155b574f1a24bcf3b4babf61d346a9e949011370b58a7ba865c22ac3103e3c。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 替换 EXE 后 cmp，核对 full0433/in.png、out.png、move.png。stable.py 树屋 307 帧和平台 275 帧均 30.02 FPS，两个样本均无空呈现。平台平均 80.85 draws/f，高于上版 76，校验峰值 225792 B。桌面没有复现假设条件，不能证实优化收益。move.csv 136 列校验通过，desktop.log 未见 panic、access violation、MISSED_RELOC 或 GL 错误，存档哈希不变。
+
+## 2026-12-13 0.4.33 手机采样与 0.4.34 呈现队列顺序
+
+- Downloads/perf (14).csv 78 窗 136 列，按交付推定 0.4.33，cmp 归档 $PHONE/full0433/phone.csv，check.py 通过。沿用上版筛选，树屋 15 窗 455 帧 / 15169 ms，30.00 FPS。户外 17 窗 460 帧 / 17412 ms，27.41 → 26.42 FPS，三周期比例 116/695 → 125/460（16.7% → 27.2%）。vb_gap1/2/3/4plus = 0/335/125/0，无合并。
+- 户外校验平均 139832 → 113191 B/f，峰值 840835 → 331489 B。第二列表三周期帧均值 19.47 → 18.45 ms，其他有效帧 16.18 → 16.11 ms，总命令 19.65 → 19.62 ms/f。两组校验量接近，空呈现 20 次，见 D73。
+- scripts/phone_build.sh "$PHONE/full0434" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.34.sisx 与产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 ca3d37f8326a1150170ae041a7e6d345fc2ebf89bd56b70621f67b883d5d6957。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 替换 EXE 后 cmp。首次自动移动未走到门口（first.csv），重跑选档后出门并完成对话和平台移动，核对 full0434/in.png、out.png、move.png。stable.py 树屋 308 帧、平台 277 帧均 30.02 FPS。两次均未触发后到命令积压，需真机确认。move.csv 138 列检查通过，desktop.log 未见 panic、access violation、MISSED_RELOC、队列满或 GL 错误，三份存档哈希不变。
+
+## 2026-12-13 0.4.34 手机采样与 0.4.35 常量上传
+
+- Downloads/perf (15).csv 76 窗 138 列，按交付推定 0.4.34，cmp 归档 $PHONE/full0434/phone.csv，check.py 通过。树屋 306 帧 / 10195 ms，30.01 FPS。D63 户外 406 帧 / 16226 ms，26.42 → 25.02 FPS，三周期 162 帧，空呈现 0。呈现排队从 1.50 降到 0.42 ms/f。
+- full0435/fairy.py 另计 76.522–87.639 s 高绘制量区间，261 帧 / 11113 ms，23.49 FPS。83.622–86.625 s 的 60 帧全部跨三个刷新周期，无积压，无编译和普通纹理上传，cmd 25.17、uniform 3.83、draw 7.13、swap 13.67 ms/f。前两项渲染分项已包含在 cmd 内。与用户描述吻合，无法确认召唤的确切时刻。
+- scripts/phone_build.sh "$PHONE/full0435" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.35.sisx 与产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 f19f39885ba3b397d0ffbb5b89964f2e8b300217ec1709e2c40d467146cb690f。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 替换 EXE 后 cmp，核对 full0435/in.png、out.png、move.png、fairy.png、hold.png。stable.py 树屋 308 帧、平台 276 帧均 30.01 FPS，平台每帧 c 数组上传 2041 行，省下 372 行。移动后长按 4（L，pad_mask=512），进入视角切换并看到精灵。131.498–137.665 s 共 185 帧 30.00 FPS、82 draws/f，上传 2124 行、节省 428 行/f。松开后回到 75 draws/f。未复现手机掉到 20 FPS。该轮模拟器 gpu_cpu_pct=-1，第二列表 CPU 配对计数为零，不能用其分项比较。move.csv 142 列检查通过，desktop.log 未见 panic、access violation、MISSED_RELOC、队列满或 GL 错误，存档哈希不变。
+
+## 2026-12-13 0.4.35 手机采样与 0.4.36 逐绘制计时对照
+
+- Downloads/perf (16).csv 93 窗 142 列，按交付推定 0.4.35，cmp 归档 $PHONE/full0435/phone.csv，check.py 通过。树屋 457 帧 / 15312 ms，29.85 FPS。D63 户外 580 帧 / 23439 ms，25.02 → 24.75 FPS。c 数组每帧上传 2048 行、省 357 行。高绘制量 456 帧 / 17262 ms，23.49 → 26.42 FPS，上传 2131 行、省 445 行。不能从不同场景构成的单次对比归因。
+- full0436/windows.py 对 perf (16) 按时间分段。67.448–76.649 s 普通负载 20.00 FPS，随后 6 窗 28.24。83.779–92.946 s 高绘制量 25.10，随后 2 窗 29.25。95.979–104.079 s 高绘制量 27.91，随后 3 窗 29.50。按键见 D75。
+- scripts/phone_build.sh "$PHONE/full0436" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.36.sisx 与产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 9afcc861424c871ee1f780cf62a3dc5590faa3a2c791875e8bc7c3ee4a5e0156。
+- 本地源码版 macOS Qt EKA2L1 RM-807 Dynarmic 替换 EXE 后 cmp，核对 full0436/in.png、out.png、fairy.png、move.png。按 ok（A，pad_mask=1）两次，精灵出现，绘制量从约 76 升至 83–84 次/f。windows.py 对 move.csv 高绘制量未计时 184 帧、计时 214 帧均 30.01 FPS，cmd 均值 2.203 vs 2.253 ms/f。未复现手机低帧。check.py 通过 143 列与开关周期检查，desktop.log 未见 panic、access violation、MISSED_RELOC、队列满或 GL 错误，存档哈希不变。
+
+## 2026-12-13 0.4.36 手机 ABBA 采样与 0.4.37 静态索引缓冲
+
+- Downloads/perf (1).csv 新文件 94 窗 143 列，按交付和开关顺序推定 0.4.36，cmp 归档 $PHONE/full0436/phone.csv，check.py 通过。windows.py 关闭/开启逐绘制计时分别为树屋 29.99/30.03、普通户外 22.84/21.38、高绘制量 19.90/20.16 FPS。普通户外用 74–79 draws/f 和 30500–31300 顶点/f，顶点上限较 D63 放宽。每组排除编译和普通纹理上传窗口。
+- 73.444–107.247 s 期间 676 帧 / 33790 ms，全部三周期。前 163 帧在首次户外 A 键窗口前，随后有两段高绘制量。D76 记载命令和线程时间变化。不能单凭平均 FPS 确定采样损耗。
+- scripts/phone_build.sh "$PHONE/full0437" 成功，pytest -q tests 65 passed。
+- Downloads/OoT3D-0.4.37.sisx 与构建件 cmp 一致，phone_sis.py --verify-only 通过三项目标，SHA-256 5226a316c23606f4acd1d01e3893c3a34cd4fb69a0c61f9cae4cc06483384cc5。沿用 Downloads/config.ini。
+- 本地 Qt EKA2L1 RM-807 Dynarmic 首轮未走出树屋（first.csv）。第二轮核对 full0437/{in,out,fairy,move}.png，A 后精灵出现，绘制量 76 → 84。stable.py 户外 275 帧平均每帧 EBO 复用 4500 字节，新增上传 0。windows.py 对 move.csv 逐绘制计时关/开普通户外 30.01/30.01，高绘制量 30.02/30.00 FPS。第二轮线程 CPU 探针 -1，按缺测处理。check.py 146 列及周期检查通过，desktop.log 未见 panic、access violation、MISSED_RELOC、队列满或 GL 报错，三份存档哈希未变。桌面未复现持续低帧，待 808 验证收益。
+
+## 2026-12-13 0.4.37 手机固定计算探针与 0.4.38 常量比较
+
+- Downloads/perf.csv 82 窗 146 列，依字段和交付推定为 0.4.37，cmp 归档 $PHONE/full0437/phone.csv，check.py 通过。windows.py 逐绘制计时关/开，树屋 30.02/30.04、普通户外 26.68/27.33、高绘制量 26.93/25.81 FPS。
+- 以 uptime_ms 分段，左开右闭，FPS 用帧数除以 sec_ms 累计秒数。60.674–65.760 s 102 帧 20.06 FPS，101 帧三周期。66.788–75.955 s 260 帧 28.37 FPS。75.955–79.023 s 含户外 A 键窗口，91 帧 29.68 FPS。79.023–85.156 s 151 帧 24.62 FPS。86.173–97.436 s 330 帧 29.31 FPS。各段 EBO 均复用 4500 B/f，无移动方向数据。末窗 19.7 FPS，未观察到后续走向。
+- scripts/phone_build.sh "$PHONE/full0438" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.38.sisx 与构建件 cmp 相同，phone_sis.py --verify-only 三项目标通过。SHA-256 12c7ce1032cd981ac01d3d36acfc4765d082417e2f4f00635fdf6204ef8ee531。
+- Mac Qt EKA2L1 首轮树屋导航未出门，第二轮换帧等待过长导致自动输入错过选档，结束应用后重启测试实例。第三轮 RM-807 Dynarmic 核对 full0438/{in,out,fairy,move}.png。report.py 对 move.csv 按 restored_rows / (uniform_rows + restored_rows) 计算，树屋 707 帧节省 28.1%，户外 557 帧 14.6%，高绘制量 222 帧 13.4%。对应 23.07、27.22、27.19 FPS，低于上轮桌面，换帧等待波动，未隔离主机影响或排除回归。check.py 校验 147 列通过，desktop.log 无 panic、access violation、MISSED_RELOC、队列满或 GL 报错。三份存档哈希不变。真机待测。
+
+## 2026-12-13 性能优化回顾
+
+- [808 性能优化回顾](performance-808.md) 汇总 D16–D77 相关工作。运行 python3 "$PHONE/full0438/history.py" 统一重算 0.4.19–0.4.37 共 19 份手机日志，0.4.21 取 full0421b。核对表格版本连续，0.4.37 普通户外 716 帧、高绘制量 242 帧，与 report.py 一致。0.4.38 仅有桌面证据。本次未改运行时代码。
+
+## 2026-12-13 0.4.38 手机回归与 0.4.39 同包对照
+
+- Downloads/perf (2).csv 92 窗 147 列，按交付和字段推定 0.4.38，cmp 归档 $PHONE/full0438/phone.csv，check.py 通过。report.py 树屋 439 帧 20.25 FPS、普通户外 402 帧 22.94、高绘制量 259 帧 20.97。比较内容分别少传 25.2%、11.1%、10.4%。树屋有 75 帧间隔至少四次刷新。80.023–86.172 s 连续 123 帧全部间隔三次刷新，仅 1 帧在第二次刷新处理前已提交第五列表，早于 92.274 s 结束的户外 A 键窗口。详见 D78。
+- scripts/phone_build.sh "$PHONE/full0439" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.39.sisx 与产物 cmp 一致，phone_sis.py --verify-only 通过三项目标，SHA-256 62386ab9a72d72d8117f051202799abfa6be59293b62916ee2478bd7d1695726。
+- Mac Qt EKA2L1 RM-807 Dynarmic 核对 full0439/{in,out,fairy,move}.png。move.csv 通过 check.py 151 列与两种开关周期检查。ab.py 普通户外关/开比较 306/278 帧均 30.01 FPS，上传 2040.51/1736.29 行每帧。高绘制量 60/122 帧为 30.00/30.01 FPS。线程 CPU 配对样本 0，无法据此验证长停顿归因。desktop.log 未见 panic、access violation、MISSED_RELOC、队列满或 GL 错误，三份存档哈希一致。待 808 实测。
+
+## 2026-12-13 0.4.39 真机同包结果与 0.4.40 清理
+
+- Downloads/perf (3).csv 113 窗 151 列，按交付和字段推定 0.4.39，cmp 归档 $PHONE/full0439/phone.csv。check.py 通过，ab.py 按比较关/开，树屋 425/393 帧 29.95/29.81，普通户外 303/331 帧 24.84/24.87，高绘制量 116/119 帧 22.32/23.11 FPS。树屋匹配窗口未复现前次长停顿。普通户外仅末窗 3 个长样本，合计墙钟 128125 µs、CPU 35279 µs。96.033–101.183 s、116.534–120.684 s 各 103、83 帧连续三周期，均无长样本，详见 D79。
+- 清理逐行比较、仅索引快照模式和旧高优先级开关后，scripts/phone_build.sh "$PHONE/full0440/clean" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.40.sisx 与 clean 产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 4b1c22f30ecc12f2b8578ad24b128a37143f3f2c2cdcfa3ba06a8e5e1b9c2dde。上一级未清理的本地试构建未交付。
+- 本地源码版 Mac Qt EKA2L1 RM-807 Dynarmic 安装 clean EXE 后 cmp，核对 full0440/{in,out,fairy,move}.png。move.csv 通过 check.py 152 列及交替开关检查。ab.py 普通户外缓存关/开 29.93/30.02 FPS，开时每帧 605.97 次设置省 308.83 次，高绘制量 29.93/30.00 FPS，每帧 665.18 次省 346.74 次。desktop.log 无 panic、access violation、MISSED_RELOC、队列满或 GL 错误，三份存档哈希不变。待真机测净收益。
+
+## 2026-12-13 0.4.40 手机顶点属性缓存对照
+
+- Downloads/perf (4).csv 94 窗 152 列，按交付及字段推定 0.4.40，cmp 归档 $PHONE/full0440/phone.csv。check.py 通过。ab.py 缓存关/开树屋 184/183 帧 29.90/30.07、普通户外 332/420 帧 23.00/24.32、高绘制量 144/101 帧 23.61/25.16 FPS。两类户外开时每帧省 307.50/605.33、341.09/659.09 次调用。匹配窗长停顿计数均为零。
+- 普通户外关/开命令 21.526/20.858 ms，第二列表 CPU 11.332/10.956 ms，逐绘制计时窗口属性处理 3.540/3.212 ms。probe_cpu_us ≤190 的窗口 25.88/26.93 FPS，其余 20.14/21.36。399 个三周期帧中 361 个在第二次刷新处理时未提交完第五列表。保留缓存，尚未达到稳定 30 FPS。仅更新文档。
+
+## 2026-12-13 0.4.41 常量上传范围
+
+- 0.4.40 慢帧拆分见 D80。scripts/phone_build.sh "$PHONE/full0441" 与 pytest -q tests 成功（65 passed）。Downloads/OoT3D-0.4.41.sisx 与产物 cmp 一致，phone_sis.py --verify-only 三项目标通过，SHA-256 1e05eaa00e1c212c0528d6f95031b03fef1233b83ba353a1865e6e9358de5b76。
+- Mac Qt EKA2L1 RM-807 Dynarmic 核对 full0441/{in,out,fairy,move}.png，move.csv 通过 check.py。查询 48 次，prefix_rows 合计 0。EKA2L1 drivers/src/graphics/shader.cpp 的 search_binding 只额外匹配 [0]，桌面只覆盖从零上传。desktop.log 未见 panic、access violation、MISSED_RELOC、队列满或 GL 错误，三份存档哈希一致。独立 Mac CGL 测试 full0441/range.c（clang -framework OpenGL）从 1–95 行分别开始部分更新，逐次读回 96 行首分量均匹配。808 仍待验证。
+
+## 2026-12-13 0.4.41 手机范围上传验证
+
+- Downloads/perf (5).csv 129 窗 152 列，按表头和交付推定 0.4.41，cmp 归档 $PHONE/full0441/phone.csv。check.py 通过。全程 38 次起点查询，累计省 822743 行。ab.py 关/开树屋 244/152 帧 30.03/29.70，普通户外 669/658 帧 24.32/24.78，高绘制量 204/260 帧 22.01/23.07 FPS。
+- 普通户外开时每帧上传 1397.08 行、省前缀 650.09 行。仅逐绘制计时窗 uniform_us 4.006/3.393 ms，全部匹配窗 cmd_us 20.812/20.321 ms。两类户外 6 个第二列表长样本均在关闭组。排除有长样本的窗口，普通户外 24.50/24.78，高绘制量 22.30/23.07 FPS。普通户外 566 个三周期帧中 486 个在第二次刷新处理前未提交完第五列表。一次对照不足以推断稳定提速。本次仅更新文档。
+
+## 2026-12-13 0.4.42 提交和调度诊断，前台拨号与挂机键
+
+- 0.4.41 重新按三周期和其他样本拆分，见 D81。带按键的最终版 scripts/phone_build.sh "$PHONE/full0442/keys" 成功，pytest -q tests 65 passed。Downloads/OoT3D-0.4.42.sisx 与 keys 产物 cmp 一致，phone_sis.py --verify-only 三项目标通过。SHA-256 1e202515aaa05ceb32fa44324d245a26abdac421cfb7b764892e7ee664e39a24。
+- Mac Qt EKA2L1 RM-807 Dynarmic，keys EXE cmp，通过 0xc4 切到选档与户外副屏（含 800 ms 长按），再次按下恢复上屏，0xc5 后日志 window close requested、session closed、fatal null。核对 full0442/{call,in,out,bottom,fairy}.png，存档三项哈希未变，desktop.log 未见 panic、access violation、MISSED_RELOC、GL 报错或队列满。move.csv 通过 check.py 166 列验证。report.py 普通户外 283 帧 27.78 FPS，三周期/其他提交前 12.575/9.156、排队 14.506/7.190、其中呈现重叠 13.286/5.905 ms。2532 次 relay 通知平均恢复 5 µs、重取锁 1 µs。桌面 Swap 受主机影响，不代表 808；手机还需确认按键是否由系统投递。
+
+## 2026-12-13 0.4.42 真机采样
+
+- Downloads/perf (6).csv 85 窗 166 列，按字段和交付推定 0.4.42。cmp 归档 $PHONE/full0442/phone.csv，check.py 通过。report.py 和 split.py 分组结果见 D83。树屋 307 帧 30.01、普通户外 772 帧 28.01、高绘制量 222 帧 27.31 FPS。普通户外 75 个三周期间隔中 35 次在第二次刷新处理前提交完 5 个列表，仅 5 次完成。另有 9 个至少四周期间隔。仅更新文档，未改挂机行为。
+
+## 2026-12-13 交接与挂机键回归
+
+- 代码提交 c6c0893，包含 0.4.17 后累计的 runtime 和测试，以及移除挂机键退出逻辑。源码保留 0.4.42 版本号，未重打 Downloads 基线包。
+- symbian app build --project .（runtime 目录）和 pytest -q tests 通过，65 passed。SDK Python 执行 tools/phone_heap.py 后核对 128 MiB 和安装 EXE。Mac 桌面 Qt EKA2L1 RM-807 两次发送 0xc5 未触发退出，0xc4 切屏及恢复正常，之后通过控制 API 关闭。证据 $PHONE/full0442/default-keys/{call.png,return.png,desktop.log}，无 panic、access violation、MISSED_RELOC 或 FATAL，存档三项哈希不变。未在手机复测此源码版本。

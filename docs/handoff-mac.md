@@ -2,37 +2,79 @@
 
 ## 2026-12-13 接手重点
 
-**请用 `~/Downloads/OoT3D-0.4.17.sisx` 在 Nokia 808 上开启 HUD 与 CSV 采样，回传真机 `E:\oot3d\perf.csv`**。前版 `0.4.16` 真机已更流畅且流程完整，但出树屋到门口平台跑动时仍明显偏慢，同时真机 CPU 升至 90%+；`0.4.17`（UID `0xe56eba06`，覆盖安装）按 [D56](decisions.md) 新增私有目录 `config.ini` 控制的屏幕上实时 HUD（`show_fps=1|2`）与每秒 1 行的 53 列性能 CSV（`perf_log=1` → `E:\oot3d\perf.csv`），且未改动 D52/D54 顶点代码生成与 D53 GL 保护。我们在 EKA2L1 完成树屋与户外门口平台定量对照，已初步锁定三处单核 ARM11 CPU 热点（每帧零上传仍扫 `45–47` 张纹理约 `580–795 KB` 的 `FastHash`、每帧 `407–415 KB` 客户端指针顶点上传及 `2.3×–3.9×` 绘制提交、户外客体模拟按帧 +74% + `~212/s` DSP 混音）。拿到 Nokia 808 真机 `perf.csv`（含 EKA2L1 不可用的真实 `guest_cpu_pct` 与实机 `cmd_us` / `swap_us`）即可直接排定 `0.4.18` 优化顺序。M3 已通过，M4 仍待速度优化收尾后做人耳听感验收与 `dyncom` 三基址回归；M5 未开始。
+**当前源码已移除挂机键拦截，拨号键仍可切换主副屏。** 挂机键由系统处理，808 用户接受退后台。保留系统发出关闭请求时的退出流程。Downloads 的 `OoT3D-0.4.42.sisx` 是改动前的真机基线，未替换。下一次打包递增版本号。
+
+### 性能排查优先级
+
+`PHONE="$HOME/Developer/oot3d-local/m4-phone-1212"`。最近一次 808 采样在 `$PHONE/full0442/phone.csv`，166 列，可用同目录 check.py、report.py、split.py 分析。树屋 30.01、普通户外 28.01、高绘制量 27.31 FPS。目标为稳定 30 FPS。先看 [D83](decisions.md) 和 [实测记录](status.md)。
+
+1. **分开计时呈现与 Swap。** 在 `runtime/src/gpu/gles2_backend.cpp` 的 TakePresent、Presenter::Draw、Swap 起止和首列表入队、执行处配对时间戳。772 帧普通户外的首列表均在前次 Swap 返回前入队。三周期帧比其他帧排队多 1.63 ms，其中 1.26 ms 与前次呈现重叠。按同一帧拆出取请求、合成、Swap 及返回后等待，避免重复计时。若合成占主导，分别测上下屏与 HUD、控件开销。若 Swap 占主导，先确认实际阻塞与线程 CPU，再评估提交顺序，保留帧缓冲依赖和完成中断语义。
+2. **单列长停顿。** 93.353 秒后普通户外有 5 个第二列表长样本，平均墙钟 48.95 ms、线程 CPU 11.29 ms。记录焦点变化时间和长样本最慢的渲染阶段，拆开驱动调用、资源校验与完成回调。分别统计持续低帧和偶发卡顿，现有证据无法将尾段归因于切后台。
+3. **核对第二次刷新前是否完成。** 普通户外 75 个三周期帧中 35 个已提交第五列表，仅 5 个已完成。将这三类按提交迟、已提交未完成、已完成分组，关联第二列表与呈现耗时。GSP 直接通知平均恢复 8 µs、重新拿锁 10 µs，先看长尾和间接等待，再决定是否调整调度。保留 60 Hz 刷新节拍。
+4. **控制对照条件。** 同一路线重复采样，按绘制量、固定计算探针与计时开关分组。比较三周期占比、至少四周期次数、最慢连续区间和命令耗时。单次跨版 FPS 不足以证明收益。每轮只改一个变量，清理无收益实验。桌面使用本地编译的 Qt EKA2L1，真机验证驱动与调度。
+
+[808 性能优化回顾与 24 版真机对照](performance-808.md)
+
+### Mac 桌面复跑
+
+本地 `~/Developer/Repo/EKA2L1` 的 `1fc998a29` 在已有 Release 构建目录应用 0004、0005 后执行 `ninja -C build/host -j6 eka2l1_qt`，已撤销两项源码补丁。直接复用构建产物。桌面测试目录保留 RM-807、Dynarmic、测试存档和采样配置。先查端口，已有实例时跳过启动。
+
+```sh
+w="$HOME/Developer/oot3d-local/m4-phone-1212/desktop"
+api=http://127.0.0.1:18767/v1
+curl -fsS "$api/devices" || (
+  cd "$w" || exit 1
+  env HOME="$w" CFFIXED_USER_HOME="$w" \
+    "$HOME/Developer/Repo/EKA2L1/build/host/bin/EKA2L1.app/Contents/MacOS/EKA2L1" \
+    --debug-control-port 18767 >host.log 2>&1 &
+)
+# Wait until /devices returns RM-807.
+curl -fsSX POST "$api/apps/0xE56EBA06/launch"
+```
+
+用上述 API 直接控制。旧脚本和 SDK 默认仍指向 iOS 的 8765。日志在 `$w/Library/Application Support/EKA2L1/EKA2L1.log`，同目录 `data/drives/e/oot3d/perf.csv` 每次启动重写。先保存 CSV 再换版。标题用 rsk 跳过开场，再 rsk 进选档，lsk 切下屏，依次触摸 (255,320)、(160,318)，lsk 切回。树屋靠镜头方向走到墙边后左右微调，看到亮门时对准门再走。
 
 ### 先分清几个版本
 
 | 对象 | 已知状态 |
 | --- | --- |
-| Downloads 中的 `OoT3D-0.4.17.sisx`，UID `0xe56eba06` | 最新完整版（`535e8aa8…` EXE / `f880cebb…` SISX，128 MiB 堆）。D56 真机 HUD + CSV 定量分析版，支持 `E:\Private\E56EBA06\config.ini` 覆盖（`show_fps=1\|2`、`perf_log=1`）。保留 D55 全部优化与 D52/D54/D53 保护。模拟器 `dynarmic` 已通过 `show_fps=1`/`2`、`perf_log=0`/`1` 及树屋至户外平台实测（74 程序零错误）。待 808 实测采 `perf.csv`。 |
+| Downloads 中的 `OoT3D-0.4.37.sisx` | full0437/windows.py 按负载和计时模式分组，144–146 列为 EBO 上传、复用字节与固定运算 CPU 时间。index_cache=0 回退。 |
+| Downloads 中的 `OoT3D-0.4.36.sisx` | full0436/windows.py 传入 CSV 路径分组，按 D75 排除 draw_timing=0 的分项耗时。perf_log=1 自动交替，2 固定全量。 |
+| Downloads 中的 `OoT3D-0.4.35.sisx` | full0435。phone_compare.py 与 fairy.py 的 high 组分开看。run、low 为 perf (15) 专属时间段。新日志按 141–142 列与用户反馈定位动作。 |
+| Downloads 中的 `OoT3D-0.4.34.sisx` | full0434。phone_compare.py 比较 137–138 列、空呈现、呈现排队与三周期帧。 |
+| Downloads 中的 `OoT3D-0.4.33.sisx` | full0433。phone_compare.py 比较 124–136 列校验量、空呈现和资源使用中断。 |
+| Downloads 中的 `OoT3D-0.4.32.sisx` | full0432。phone_compare.py 比较 124–132 列校验字节和峰值，按 D71 分析页变化与周期到期。 |
+| Downloads 中的 `OoT3D-0.4.31.sisx` | full0431。phone_compare.py 室内含 57 个程序，户外沿用 D63，比较 124–128 列复查字节数和峰值，segments.py 分解第二列表各项耗时。 |
+| Downloads 中的 `OoT3D-0.4.30.sisx` | full0430。phone_compare.py 按 D63 筛选，segments.py 再按累计程序数分组看 111–123 列。程序数用于分段，不作为场景唯一标识。 |
+| Downloads 中的 `OoT3D-0.4.29.sisx` | full0429。phone_compare.py 按 D63 筛选。105–110 列按 gap3 和 other 各自 l2_cpu_n 计算完整第二列表墙钟和线程 CPU 均值。 |
+| Downloads 中的 `OoT3D-0.4.28.sisx` | full0428。phone_compare.py 按 D63 筛选。新增 91–104 列，分别除以 gap3_prefix_n、other_prefix_n，比较首列表前、四个列表及其余间隙。 |
+| Downloads 中的 `OoT3D-0.4.27.sisx` | full0427。phone_compare.py 按 D63 比较。gap3 和 other 两组按各自 n 计算末次提交、排队和执行回调耗时。 |
+| Downloads 中的 `OoT3D-0.4.26.sisx` | full0426。phone_compare.py 按 D63 比较，关注 gap3_order、gap3_submit2、gap3_done2、gap3_transfer、gap3_transfer2。gpu_priority=1、index_cache=1 一起恢复旧设置。 |
+| Downloads 中的 `OoT3D-0.4.25.sisx` | full0425。用 phone_compare.py 和 D63 条件比较。观察 list5_samples、list5_elapsed_us、list5_by_33ms、list5_gap3_by_33ms 和 attr_us。可用 index_cache=0 关闭索引缓存。 |
+| Downloads 中的 `OoT3D-0.4.24.sisx` | full0424。phone_compare.py 重算匹配窗口。检查新增 vb_gap1/2/3/4plus、merged_presents、present_queue_us 与 cmd_us。 |
+| Downloads 中的 `OoT3D-0.4.23.sisx` | full0423。每秒写一行，正常退出刷盘。对比 dsp_mix_us/dsp_mixes、dsp_cpu_pct、csv_write_us 和 5 列 after_list 等待。 |
+| Downloads 中的 `OoT3D-0.4.22.sisx` | full0422。默认 cache_mode=1。若贴图或几何异常，在私有 config.ini 加 cache_mode=0 并重启。关注 vbo_check_bytes、tex_hash_bytes、cmd_us 和 wait_us。 |
+| Downloads 中的 `OoT3D-0.4.21.sisx` | 构建目录 full0421b。默认启用顶点缓存，附加 4 列统计。若需同包对照或画面异常，在私有 config.ini 加 vertex_cache=0 并重启。 |
+| Downloads 中的 `OoT3D-0.4.20.sisx` | 优化纹理、PICA 与 DSP，55 列 CSV 末尾增加 lut_us、hash_us（均包含于 tex_us）。 |
+| Downloads 中的 `OoT3D-0.4.19.sisx` | 修复采样启动顺序，桌面四组开关启动通过。 |
+| Downloads 中的 `OoT3D-0.4.18.sisx` | 开启采样时真机闪退，同 UID 和堆上限，保留 D56 采样，优化纹理与索引读取。 |
+| Downloads 中的 `OoT3D-0.4.17.sisx`，UID `0xe56eba06` | 桌面基线（`535e8aa8…` EXE / `f880cebb…` SISX，128 MiB 堆）。D56 真机 HUD + CSV 定量分析版，支持 `E:\Private\E56EBA06\config.ini` 覆盖（`show_fps=1\|2`、`perf_log=1`）。保留 D55 全部优化与 D52/D54/D53 保护。模拟器 `dynarmic` 已通过 `show_fps=1`/`2`、`perf_log=0`/`1` 及树屋至户外平台实测（74 程序零错误）。待 808 实测采 `perf.csv`。 |
 | Downloads 中的 `OoT3D-0.4.16.sisx`（前版） | 808 实测更流畅且流程完整，树屋内尚可、出门平台跑动仍偏慢且 CPU 达 90%+；已被 `0.4.17` 取代。 |
 | Downloads 中 `OoTCheck40.sisx`，UID `0xe56eba08` | 独立开场探针，真机日志已归档至 `$PHONE/check40/phone.txt`。 |
 | Downloads 中 `GPU-Draw2.sisx`，UID `0xe56eba09` | 独立绘制二分探针（0.6.0），真机日志已归档至 `$PHONE/draw2/phone.txt`。 |
 
 ### 当前证据
 
-- **模拟器 `0.4.17` 树屋 vs 户外门口平台对照（[D56](decisions.md)）**：
+- **历史 iOS 模拟器 `0.4.17` 树屋 vs 户外门口平台对照（[D56](decisions.md)）**：
   - 树屋内稳态（`59` 程序、`33–40` draws/f、`12.6K` verts/f、`123.5 KB/f` 顶点、`21–24` 次 `FastHash` = `507–518 KB/f`、`tex_us=3.87–5.25 ms/f`）→ 走出到门口平台（`74` 程序、`75.1–129.0` draws/f、`30.6K–31.0K` verts/f、`407–415 KB/f` 顶点、**`45–47` 次 `FastHash` = `580–795 KB/f`（`8.82–14.30 MB/s`）**、`tex_us=5.75–7.17 ms/f`、`attr_us` 升 `2.8×–3.3×`）。
   - macOS `sample` 显示模拟器 `Graphics thread` 58.9%–64.1% 耗时在软件光栅 `GLRendererFloat`（真机无此项），但 `Symbian OS thread` 非等待活跃采样按每帧仍在户外增长 **+74%**、`dsp_cpu_pct` 从 `7.7%–9.4%` 升至 **`16.2%–18.3%`**；全流程 4 次运行 0 条错误。
 - **真机 `0.4.16` 连续游玩反馈**：较 `0.4.15` 明显更流畅，游戏流程正常；树屋内尚可，出树屋在门口平台跑动仍明显慢且 CPU 占 90%+。
 - **真机 `0.4.14` 确认 GL 保护有效，并定位剩余 `1285`**：`VideoCore IV HW` 上三骨骼 `SplitSkin` 程序全部通过（1,441 帧、69,973 Draw）；唯一新增触发点为 `program=59`（`9bf3771624460575`），`AbortOnGlError` 即刻落盘退出后系统正常。见 [D53](decisions.md) 与 [D54](decisions.md)。
 - **真机 `draw2` 与硬件上限**：见 [D51](decisions.md)、[D52](decisions.md) 与 [BCM2763 实测](bcm2763.md)。
 
-### 下一步在 Nokia 808 验证 0.4.17 并回传 `perf.csv`
+### 下轮 808 真机复测
 
-1. 覆盖安装 `~/Downloads/OoT3D-0.4.17.sisx`（同 UID `0xe56eba06`，不丢存档）。
-2. 在手机 **私有目录** 新建或编辑 `E:\Private\E56EBA06\config.ini`（优先级高于 `E:\oot3d\config.ini`，测完删掉即可恢复零开销）：
-   ```ini
-   show_fps=2
-   perf_log=1
-   ```
-   （只需轻量单行帧率显示时改设 `show_fps=1`；不采集 CSV 时改 `perf_log=0` 或删除该文件）。
-3. 启动游戏进存档 1：在 **树屋里** 站或小步走 **约 10 秒**，再走出门口到 **户外木平台** 跑动 **约 15–20 秒**，然后按右软键或菜单退出（让 `perf.csv` 刷盘并写齐所有指标），把手机上的 `E:\oot3d\perf.csv` 传回电脑 `~/Downloads/`。
-4. 如需对比原 `480×400` 超采样与 `240×400`，可在同一 INI 临时加 `aa_2x=1`；如遇到任何新 `AbortOnGlError`，请一并传回 `E:\oot3d\fatal.txt` 与 `fail_gl.*`。
+沿用 `E:\Private\E56EBA06\config.ini` 中的 `show_fps=2` 和 `perf_log=1`。从存档 1 进入树屋，停留约 20 秒。出门后在木平台停留 40 秒，按 A 唤出精灵，再走动。记录切屏、退后台的时点。通过系统任务管理器正常关闭应用后，在下次启动前取回 `E:\oot3d\perf.csv`。挂机退后台不保证刷盘。遇到绘制错误另取 `fatal.txt` 和 `fail_gl.*`。
 
 ### 构建与历史回归
 
@@ -59,7 +101,7 @@
   未动系统设置。PCM 统计不能代替人耳验收。
 
 `evoxt` 只有 2 核 2GB，构建 runtime 要好几分钟，EKA2L1 也跑得很慢，所以从这里开始开发改在用户的
-Mac 上进行：runtime 用本机的 symbian-platform 工具链构建，在 iOS 模拟器里的 EKA2L1（RM-807）上运行。
+Mac 上进行：runtime 用本机的 symbian-platform 工具链构建，在 本地 Qt 桌面版 EKA2L1（RM-807）上运行。
 服务器上的环境原样保留，可以作为对照，但不再是主力环境。
 
 用户确认过：Mac 是用户自己的机器，不算 AGENTS.md 里说的“别的机器”，游戏数据可以放在 Mac 上。
