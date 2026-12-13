@@ -14,8 +14,11 @@ void InitRenderer();
 
 int MaxVertexAttribs();
 
+void SetIndexCache(bool enabled);
+void SetVertexCache(bool enabled);
 void SetTopHalfScale(bool enabled);
 void SetBottomVisible(bool visible);
+void PrepareClientArrays();
 void InvalidateGlState();
 void BindCachedTexture(std::uint32_t unit, bool cube, GLuint texture);
 void InvalidateBoundTexture(GLuint texture);

@@ -10,7 +10,7 @@ using std::uint32_t;
 using std::uint8_t;
 
 // Raises a GSP interrupt; called on the GPU thread without the kernel lock.
-using CompleteFn = void (*)(uint8_t interrupt);
+using CompleteFn = void (*)(uint8_t interrupt, bool display);
 
 // A screen's current framebuffer as GSP FramebufferInfo describes it.
 struct ScreenSource {
@@ -34,10 +34,59 @@ void WaitReady();
 void SetCompletion(CompleteFn complete);
 
 // Queues one 8-word GSP command. Called with the kernel lock held.
+void NotifyFlush(uint32_t addr, uint32_t size);
 void Submit(const uint32_t* command);
 
+// Queue lock held. A replacement present moves the boundary to the new tail.
+struct PresentBoundary {
+  bool pending = false;
+  uint32_t ahead = 0;
+
+  void Request(uint32_t queued) {
+    pending = true;
+    ahead = queued;
+  }
+
+  bool Ready() const { return pending && !ahead; }
+
+  bool Pop(uint32_t queued) {
+    if (!queued || Ready()) return false;
+    if (pending) --ahead;
+    return true;
+  }
+
+  bool Take() {
+    if (!Ready()) return false;
+    pending = false;
+    return true;
+  }
+};
+
+// Serialized by the HLE kernel lock, including both VBlank and completions.
+struct FrameOrder {
+  uint32_t submitted = 0, completed = 0, transfers = 0;
+  uint32_t submit_tick = 0, complete_tick = 0, transfer_tick = 0;
+
+  void Submit(uint32_t next_tick) {
+    ++submitted;
+    submit_tick = next_tick;
+  }
+  void Complete(uint32_t next_tick) {
+    ++completed;
+    complete_tick = next_tick;
+  }
+  void Transfer(uint32_t next_tick) {
+    ++transfers;
+    transfer_tick = next_tick;
+  }
+  bool BeforeSecond(uint32_t tick, uint32_t previous) const {
+    return tick - previous <= 2;
+  }
+};
+
 // Asks for the screens to be shown at the next opportunity.
-void Present(const ScreenSource& top, const ScreenSource& bottom);
+void Present(const ScreenSource& top, const ScreenSource& bottom, uint32_t vblank,
+             const FrameOrder& order);
 
 // Host pointer for [addr, addr + size) in GPU-visible memory (linear or
 // VRAM, guest virtual addresses). Fatal outside it.

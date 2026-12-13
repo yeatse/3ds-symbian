@@ -1,6 +1,7 @@
 #include "hle/kernel.h"
 
 #include "hle/wait_refs.h"
+#include "gpu/perf_stats.h"
 #include "runtime.h"
 
 namespace oot3d {
@@ -12,8 +13,10 @@ constexpr uint32_t kHandleBase = 0x1000;
 constexpr TInt kMaxThreads = 32;
 
 RMutex gLock;
+RelayTiming gRelay;
 KObject* gHandles[kMaxHandles];
-KThread* gThreads[kMaxThreads];  // indexed by slot
+KThread* gThreads[kMaxThreads];
+TInt gThreadCount = 0;
 int64_t gExitedGuestCpuUs = 0;
 
 }  // namespace
@@ -25,8 +28,9 @@ void KObject::Release() {
 }
 
 void KEvent::Signal() {
+  if (signaled_) return;
   signaled_ = true;
-  WakeReady();
+  WakeReady(this);
 }
 
 void InitKernel() {
@@ -39,16 +43,25 @@ void Lock() { gLock.Wait(); }
 
 void Unlock() { gLock.Signal(); }
 
-void WakeReady() {
-  for (auto* t : gThreads) {
-    if (!t || !t->waiting || t->notified) continue;
-    const bool ready = t->arbiter_address
-                           ? t->arbiter_woken
-                           : ReadyIndex(t, t->wait_objects, t->wait_all) >= 0;
-    if (ready) {
+void WakeReady(const KObject* changed) {
+  for (auto* t : AllThreads()) {
+    if (!t->waiting || t->notified || t->arbiter_address) continue;
+    if (ReadyOnChange(t, t->wait_objects, t->wait_all, changed)) {
+      if (gpu::PerfDetailed() && changed && changed->type() == KType::kEvent &&
+          static_cast<const KEvent*>(changed)->relay) {
+        t->relay_signal_us = gpu::PerfNowUs();
+      }
       t->notified = true;
       t->wake.Signal();
     }
+  }
+}
+
+void WakeArbiter(KThread* t) {
+  t->arbiter_woken = true;
+  if (t->waiting && !t->notified) {
+    t->notified = true;
+    t->wake.Signal();
   }
 }
 
@@ -62,7 +75,17 @@ static void Block(TInt timeout) {
   } else {
     err = t->wake.Wait(timeout);
   }
+  const auto resumed = !err && gpu::PerfDetailed() ? gpu::PerfNowUs() : 0;
   Lock();
+  if (t->relay_signal_us && resumed >= t->relay_signal_us) {
+    const auto acquired = gpu::PerfNowUs();
+    if (acquired >= resumed) {
+      ++gRelay.samples;
+      gRelay.dispatch += resumed - t->relay_signal_us;
+      gRelay.relock += acquired - resumed;
+    }
+  }
+  t->relay_signal_us = 0;
   t->waiting = false;
   if (err == KErrTimedOut && t->notified) {
     // A signal arrived between timeout and reacquiring the lock.
@@ -125,33 +148,36 @@ bool CloseHandle(uint32_t handle) {
 
 KThread* CurrentThread() {
   const uint32_t base = CurrentSlotBase();
-  for (TInt i = 0; i < kMaxThreads; ++i) {
-    if (gThreads[i] && gThreads[i]->slot.base == base) {
-      return gThreads[i];
-    }
+  for (auto* t : AllThreads()) {
+    if (t->slot.base == base) return t;
   }
   Fatal("SVC from a thread without a slot", base);
 }
 
 void RegisterThread(KThread* thread) {
-  for (TInt i = 0; i < kMaxThreads; ++i) {
-    if (!gThreads[i]) {
-      const TInt err = thread->wake.CreateLocal(0);
-      if (err) Fatal("create thread wake", err);
-      gThreads[i] = thread;
-      thread->AddRef();
-      return;
-    }
-  }
-  Fatal("too many threads", kMaxThreads);
+  if (gThreadCount == kMaxThreads) Fatal("too many threads", kMaxThreads);
+  const TInt err = thread->wake.CreateLocal(0);
+  if (err) Fatal("create thread wake", err);
+  gThreads[gThreadCount++] = thread;
+  thread->AddRef();
 }
 
-std::span<KThread* const> AllThreads() { return gThreads; }
+std::span<KThread* const> AllThreads() {
+  return {gThreads, static_cast<unsigned>(gThreadCount)};
+}
 
 void AddExitedGuestCpuUs(int64_t cpu_us) {
   if (cpu_us > 0) {
     gExitedGuestCpuUs += cpu_us;
   }
+}
+
+RelayTiming TakeRelayTiming() {
+  Lock();
+  const auto result = gRelay;
+  gRelay = {};
+  Unlock();
+  return result;
 }
 
 int64_t GuestCpuTimeUs() {

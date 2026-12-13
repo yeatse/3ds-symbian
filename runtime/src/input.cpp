@@ -15,8 +15,8 @@ enum ScanCode : int {
   kHash = 0x7F,
   kDevice1 = 0xA5,  // right soft key
   kDevice3 = 0xA7,  // select / Enter
-  kApplication0 = 0xB4,  // call
-  kApplication1 = 0xB5,  // end
+  kApplication0 = 0xB4,  // EKA2L1 application shortcut 0
+  kApplication1 = 0xB5,  // EKA2L1 application shortcut 1
   kEnter = 0x03,
 };
 

@@ -83,7 +83,7 @@ void ExitCurrentThread() {
   }
   thread->exited_ = true;
   RDebug::Printf("OOT3D thread %u exits", thread->id);
-  WakeReady();
+  WakeReady(thread);
   Unlock();
   User::Exit(KErrNone);
 }
@@ -202,10 +202,9 @@ void ArbitrateAddress(SvcFrame& f) {
       if (!best) {
         break;
       }
-      best->arbiter_woken = true;
+      WakeArbiter(best);
       --left;
     }
-    WakeReady();
     return;
   }
   if (type > 4) {
@@ -311,7 +310,7 @@ void Dispatch(uint32_t number, SvcFrame& f) {
       RecentSvc& recent = gRecent[gRecentNext++ % kRecent];
       recent = {self->id, number, {f.r[0], f.r[1], f.r[2], f.r[3]}, f.lr};
       self->last_svc = number;
-      Mem::Copy(self->last_args, f.r, sizeof self->last_args);
+      __builtin_memcpy(self->last_args, f.r, sizeof self->last_args);
       self->last_lr = f.lr;
       self->last_sp = reinterpret_cast<uint32_t>(&f + 1);
     }
@@ -502,7 +501,6 @@ void Fatal(const char* what, uint32_t detail) {
 }
 
 [[noreturn]] void StartMainThread(uint32_t entry) {
-  InitKernel();
   RegisterServices();
   KThread* thread = new KThread;
   thread->id = gNextThreadId++;
@@ -513,7 +511,9 @@ void Fatal(const char* what, uint32_t detail) {
   if (thread->host.Open(RThread().Id(), EOwnerProcess) == KErrNone) {
     thread->has_host_handle = true;
   }
+  Lock();
   RegisterThread(thread);
+  Unlock();
   RDebug::Printf("OOT3D enter _start=0x%08x sp=0x%08x", entry,
                  thread->slot.top);
   const uint32_t result = oot3d_call_on_stack(entry, thread->slot.top, 0);

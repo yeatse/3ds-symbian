@@ -26,14 +26,14 @@ TInt Entry(TAny* p) {
 }  // namespace
 
 void StartHostThread(const TDesC& name, TThreadFunction function, TAny* arg,
-                     TInt stack_size) {
+                     TInt stack_size, TThreadPriority priority) {
   auto* start = new Start{function, arg};
   RThread thread;
   const TInt err = thread.Create(name, Entry, stack_size, nullptr, start);
   if (err != KErrNone) {
     Fatal("create host thread", static_cast<uint32_t>(err));
   }
-  thread.SetPriority(EPriorityMore);
+  thread.SetPriority(priority);
   thread.Resume();
   thread.Close();
 }

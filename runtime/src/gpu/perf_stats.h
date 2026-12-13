@@ -10,14 +10,17 @@ namespace oot3d::gpu {
 
 extern bool gPerfEnabled;
 extern bool gPerfDetailed;
+extern bool gDrawTiming;
 extern int gPerfHudMode;
 
 void ConfigurePerf(int show_fps, int perf_log);
 
 inline bool PerfEnabled() { return gPerfEnabled; }
 inline bool PerfDetailed() { return gPerfDetailed; }
+inline bool PerfDrawTiming() { return gDrawTiming; }
 inline int PerfHudMode() { return gPerfHudMode; }
 
+std::int64_t PerfGpuCpuUs();
 std::uint64_t PerfNowUs();
 
 // Owned exclusively by GpuThread (zero atomics needed for per-draw counters).
@@ -32,6 +35,8 @@ struct PerfFrameAccum {
   std::uint64_t compile_us = 0;
   std::uint64_t uniform_us = 0;
   std::uint64_t tex_us = 0;
+  std::uint64_t lut_us = 0;  // Included in tex_us.
+  std::uint64_t hash_us = 0;  // Included in tex_us.
   std::uint64_t state_us = 0;
   std::uint64_t attr_us = 0;
   std::uint64_t draw_us = 0;
@@ -43,6 +48,39 @@ struct PerfFrameAccum {
   std::uint32_t gs_draws = 0;
   std::uint32_t verts = 0;
   std::uint32_t vbuf_bytes = 0;
+  std::uint32_t vbo_check_bytes = 0;
+  std::uint32_t vbo_upload_bytes = 0;
+  std::uint32_t vbo_reuse_bytes = 0;
+  std::uint64_t pre_cmd_wait_us = 0;
+  std::uint64_t post_transfer_wait_us = 0;
+  std::uint64_t csv_write_us = 0;
+  std::uint64_t after_list_us[5] = {};
+  std::uint32_t vblank_gaps[4] = {};
+  std::uint32_t merged_presents = 0;
+  std::uint64_t present_queue_us = 0;
+  std::uint32_t index_reuse = 0;
+  std::uint32_t ebo_upload_bytes = 0, ebo_reuse_bytes = 0;
+  std::uint32_t program_hash_hits = 0;
+  std::uint32_t peak_check_bytes = 0;
+  std::uint32_t empty_presents = 0, gap_bytes = 0;
+  std::uint32_t presents_with_backlog = 0, deferred_commands = 0;
+  std::uint32_t prefix_rows = 0, range_queries = 0;
+  std::uint32_t long_l2_n = 0;
+  std::uint64_t long_l2_wall_us = 0, long_l2_cpu_us = 0;
+  std::uint32_t uniform_rows = 0, saved_rows = 0;
+  std::uint32_t pad_mask = 0, touch_events = 0;
+  std::uint32_t page_bytes = 0, periodic_bytes = 0;
+  std::uint32_t list5_samples = 0;
+  std::uint64_t list5_elapsed_us = 0;
+  std::uint32_t list5_by_33ms = 0;
+  std::uint32_t list5_gap3_by_33ms = 0;
+  std::uint32_t gap3_order = 0;
+  std::uint32_t gap3_submit2 = 0;
+  std::uint32_t gap3_done2 = 0;
+  std::uint32_t gap3_transfer = 0;
+  std::uint32_t gap3_transfer2 = 0;
+  ListTiming late5, other5;
+  ListPrefix late_prefix, other_prefix;
   std::uint32_t skin_draws = 0;
   std::uint32_t skin_verts = 0;
   std::uint32_t fog_draws = 0;

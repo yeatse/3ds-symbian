@@ -19,13 +19,19 @@ static_assert(!std::is_copy_constructible_v<Refs>);
 
 int main() {
   int thread = 0;
-  MockObject a, b;
+  MockObject a, b, unrelated;
   MockObject* pair[] = {&a, &b};
   const std::span<MockObject*> targets(pair);
   for (int mask = 0; mask < 4; ++mask) {
     a.blocked = mask & 1;
     b.blocked = mask & 2;
     assert(oot3d::ReadyIndex(&thread, targets, true) == (mask ? -1 : 0));
+    for (auto* changed : pair) {
+      assert(oot3d::ReadyOnChange(&thread, targets, true, changed) == !mask);
+      assert(oot3d::ReadyOnChange(&thread, targets, false, changed) == !changed->blocked);
+    }
+    assert(!oot3d::ReadyOnChange(&thread, targets, false, &unrelated));
+    assert(!oot3d::ReadyOnChange(&thread, targets, true, &unrelated));
     const int first = !a.blocked ? 0 : !b.blocked ? 1 : -1;
     assert(oot3d::ReadyIndex(&thread, targets, false) == first);
   }

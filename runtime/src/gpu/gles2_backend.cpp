@@ -15,6 +15,7 @@
 
 #include "audio/audio_out.h"
 #include "controls.h"
+#include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
 #include "gpu/pad_overlay.h"
 #include "gpu/perf_hud.h"
@@ -48,9 +49,35 @@ RFastLock gQueueLock;
 RSemaphore gWork;
 RSemaphore gReady;
 uint32_t gQueue[kQueueSlots][8];
+uint64_t gSubmitted[kQueueSlots] = {};
+uint64_t gDequeuedStamp = 0, gList5Submit = 0, gList5Start = 0;
 uint32_t gHead = 0;
 uint32_t gCount = 0;
-bool gPresent = false;
+PresentBoundary gPresent;
+FrameOrder gOrder;
+uint32_t gPresentVBlank = 0, gMerged = 0;
+uint64_t gPresentTime = 0;
+// Only the GPU thread reads or writes these timestamps.
+uint64_t gPreviousRequest = 0, gList5Done = 0;
+uint64_t gFirstSubmit = 0, gSwapEnd = 0, gSecondCallback = 0;
+int64_t gList2CpuUs = -1;
+uint64_t gList2Stages[6];
+uint32_t gList2GapBytes;
+uint32_t gList2TexBytes, gList2VboBytes, gList2PageBytes, gList2PeriodicBytes;
+
+void List2Stages(bool finish) {
+  const auto& a = PerfAccum();
+  gList2TexBytes = a.tex_hash_bytes - (finish ? gList2TexBytes : 0);
+  gList2VboBytes = a.vbo_check_bytes - (finish ? gList2VboBytes : 0);
+  gList2GapBytes = a.gap_bytes - (finish ? gList2GapBytes : 0);
+  gList2PageBytes = a.page_bytes - (finish ? gList2PageBytes : 0);
+  gList2PeriodicBytes = a.periodic_bytes - (finish ? gList2PeriodicBytes : 0);
+  const uint64_t now[] = {a.prog_us, a.uniform_us, a.tex_us,
+                          a.state_us, a.attr_us, a.draw_us};
+  for (int i = 0; i < 6; ++i)
+    gList2Stages[i] = finish ? now[i] - gList2Stages[i] : now[i];
+}
+uint64_t gListStarts[4] = {}, gListEnds[4] = {};
 bool gWorkPending = false;
 ScreenSource gTop;
 ScreenSource gBottom;
@@ -197,22 +224,47 @@ void Execute(const uint32_t* command) {
   switch (command[0] & 0xFF) {
     case 0:  // RequestDma(src, dst, size)
       if (command[3]) {
+        gDirtyPages.Mark(command[2], command[3]);
         std::memmove(GuestPointer(command[2], command[3]),
                      GuestPointer(command[1], command[3]), command[3]);
       }
-      gComplete(kDma);
+      gComplete(kDma, false);
       if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
-    case 1:  // SubmitGpuCommandList(addr, size, ...)
+    case 1: {  // SubmitGpuCommandList(addr, size, ...)
+      const auto cpu = detailed && PerfAccum().cmd_lists == 1
+                           ? PerfGpuCpuUs()
+                           : -1;
+      if (cpu >= 0) List2Stages(false);
       RunCommandList(command[1], command[2]);
-      gComplete(kP3d);
+      const auto callback = detailed && PerfAccum().cmd_lists == 1 ? PerfNowUs() : 0;
+      gComplete(kP3d, false);
       if (PerfEnabled()) {
         auto& acc = PerfAccum();
         ++acc.cmd_lists;
         acc.cmd_bytes += command[2];
-        if (detailed) acc.cmd_us += PerfNowUs() - t0;
+        if (detailed) {
+          const auto done = PerfNowUs();
+          if (acc.cmd_lists == 1) gFirstSubmit = gDequeuedStamp;
+          if (acc.cmd_lists == 2) {
+            gSecondCallback = done >= callback ? done - callback : 0;
+            const auto end = cpu >= 0 ? PerfGpuCpuUs() : -1;
+            if (cpu >= 0) List2Stages(true);
+            gList2CpuUs = cpu >= 0 && end >= cpu ? end - cpu : -1;
+          }
+          acc.cmd_us += done - t0;
+          if (acc.cmd_lists <= 4) {
+            gListStarts[acc.cmd_lists - 1] = t0;
+            gListEnds[acc.cmd_lists - 1] = done;
+          } else if (acc.cmd_lists == 5) {
+            gList5Submit = gDequeuedStamp;
+            gList5Start = t0;
+            gList5Done = done;
+          }
+        }
       }
       return;
+    }
     case 2: {  // MemoryFill: buf0 start/value/end, buf1 start/value/end,
                // control0 | control1 << 16
       bool hit0 = false;
@@ -228,9 +280,9 @@ void Execute(const uint32_t* command) {
       }
       // With both buffers set only PSC0 is raised.
       if (command[1]) {
-        gComplete(kPsc0);
+        gComplete(kPsc0, false);
       } else if (command[4]) {
-        gComplete(kPsc1);
+        gComplete(kPsc1, false);
       }
       if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
@@ -239,12 +291,12 @@ void Execute(const uint32_t* command) {
       if (!TransferFromTarget(command)) {
         DisplayTransfer(command);
       }
-      gComplete(kPpf);
+      gComplete(kPpf, true);
       if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
     case 4:
       TextureCopy(command);
-      gComplete(kPpf);
+      gComplete(kPpf, false);
       if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
     default:
@@ -376,6 +428,7 @@ class Presenter {
 
   void Draw(const Layout& layout, const ScreenSource& top,
             const ScreenSource& bottom, const input::Controls& controls) {
+    PrepareClientArrays();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -520,10 +573,23 @@ class Presenter {
   uint16_t pixels_[kColumn * kTopColumns];
 };
 
+struct FlushRange {
+  uint32_t addr, size;
+};
+FlushRange gFlushes[64];
+uint32_t gFlushCount = 0;
+
 bool PopCommand(uint32_t* command) {
   gQueueLock.Wait();
-  const bool any = gCount != 0;
+  const bool any = gPresent.Pop(gCount);
   if (any) {
+    for (uint32_t i = 0; i < gFlushCount; ++i) {
+      gDirtyPages.Mark(gFlushes[i].addr, gFlushes[i].size);
+    }
+    gFlushCount = 0;
+  }
+  if (any) {
+    gDequeuedStamp = gSubmitted[gHead];
     std::memcpy(command, gQueue[gHead], sizeof(gQueue[0]));
     gHead = (gHead + 1) % kQueueSlots;
     --gCount;
@@ -534,12 +600,82 @@ bool PopCommand(uint32_t* command) {
 
 bool TakePresent(ScreenSource* top, ScreenSource* bottom) {
   gQueueLock.Wait();
-  const bool any = gPresent;
-  gPresent = false;
+  if (!gPresent.Take()) {
+    gQueueLock.Signal();
+    return false;
+  }
+  if (PerfDetailed()) {
+    if (gCount) ++PerfAccum().presents_with_backlog;
+    PerfAccum().deferred_commands += gCount;
+    static uint32_t previous = 0;
+    const uint32_t gap = gPresentVBlank - previous;
+    auto& acc = PerfAccum();
+    if (gFrames && gap) ++acc.vblank_gaps[gap >= 4 ? 3 : gap - 1];
+    if (gFrames && !gMerged && gap == 3 &&
+        gOrder.submitted == 5 && gOrder.completed == 5) {
+      ++acc.gap3_order;
+      acc.gap3_submit2 += gOrder.BeforeSecond(gOrder.submit_tick, previous);
+      acc.gap3_done2 += gOrder.BeforeSecond(gOrder.complete_tick, previous);
+      if (gOrder.transfers) {
+        ++acc.gap3_transfer;
+        acc.gap3_transfer2 += gOrder.BeforeSecond(gOrder.transfer_tick, previous);
+      }
+    }
+    if (gPreviousRequest && !gMerged && acc.cmd_lists == 5 &&
+        gList5Done >= gPreviousRequest && gList5Done <= gPresentTime) {
+      const auto elapsed = gList5Done - gPreviousRequest;
+      if (gList5Submit >= gPreviousRequest && gList5Submit <= gList5Start &&
+          gList5Start <= gList5Done) {
+        auto& prefix = gap == 3 ? acc.late_prefix : acc.other_prefix;
+        prefix.Record(gPreviousRequest, gList5Submit, gListStarts, gListEnds);
+        auto& split = gap == 3 ? acc.late5 : acc.other5;
+        split.First(gPreviousRequest, gFirstSubmit, gListStarts[0], gSwapEnd, gSecondCallback);
+        if (gList2CpuUs >= 0 && gListStarts[1] >= gPreviousRequest &&
+            gListEnds[1] >= gListStarts[1] && gListEnds[1] <= gList5Start) {
+          const auto wall = gListEnds[1] - gListStarts[1];
+          if (wall >= 33334) {
+            ++acc.long_l2_n;
+            acc.long_l2_wall_us += wall;
+            acc.long_l2_cpu_us += gList2CpuUs;
+          }
+          ++split.cpu_samples;
+          split.list2_wall_us += gListEnds[1] - gListStarts[1];
+          split.list2_cpu_us += gList2CpuUs;
+          split.tex_bytes += gList2TexBytes;
+          split.vbo_bytes += gList2VboBytes;
+          split.gap_bytes += gList2GapBytes;
+          split.page_bytes += gList2PageBytes;
+          split.periodic_bytes += gList2PeriodicBytes;
+          for (int i = 0; i < 6; ++i) split.stages[i] += gList2Stages[i];
+        }
+        ++split.samples;
+        split.submit_us += gList5Submit - gPreviousRequest;
+        split.queue_us += gList5Start - gList5Submit;
+        split.run_us += gList5Done - gList5Start;
+      }
+      ++acc.list5_samples;
+      acc.list5_elapsed_us += elapsed;
+      if (elapsed <= 33334) {
+        ++acc.list5_by_33ms;
+        if (gap == 3) ++acc.list5_gap3_by_33ms;
+      }
+    }
+    gPreviousRequest = gPresentTime;
+    gList5Done = 0;
+    previous = gPresentVBlank;
+    acc.merged_presents += gMerged;
+    gMerged = 0;
+    const uint64_t now = PerfNowUs();
+    if (now >= gPresentTime) acc.present_queue_us += now - gPresentTime;
+  }
   *top = gTop;
   *bottom = gBottom;
+  // This wake may have covered both the present and the next batch.
+  const bool wake = gCount && !gWorkPending;
+  if (wake) gWorkPending = true;
   gQueueLock.Signal();
-  return any;
+  if (wake) gWork.Signal();
+  return true;
 }
 
 TInt GpuThread(TAny*) {
@@ -567,6 +703,7 @@ TInt GpuThread(TAny*) {
   Layout layout;
   layout.Update(size->width, size->height);
   input::Controls controls;
+  bool call_held = false;
   SetBottomVisible(controls.Bottom());
   presenter->Draw(layout, {}, {}, controls);
   Check((*context)->Swap(), "startup swap");
@@ -575,11 +712,23 @@ TInt GpuThread(TAny*) {
   uint32_t command[8];
   char hud_line1[64]{};
   char hud_line2[64]{};
+  bool after_transfer = false;
   for (;;) {
     const bool detailed = PerfDetailed();
     const uint64_t wait_t0 = detailed ? PerfNowUs() : 0;
     gWork.Wait(kPollUs);
-    if (detailed) PerfAccum().wait_us += PerfNowUs() - wait_t0;
+    if (detailed) {
+      auto& acc = PerfAccum();
+      const uint64_t elapsed = PerfNowUs() - wait_t0;
+      acc.wait_us += elapsed;
+      if (after_transfer) {
+        acc.post_transfer_wait_us += elapsed;
+      } else if (!acc.cmd_lists) {
+        acc.pre_cmd_wait_us += elapsed;
+      } else {
+        acc.after_list_us[acc.cmd_lists < 5 ? acc.cmd_lists - 1 : 4] += elapsed;
+      }
+    }
     gQueueLock.Wait();
     gWorkPending = false;
     gQueueLock.Signal();
@@ -588,6 +737,8 @@ TInt GpuThread(TAny*) {
     while (batch < 32 && PopCommand(command)) {
       ++batch;
       Execute(command);
+      if ((command[0] & 0xFF) == 3) after_transfer = true;
+      if ((command[0] & 0xFF) == 1) after_transfer = false;
     }
     ScreenSource top, bottom;
     if (batch < 32 && TakePresent(&top, &bottom)) {
@@ -596,7 +747,11 @@ TInt GpuThread(TAny*) {
       const uint64_t swap_t0 = detailed ? PerfNowUs() : 0;
       if (detailed) PerfAccum().present_us += swap_t0 - pres_t0;
       Check((*context)->Swap(), "swap");
-      if (detailed) PerfAccum().swap_us += PerfNowUs() - swap_t0;
+      if (detailed) {
+        gSwapEnd = PerfNowUs();
+        PerfAccum().swap_us += gSwapEnd - swap_t0;
+      }
+      after_transfer = false;
       ++gFrames;
       if ((gFrames & 31u) == 0) {
         CheckFrame("present draw");
@@ -613,7 +768,7 @@ TInt GpuThread(TAny*) {
     if (batch == 32) {
       bool wake = false;
       gQueueLock.Wait();
-      if ((gCount != 0 || gPresent) && !gWorkPending) {
+      if ((gCount != 0 || gPresent.pending) && !gWorkPending) {
         gWorkPending = true;
         wake = true;
       }
@@ -640,12 +795,16 @@ TInt GpuThread(TAny*) {
             if (down) {
               audio::VolumeKey(in.scan_code == EStdKeyIncVolume ? 1 : -1);
             }
+          } else if (in.scan_code == EStdKeyYes) {
+            if (down && !call_held && !in.repeats) controls.Toggle();
+            call_held = down;
           } else if (in.scan_code == kOverlayKey) {
             if (down && in.repeats == 0) {
               controls.Toggle();
             }
           } else {
             input::Key(in.scan_code, down);
+            if (detailed && down) PerfAccum().pad_mask |= input::Snapshot().buttons;
           }
           break;
         }
@@ -663,6 +822,11 @@ TInt GpuThread(TAny*) {
           const bool on_lcd = layout.ToBottom(in.x, in.y, &bx, &by);
           controls.Pointer(action, in.pointer, x * 640 / layout.view_w,
                            y * 360 / layout.view_h, on_lcd, bx, by);
+          if (detailed && in.kind == display::WindowInputKind::kPointerDown) {
+            const auto pad = input::Snapshot();
+            PerfAccum().pad_mask |= pad.buttons;
+            if (pad.touch) ++PerfAccum().touch_events;
+          }
           break;
         }
         case display::WindowInputKind::kCloseRequested:
@@ -682,10 +846,12 @@ TInt GpuThread(TAny*) {
           break;
         case display::WindowInputKind::kFocusLost:
           audio::VolumeFocus(false);
+          call_held = false;
           controls.Cancel();
           input::ReleaseKeys();
           break;
         case display::WindowInputKind::kDisplayChanged:
+          call_held = false;
           controls.Cancel();
           input::ReleaseKeys();
           Check((*context)->RefreshSurface(), "refresh surface");
@@ -714,11 +880,23 @@ void Start() {
       gReady.CreateLocal(0) != KErrNone) {
     Fatal("GPU queue", 0);
   }
-  StartHostThread(_L("gpu"), GpuThread, nullptr, 0x10000);
+  StartHostThread(_L("gpu"), GpuThread, nullptr, 0x10000, EPriorityNormal);
 }
 
 void WaitReady() {
   gReady.Wait();
+}
+
+void NotifyFlush(uint32_t addr, uint32_t size) {
+  if (!size || !gCacheMode) return;
+  gQueueLock.Wait();
+  if (gFlushCount == 64) {
+    gFlushCount = 1;
+    gFlushes[0] = {0, ~0u};
+  } else {
+    gFlushes[gFlushCount++] = {addr, size};
+  }
+  gQueueLock.Signal();
 }
 
 void Submit(const uint32_t* command) {
@@ -729,7 +907,9 @@ void Submit(const uint32_t* command) {
   if (gCount == kQueueSlots) {
     Fatal("GPU queue full", command[0]);
   }
-  std::memcpy(gQueue[(gHead + gCount) % kQueueSlots], command,
+  const uint32_t slot = (gHead + gCount) % kQueueSlots;
+  if (PerfDetailed() && (command[0] & 0xff) == 1) gSubmitted[slot] = PerfNowUs();
+  std::memcpy(gQueue[slot], command,
               sizeof(gQueue[0]));
   ++gCount;
   const bool wake = !gWorkPending;
@@ -740,14 +920,21 @@ void Submit(const uint32_t* command) {
   }
 }
 
-void Present(const ScreenSource& top, const ScreenSource& bottom) {
+void Present(const ScreenSource& top, const ScreenSource& bottom, uint32_t vblank,
+             const FrameOrder& order) {
   if (gAborting.load(std::memory_order_relaxed)) {
     return;
   }
   gQueueLock.Wait();
+  if (PerfDetailed()) {
+    gOrder = order;
+    gPresentVBlank = vblank;
+    gPresentTime = PerfNowUs();
+    if (gPresent.pending) ++gMerged;
+  }
   gTop = top;
   gBottom = bottom;
-  gPresent = true;
+  gPresent.Request(gCount);
   const bool wake = !gWorkPending;
   gWorkPending = true;
   gQueueLock.Signal();

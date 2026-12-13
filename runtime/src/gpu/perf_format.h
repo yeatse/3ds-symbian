@@ -7,6 +7,94 @@
 
 namespace oot3d::gpu {
 
+// Balance the two modes against linear drift over four CSV windows.
+constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
+  const auto phase = window & 3u;
+  return mode != 1 || phase == 0 || phase == 3;
+}
+
+struct ListTiming {
+  std::uint32_t samples = 0;
+  std::uint64_t submit_us = 0, queue_us = 0, run_us = 0;
+
+  std::uint32_t cpu_samples = 0;
+  std::uint64_t list2_wall_us = 0, list2_cpu_us = 0;
+
+  std::uint64_t stages[6] = {};
+  std::uint64_t tex_bytes = 0, vbo_bytes = 0;
+  std::uint64_t page_bytes = 0, periodic_bytes = 0, gap_bytes = 0;
+
+  std::uint32_t first_n = 0, queued_in_swap = 0;
+  std::uint64_t prepare = 0, queued = 0, swap_overlap = 0, callback = 0;
+
+  void First(std::uint64_t request, std::uint64_t submit, std::uint64_t start,
+             std::uint64_t swap_end, std::uint64_t callback_us) {
+    if (submit < request || start < submit || swap_end < request || swap_end > start)
+      return;
+    ++first_n;
+    prepare += submit - request;
+    queued += start - submit;
+    if (submit < swap_end) {
+      ++queued_in_swap;
+      swap_overlap += swap_end - submit;
+    }
+    callback += callback_us;
+  }
+
+  void Add(const ListTiming& src) {
+    first_n += src.first_n;
+    queued_in_swap += src.queued_in_swap;
+    prepare += src.prepare;
+    queued += src.queued;
+    swap_overlap += src.swap_overlap;
+    callback += src.callback;
+    samples += src.samples;
+    submit_us += src.submit_us;
+    queue_us += src.queue_us;
+    run_us += src.run_us;
+    cpu_samples += src.cpu_samples;
+    list2_wall_us += src.list2_wall_us;
+    list2_cpu_us += src.list2_cpu_us;
+    tex_bytes += src.tex_bytes;
+    vbo_bytes += src.vbo_bytes;
+    gap_bytes += src.gap_bytes;
+    page_bytes += src.page_bytes;
+    periodic_bytes += src.periodic_bytes;
+    for (int i = 0; i < 6; ++i) stages[i] += src.stages[i];
+  }
+};
+
+struct ListPrefix {
+  std::uint32_t samples = 0;
+  std::uint64_t first_us = 0, run_us[4] = {}, idle_us = 0;
+
+  void Add(const ListPrefix& src) {
+    samples += src.samples;
+    first_us += src.first_us;
+    for (unsigned i = 0; i < 4; ++i) run_us[i] += src.run_us[i];
+    idle_us += src.idle_us;
+  }
+
+  // Clip work to the interval ending at submission, not execution, of list 5.
+  void Record(std::uint64_t request, std::uint64_t submit,
+              const std::uint64_t* starts, const std::uint64_t* ends) {
+    if (submit < request || starts[0] < request) return;
+    for (unsigned i = 0; i < 4; ++i) {
+      if (ends[i] < starts[i] || (i && starts[i] < ends[i - 1])) return;
+    }
+    ++samples;
+    const auto first = starts[0] < submit ? starts[0] : submit;
+    first_us += first - request;
+    auto remaining = submit - first;
+    for (unsigned i = 0; i < 4 && starts[i] < submit; ++i) {
+      const auto dt = (ends[i] < submit ? ends[i] : submit) - starts[i];
+      run_us[i] += dt;
+      remaining -= dt;
+    }
+    idle_us += remaining;
+  }
+};
+
 struct PerfWindowSummary {
   std::uint32_t sec_ms = 0;
   std::uint32_t uptime_ms = 0;
@@ -18,6 +106,42 @@ struct PerfWindowSummary {
   std::uint32_t gs_draws = 0;
   std::uint32_t verts = 0;
   std::uint32_t vbuf_bytes = 0;
+  std::uint32_t vbo_check_bytes = 0;
+  std::uint32_t vbo_upload_bytes = 0;
+  std::uint32_t vbo_reuse_bytes = 0;
+  std::uint64_t pre_cmd_wait_us = 0;
+  std::uint64_t post_transfer_wait_us = 0;
+  std::uint64_t csv_write_us = 0;
+  std::uint64_t after_list_us[5] = {};
+  std::uint32_t vblank_gaps[4] = {};
+  std::uint32_t merged_presents = 0;
+  std::uint64_t present_queue_us = 0;
+  std::uint32_t index_reuse = 0;
+  std::uint32_t ebo_upload_bytes = 0, ebo_reuse_bytes = 0;
+  std::uint32_t program_hash_hits = 0;
+  std::uint32_t peak_check_bytes = 0;
+  std::uint32_t empty_presents = 0, gap_bytes = 0;
+  std::uint32_t presents_with_backlog = 0, deferred_commands = 0;
+  std::uint32_t prefix_rows = 0, range_queries = 0;
+  std::uint32_t long_l2_n = 0;
+  std::uint64_t long_l2_wall_us = 0, long_l2_cpu_us = 0;
+  std::uint32_t uniform_rows = 0, saved_rows = 0;
+  std::uint32_t pad_mask = 0, touch_events = 0;
+  std::uint32_t draw_timing = 1;
+  std::uint32_t relay_n = 0;
+  std::uint64_t relay_dispatch = 0, relay_relock = 0;
+  std::int32_t probe_cpu_us = -1;
+  std::uint32_t list5_samples = 0;
+  std::uint64_t list5_elapsed_us = 0;
+  std::uint32_t list5_by_33ms = 0;
+  std::uint32_t list5_gap3_by_33ms = 0;
+  std::uint32_t gap3_order = 0;
+  std::uint32_t gap3_submit2 = 0;
+  std::uint32_t gap3_done2 = 0;
+  std::uint32_t gap3_transfer = 0;
+  std::uint32_t gap3_transfer2 = 0;
+  ListTiming late5, other5;
+  ListPrefix late_prefix, other_prefix;
   std::uint32_t skin_draws = 0;
   std::uint32_t skin_verts = 0;
   std::uint32_t fog_draws = 0;
@@ -43,6 +167,8 @@ struct PerfWindowSummary {
   std::uint64_t compile_us = 0;
   std::uint64_t uniform_us = 0;
   std::uint64_t tex_us = 0;
+  std::uint64_t lut_us = 0;  // Included in tex_us.
+  std::uint64_t hash_us = 0;  // Included in tex_us.
   std::uint64_t state_us = 0;
   std::uint64_t attr_us = 0;
   std::uint64_t draw_us = 0;
@@ -102,6 +228,10 @@ inline void FormatHudLines(const PerfWindowSummary& s, int mode, char* line1,
   const std::uint32_t drw_ms = per_frame_ms(s.draw_us);
   const std::uint32_t tx_ms = per_frame_ms(s.tex_us);
   const std::uint32_t swp_ms = per_frame_ms(s.swap_us);
+  if (!s.draw_timing) {
+    std::snprintf(line2, n2, "CMD:%u DRW:-- TX:-- SWP:%u", cmd_ms, swp_ms);
+    return;
+  }
   if (s.total_cpu_pct >= 0) {
     std::snprintf(line2, n2, "CMD:%u DRW:%u TX:%u SWP:%u CPU:%d%%", cmd_ms,
                   drw_ms, tx_ms, swp_ms, static_cast<int>(s.total_cpu_pct));
@@ -120,7 +250,34 @@ inline const char* PerfCsvHeader() {
          "compile_us,uniform_us,tex_us,state_us,attr_us,draw_us,present_us,"
          "swap_us,wait_us,poll_us,svcs,tick_svcs,ipc_svcs,wait_svcs,fs_reads,"
          "fs_hits,fs_bytes,fs_io_us,dsp_mixes,dsp_mix_us,gpu_cpu_pct,"
-         "guest_cpu_pct,dsp_cpu_pct,total_cpu_pct";
+         "guest_cpu_pct,dsp_cpu_pct,total_cpu_pct,lut_us,hash_us,"
+         "vbo_upload_bytes,vbo_reuse_bytes,pre_cmd_wait_us,post_transfer_wait_us,vbo_check_bytes,"
+         "csv_write_us,after_list1_us,after_list2_us,after_list3_us,after_list4_us,after_list5plus_us,"
+         "vb_gap1,vb_gap2,vb_gap3,vb_gap4plus,merged_presents,present_queue_us,"
+         "index_reuse,list5_samples,list5_elapsed_us,list5_by_33ms,list5_gap3_by_33ms,"
+         "gap3_order,gap3_submit2,gap3_done2,gap3_transfer,gap3_transfer2,"
+         "gap3_n,gap3_submit_us,gap3_queue_us,gap3_run_us,"
+         "other_n,other_submit_us,other_queue_us,other_run_us,"
+         "gap3_prefix_n,gap3_first_us,gap3_l1_us,gap3_l2_us,gap3_l3_us,gap3_l4_us,gap3_between_us,"
+         "other_prefix_n,other_first_us,other_l1_us,other_l2_us,other_l3_us,other_l4_us,other_between_us,"
+         "gap3_l2_cpu_n,gap3_l2_full_us,gap3_l2_cpu_us,"
+         "other_l2_cpu_n,other_l2_full_us,other_l2_cpu_us,program_hash_hits,"
+         "gap3_l2_prog_us,gap3_l2_uniform_us,gap3_l2_tex_us,"
+         "gap3_l2_state_us,gap3_l2_attr_us,gap3_l2_draw_us,"
+         "other_l2_prog_us,other_l2_uniform_us,other_l2_tex_us,"
+         "other_l2_state_us,other_l2_attr_us,other_l2_draw_us,"
+         "gap3_l2_tex_bytes,gap3_l2_vbo_bytes,other_l2_tex_bytes,"
+         "other_l2_vbo_bytes,peak_check_bytes,"
+         "gap3_l2_page_bytes,gap3_l2_periodic_bytes,"
+         "other_l2_page_bytes,other_l2_periodic_bytes,"
+         "empty_presents,gap_check_bytes,gap3_l2_gap_bytes,other_l2_gap_bytes,"
+         "presents_with_backlog,deferred_commands,"
+         "uniform_rows,saved_rows,pad_mask,touch_events,draw_timing,"
+         "ebo_upload_bytes,ebo_reuse_bytes,probe_cpu_us,"
+         "long_l2_n,long_l2_wall_us,long_l2_cpu_us,"
+         "prefix_rows,range_queries,relay_n,relay_dispatch_us,relay_relock_us,"
+         "gap3_first_n,gap3_prepare_us,gap3_queued_us,gap3_before_swap_end,gap3_overlap_us,gap3_callback_us,"
+         "other_first_n,other_prepare_us,other_queued_us,other_before_swap_end,other_overlap_us,other_callback_us";
 }
 
 inline int FormatPerfCsvRow(const PerfWindowSummary& s, char* out,
@@ -132,7 +289,12 @@ inline int FormatPerfCsvRow(const PerfWindowSummary& s, char* out,
       out, cap,
       "%u,%u,%u,%u.%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,"
       "%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
-      "%llu,%u,%u,%u,%u,%u,%u,%u,%llu,%u,%llu,%d,%d,%d,%d\n",
+      "%llu,%u,%u,%u,%u,%u,%u,%u,%llu,%u,%llu,%d,%d,%d,%d,%llu,%llu,%u,%u,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%u,%u,%llu,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%llu,%llu,%u,%llu,%llu,%llu,"
+      "%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,"
+      "%u,%llu,%llu,%u,%llu,%llu,%u,"
+      "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
+      "%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%u,%u,%llu,%llu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%llu,%llu,%u,%u,%u,%llu,%llu,"
+      "%u,%llu,%llu,%u,%llu,%llu,%u,%llu,%llu,%u,%llu,%llu\n",
       s.uptime_ms, s.sec_ms, s.frames, fps_tenths / 10, fps_tenths % 10,
       s.cmd_lists, s.cmd_bytes, s.draws, s.skipped_bottom, s.gs_draws, s.verts,
       s.vbuf_bytes, s.skin_draws, s.skin_verts, s.fog_draws, s.blend_draws,
@@ -156,7 +318,88 @@ inline int FormatPerfCsvRow(const PerfWindowSummary& s, char* out,
       static_cast<unsigned long long>(s.fs_io_us), s.dsp_mixes,
       static_cast<unsigned long long>(s.dsp_mix_us),
       static_cast<int>(s.gpu_cpu_pct), static_cast<int>(s.guest_cpu_pct),
-      static_cast<int>(s.dsp_cpu_pct), static_cast<int>(s.total_cpu_pct));
+      static_cast<int>(s.dsp_cpu_pct), static_cast<int>(s.total_cpu_pct),
+      static_cast<unsigned long long>(s.lut_us),
+      static_cast<unsigned long long>(s.hash_us),
+      s.vbo_upload_bytes, s.vbo_reuse_bytes,
+      static_cast<unsigned long long>(s.pre_cmd_wait_us),
+      static_cast<unsigned long long>(s.post_transfer_wait_us), s.vbo_check_bytes,
+      static_cast<unsigned long long>(s.csv_write_us),
+      static_cast<unsigned long long>(s.after_list_us[0]),
+      static_cast<unsigned long long>(s.after_list_us[1]),
+      static_cast<unsigned long long>(s.after_list_us[2]),
+      static_cast<unsigned long long>(s.after_list_us[3]),
+      static_cast<unsigned long long>(s.after_list_us[4]),
+      s.vblank_gaps[0], s.vblank_gaps[1], s.vblank_gaps[2], s.vblank_gaps[3],
+      s.merged_presents, static_cast<unsigned long long>(s.present_queue_us),
+      s.index_reuse, s.list5_samples, static_cast<unsigned long long>(s.list5_elapsed_us),
+      s.list5_by_33ms, s.list5_gap3_by_33ms,
+      s.gap3_order, s.gap3_submit2, s.gap3_done2, s.gap3_transfer, s.gap3_transfer2,
+      s.late5.samples, static_cast<unsigned long long>(s.late5.submit_us),
+      static_cast<unsigned long long>(s.late5.queue_us),
+      static_cast<unsigned long long>(s.late5.run_us),
+      s.other5.samples, static_cast<unsigned long long>(s.other5.submit_us),
+      static_cast<unsigned long long>(s.other5.queue_us),
+      static_cast<unsigned long long>(s.other5.run_us),
+      s.late_prefix.samples,
+      static_cast<unsigned long long>(s.late_prefix.first_us),
+      static_cast<unsigned long long>(s.late_prefix.run_us[0]),
+      static_cast<unsigned long long>(s.late_prefix.run_us[1]),
+      static_cast<unsigned long long>(s.late_prefix.run_us[2]),
+      static_cast<unsigned long long>(s.late_prefix.run_us[3]),
+      static_cast<unsigned long long>(s.late_prefix.idle_us),
+      s.other_prefix.samples,
+      static_cast<unsigned long long>(s.other_prefix.first_us),
+      static_cast<unsigned long long>(s.other_prefix.run_us[0]),
+      static_cast<unsigned long long>(s.other_prefix.run_us[1]),
+      static_cast<unsigned long long>(s.other_prefix.run_us[2]),
+      static_cast<unsigned long long>(s.other_prefix.run_us[3]),
+      static_cast<unsigned long long>(s.other_prefix.idle_us),
+      s.late5.cpu_samples,
+      static_cast<unsigned long long>(s.late5.list2_wall_us),
+      static_cast<unsigned long long>(s.late5.list2_cpu_us),
+      s.other5.cpu_samples,
+      static_cast<unsigned long long>(s.other5.list2_wall_us),
+      static_cast<unsigned long long>(s.other5.list2_cpu_us), s.program_hash_hits,
+      static_cast<unsigned long long>(s.late5.stages[0]),
+      static_cast<unsigned long long>(s.late5.stages[1]),
+      static_cast<unsigned long long>(s.late5.stages[2]),
+      static_cast<unsigned long long>(s.late5.stages[3]),
+      static_cast<unsigned long long>(s.late5.stages[4]),
+      static_cast<unsigned long long>(s.late5.stages[5]),
+      static_cast<unsigned long long>(s.other5.stages[0]),
+      static_cast<unsigned long long>(s.other5.stages[1]),
+      static_cast<unsigned long long>(s.other5.stages[2]),
+      static_cast<unsigned long long>(s.other5.stages[3]),
+      static_cast<unsigned long long>(s.other5.stages[4]),
+      static_cast<unsigned long long>(s.other5.stages[5]),
+      static_cast<unsigned long long>(s.late5.tex_bytes),
+      static_cast<unsigned long long>(s.late5.vbo_bytes),
+      static_cast<unsigned long long>(s.other5.tex_bytes),
+      static_cast<unsigned long long>(s.other5.vbo_bytes), s.peak_check_bytes,
+      static_cast<unsigned long long>(s.late5.page_bytes),
+      static_cast<unsigned long long>(s.late5.periodic_bytes),
+      static_cast<unsigned long long>(s.other5.page_bytes),
+      static_cast<unsigned long long>(s.other5.periodic_bytes),
+      s.empty_presents, s.gap_bytes,
+      static_cast<unsigned long long>(s.late5.gap_bytes),
+      static_cast<unsigned long long>(s.other5.gap_bytes),
+      s.presents_with_backlog, s.deferred_commands, s.uniform_rows,
+      s.saved_rows, s.pad_mask, s.touch_events, s.draw_timing,
+      s.ebo_upload_bytes, s.ebo_reuse_bytes, s.probe_cpu_us,
+      s.long_l2_n, static_cast<unsigned long long>(s.long_l2_wall_us),
+      static_cast<unsigned long long>(s.long_l2_cpu_us),
+      s.prefix_rows, s.range_queries, s.relay_n,
+      static_cast<unsigned long long>(s.relay_dispatch),
+      static_cast<unsigned long long>(s.relay_relock),
+      s.late5.first_n, static_cast<unsigned long long>(s.late5.prepare),
+      static_cast<unsigned long long>(s.late5.queued), s.late5.queued_in_swap,
+      static_cast<unsigned long long>(s.late5.swap_overlap),
+      static_cast<unsigned long long>(s.late5.callback),
+      s.other5.first_n, static_cast<unsigned long long>(s.other5.prepare),
+      static_cast<unsigned long long>(s.other5.queued), s.other5.queued_in_swap,
+      static_cast<unsigned long long>(s.other5.swap_overlap),
+      static_cast<unsigned long long>(s.other5.callback));
   if (n < 0) {
     return 0;
   }

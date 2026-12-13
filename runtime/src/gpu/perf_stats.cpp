@@ -14,11 +14,14 @@ namespace oot3d::gpu {
 
 bool gPerfEnabled = false;
 bool gPerfDetailed = false;
+bool gDrawTiming = false;
 int gPerfHudMode = 0;
 
 namespace {
 
 int gPerfLogMode = 0;
+uint32_t gTimingWindow = 0;
+bool gHudFullyTimed = true;
 PerfFrameAccum gAccum;
 
 std::atomic<uint32_t> gSvcs{0};
@@ -72,6 +75,19 @@ int64_t CurrentGpuCpuUs() {
   return cpu.Int64();
 }
 
+// Fixed dependent arithmetic, once per CSV window, outside command timing.
+int32_t ProbeCpuUs() {
+  const auto start = CurrentGpuCpuUs();
+  if (start < 0) return -1;
+  uint32_t x = 0x3715u;
+  for (unsigned i = 0; i < 32768; ++i) {
+    x = (x ^ (x >> 13)) * 0x9e3779b9u + i;
+    __asm__ volatile("" : "+r"(x));
+  }
+  const auto end = CurrentGpuCpuUs();
+  return end > start ? static_cast<int32_t>(end - start) : -1;
+}
+
 int32_t DeltaPct(int64_t cur, int64_t* prev, uint64_t wall_us) {
   if (cur < 0 || !wall_us) {
     *prev = cur;
@@ -98,6 +114,8 @@ void AddAccum(PerfFrameAccum& dst, const PerfFrameAccum& src) {
   dst.compile_us += src.compile_us;
   dst.uniform_us += src.uniform_us;
   dst.tex_us += src.tex_us;
+  dst.lut_us += src.lut_us;
+  dst.hash_us += src.hash_us;
   dst.state_us += src.state_us;
   dst.attr_us += src.attr_us;
   dst.draw_us += src.draw_us;
@@ -108,6 +126,48 @@ void AddAccum(PerfFrameAccum& dst, const PerfFrameAccum& src) {
   dst.gs_draws += src.gs_draws;
   dst.verts += src.verts;
   dst.vbuf_bytes += src.vbuf_bytes;
+  dst.vbo_upload_bytes += src.vbo_upload_bytes;
+  dst.vbo_check_bytes += src.vbo_check_bytes;
+  dst.vbo_reuse_bytes += src.vbo_reuse_bytes;
+  dst.pre_cmd_wait_us += src.pre_cmd_wait_us;
+  for (int i = 0; i < 4; ++i) dst.vblank_gaps[i] += src.vblank_gaps[i];
+  dst.merged_presents += src.merged_presents;
+  dst.present_queue_us += src.present_queue_us;
+  dst.index_reuse += src.index_reuse;
+  dst.ebo_upload_bytes += src.ebo_upload_bytes;
+  dst.ebo_reuse_bytes += src.ebo_reuse_bytes;
+  dst.program_hash_hits += src.program_hash_hits;
+  dst.empty_presents += src.empty_presents;
+  dst.presents_with_backlog += src.presents_with_backlog;
+  dst.deferred_commands += src.deferred_commands;
+  dst.uniform_rows += src.uniform_rows;
+  dst.saved_rows += src.saved_rows;
+  dst.long_l2_n += src.long_l2_n;
+  dst.prefix_rows += src.prefix_rows;
+  dst.range_queries += src.range_queries;
+  dst.long_l2_wall_us += src.long_l2_wall_us;
+  dst.long_l2_cpu_us += src.long_l2_cpu_us;
+  dst.pad_mask |= src.pad_mask;
+  dst.touch_events += src.touch_events;
+  dst.gap_bytes += src.gap_bytes;
+  const auto checked = src.tex_hash_bytes + src.vbo_check_bytes;
+  if (checked > dst.peak_check_bytes) dst.peak_check_bytes = checked;
+  dst.list5_samples += src.list5_samples;
+  dst.list5_elapsed_us += src.list5_elapsed_us;
+  dst.list5_by_33ms += src.list5_by_33ms;
+  dst.list5_gap3_by_33ms += src.list5_gap3_by_33ms;
+  dst.gap3_order += src.gap3_order;
+  dst.gap3_submit2 += src.gap3_submit2;
+  dst.gap3_done2 += src.gap3_done2;
+  dst.gap3_transfer += src.gap3_transfer;
+  dst.late5.Add(src.late5);
+  dst.other5.Add(src.other5);
+  dst.late_prefix.Add(src.late_prefix);
+  dst.other_prefix.Add(src.other_prefix);
+  dst.gap3_transfer2 += src.gap3_transfer2;
+  dst.csv_write_us += src.csv_write_us;
+  for (int i = 0; i < 5; ++i) dst.after_list_us[i] += src.after_list_us[i];
+  dst.post_transfer_wait_us += src.post_transfer_wait_us;
   dst.skin_draws += src.skin_draws;
   dst.skin_verts += src.skin_verts;
   dst.fog_draws += src.fog_draws;
@@ -140,6 +200,47 @@ void FillGpuAndCpuFields(PerfWindowSummary& out, const PerfFrameAccum& a,
   out.gs_draws = a.gs_draws;
   out.verts = a.verts;
   out.vbuf_bytes = a.vbuf_bytes;
+  out.vbo_upload_bytes = a.vbo_upload_bytes;
+  out.vbo_check_bytes = a.vbo_check_bytes;
+  out.vbo_reuse_bytes = a.vbo_reuse_bytes;
+  out.pre_cmd_wait_us = a.pre_cmd_wait_us;
+  for (int i = 0; i < 4; ++i) out.vblank_gaps[i] = a.vblank_gaps[i];
+  out.merged_presents = a.merged_presents;
+  out.present_queue_us = a.present_queue_us;
+  out.index_reuse = a.index_reuse;
+  out.ebo_upload_bytes = a.ebo_upload_bytes;
+  out.ebo_reuse_bytes = a.ebo_reuse_bytes;
+  out.program_hash_hits = a.program_hash_hits;
+  out.peak_check_bytes = a.peak_check_bytes;
+  out.empty_presents = a.empty_presents;
+  out.presents_with_backlog = a.presents_with_backlog;
+  out.deferred_commands = a.deferred_commands;
+  out.uniform_rows = a.uniform_rows;
+  out.saved_rows = a.saved_rows;
+  out.long_l2_n = a.long_l2_n;
+  out.prefix_rows = a.prefix_rows;
+  out.range_queries = a.range_queries;
+  out.long_l2_wall_us = a.long_l2_wall_us;
+  out.long_l2_cpu_us = a.long_l2_cpu_us;
+  out.pad_mask = a.pad_mask;
+  out.touch_events = a.touch_events;
+  out.gap_bytes = a.gap_bytes;
+  out.list5_samples = a.list5_samples;
+  out.list5_elapsed_us = a.list5_elapsed_us;
+  out.list5_by_33ms = a.list5_by_33ms;
+  out.list5_gap3_by_33ms = a.list5_gap3_by_33ms;
+  out.gap3_order = a.gap3_order;
+  out.gap3_submit2 = a.gap3_submit2;
+  out.gap3_done2 = a.gap3_done2;
+  out.gap3_transfer = a.gap3_transfer;
+  out.late5 = a.late5;
+  out.other5 = a.other5;
+  out.late_prefix = a.late_prefix;
+  out.other_prefix = a.other_prefix;
+  out.gap3_transfer2 = a.gap3_transfer2;
+  out.csv_write_us = a.csv_write_us;
+  for (int i = 0; i < 5; ++i) out.after_list_us[i] = a.after_list_us[i];
+  out.post_transfer_wait_us = a.post_transfer_wait_us;
   out.skin_draws = a.skin_draws;
   out.skin_verts = a.skin_verts;
   out.fog_draws = a.fog_draws;
@@ -165,6 +266,8 @@ void FillGpuAndCpuFields(PerfWindowSummary& out, const PerfFrameAccum& a,
   out.compile_us = a.compile_us;
   out.uniform_us = a.uniform_us;
   out.tex_us = a.tex_us;
+  out.lut_us = a.lut_us;
+  out.hash_us = a.hash_us;
   out.state_us = a.state_us;
   out.attr_us = a.attr_us;
   out.draw_us = a.draw_us;
@@ -184,7 +287,7 @@ void ResetCounters(PerfFrameAccum& a) {
   const uint32_t total_progs = a.total_programs;
   const uint32_t tex_cnt = a.tex_count;
   const uint32_t tex_vram = a.tex_vram_bytes;
-  std::memset(&a, 0, sizeof(a));
+  a = {};
   a.total_programs = total_progs;
   a.tex_count = tex_cnt;
   a.tex_vram_bytes = tex_vram;
@@ -194,10 +297,15 @@ void ResetCounters(PerfFrameAccum& a) {
 
 void ConfigurePerf(int show_fps, int perf_log) {
   gPerfHudMode = show_fps < 0 ? 0 : (show_fps > 2 ? 2 : show_fps);
-  gPerfLogMode = perf_log > 0 ? 1 : 0;
+  gPerfLogMode = perf_log > 0 ? perf_log : 0;
   gPerfEnabled = gPerfHudMode > 0 || gPerfLogMode > 0;
   gPerfDetailed = gPerfHudMode >= 2 || gPerfLogMode > 0;
+  gTimingWindow = 0;
+  gHudFullyTimed = true;
+  gDrawTiming = gPerfDetailed && DrawTimingForWindow(gPerfLogMode, 0);
 }
+
+int64_t PerfGpuCpuUs() { return CurrentGpuCpuUs(); }
 
 uint64_t PerfNowUs() {
   TTime now;
@@ -290,6 +398,7 @@ void PerfOnFrameEnd(char* hud_line1, std::size_t n1, char* hud_line2,
   if (!gPerfEnabled) {
     return;
   }
+  gHudFullyTimed &= gDrawTiming;
   ++gHudFrames;
   ++gCsvFrames;
   AddAccum(gHudSnapshot, gAccum);
@@ -323,6 +432,8 @@ void PerfOnFrameEnd(char* hud_line1, std::size_t n1, char* hud_line2,
                         static_cast<uint64_t>(hud_dt), gpu_cpu, guest_cpu,
                         dsp_cpu, &gPrevHudGpuCpuUs, &gPrevHudGuestCpuUs,
                         &gPrevHudDspCpuUs);
+    s.draw_timing = gHudFullyTimed;
+    gHudFullyTimed = true;
     FormatHudLines(s, gPerfHudMode, hud_line1, n1, hud_line2, n2);
     gHudFrames = 0;
     ResetCounters(gHudSnapshot);
@@ -331,6 +442,11 @@ void PerfOnFrameEnd(char* hud_line1, std::size_t n1, char* hud_line2,
 
   if (do_csv) {
     PerfWindowSummary s;
+    s.draw_timing = gDrawTiming;
+    const auto relay = TakeRelayTiming();
+    s.relay_n = relay.samples;
+    s.relay_dispatch = relay.dispatch;
+    s.relay_relock = relay.relock;
     s.uptime_ms = static_cast<uint32_t>((now_us - gStartUs) / 1000);
     FillGpuAndCpuFields(s, gCsvAccum, gCsvFrames, static_cast<uint64_t>(csv_dt),
                         gpu_cpu, guest_cpu, dsp_cpu, &gPrevCsvGpuCpuUs,
@@ -367,14 +483,19 @@ void PerfOnFrameEnd(char* hud_line1, std::size_t n1, char* hud_line2,
     gPrevCsvDspMixUs = dsp_u;
 
     if (gPerfFileOpen) {
-      char row[512];
+      s.probe_cpu_us = ProbeCpuUs();
+      const uint64_t start = PerfNowUs();
+      char row[1536];
       const int len = FormatPerfCsvRow(s, row, sizeof(row));
       if (len > 0) {
-        gPerfFile.Write(
+        const TInt err = gPerfFile.Write(
             TPtrC8(reinterpret_cast<const TUint8*>(row), static_cast<TInt>(len)));
-        gPerfFile.Flush();
+        if (err != KErrNone) RDebug::Printf("OOT3D perf write error %d", err);
+        // This write belongs to the next window. Flush on close.
+        gAccum.csv_write_us += PerfNowUs() - start;
       }
     }
+    gDrawTiming = DrawTimingForWindow(gPerfLogMode, ++gTimingWindow);
     gCsvFrames = 0;
     ResetCounters(gCsvAccum);
     gCsvWindowUs = now_us;

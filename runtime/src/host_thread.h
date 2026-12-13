@@ -8,6 +8,7 @@
 namespace oot3d {
 
 void StartHostThread(const TDesC& name, TThreadFunction function, TAny* arg,
-                     TInt stack_size = 0x2000);
+                     TInt stack_size = 0x2000,
+                     TThreadPriority priority = EPriorityMore);
 
 }  // namespace oot3d

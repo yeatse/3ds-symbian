@@ -6,6 +6,7 @@
 
 #include <cstring>
 
+#include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
 #include "hle/memory.h"
 #include "patch_format.h"
@@ -182,6 +183,7 @@ void MemoryFill(uint32_t start, uint32_t value, uint32_t end,
   if (end <= start) {
     Fatal("MemoryFill with an empty range", start);
   }
+  gDirtyPages.Mark(start, end - start);
   uint8_t* p = GuestPointer(start, end - start);
   uint8_t* const stop = p + (end - start);
   if (control & 0x100) {  // 24-bit
@@ -236,6 +238,7 @@ void DisplayTransfer(const uint32_t* command) {
     out_addr += (in_w - (out_w << sx)) * ((out_h << sy) - 1) * out_bpp;
   }
   const uint8_t* src = GuestPointer(command[1], in_w * in_h * in_bpp);
+  gDirtyPages.Mark(out_addr, out_w * out_h * out_bpp);
   uint8_t* dst = GuestPointer(out_addr, out_w * out_h * out_bpp);
   for (uint32_t y = 0; y < out_h; ++y) {
     const uint32_t oy = flip ? out_h - 1 - y : y;
@@ -292,6 +295,7 @@ void TextureCopy(const uint32_t* command) {
     if (n > remaining) {
       n = remaining;
     }
+    gDirtyPages.Mark(reinterpret_cast<uintptr_t>(dst), n);
     std::memcpy(dst, src, n);
     src += n;
     dst += n;

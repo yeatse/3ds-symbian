@@ -5,10 +5,14 @@
 
 #include <cmath>
 
+#include "gpu/dirty_pages.h"
 #include "gpu/geometry.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
+#include "gpu/program_hash.h"
 #include "gpu/tev_shader_gen.h"
+#include "gpu/texture_hash.h"
+#include "gpu/vertex_cache.h"
 #include "gpu/vshader_trans.h"
 
 namespace oot3d {
@@ -47,6 +51,23 @@ void Uploads() {
   write(kRegLightData7, 0xabcd);
   assert(State().lighting_lut[23][255] == 0x1234);
   assert(State().lighting_lut[23][0] == 0xabcd);
+  const auto generation = State().light_generation;
+  const auto row = State().light_rows[23];
+  write(kRegLightIndex, 0x17ff);
+  write(kRegLightData0, 0x1234);
+  assert(State().light_generation == generation);
+  assert(State().regs[kRegLightIndex] == 0x1700);
+  write(kRegLightData0, 0xabce);
+  assert(State().light_rows[23] == row + 1);
+  assert(State().light_rows[22] == 0);
+  write(kRegFogLutIndex, 127);
+  write(kRegFogLutData0, 12);
+  const auto fog = State().fog_generation;
+  write(kRegFogLutIndex, 127);
+  write(kRegFogLutData0, 12);
+  assert(State().fog_generation == fog);
+  write(kRegFogLutData0, 13);
+  assert(State().fog_generation == fog + 1 && State().fog_lut[0] == 13);
   write(kRegGasIndex, 15);
   write(kRegGasData, 3);
   write(kRegGasData, 4);
@@ -54,6 +75,49 @@ void Uploads() {
   write(kRegVsCodeOffset, 3);
   write(kRegVsCodeData0, 42);
   assert(State().gs_code[3] == 42 && State().code[3] == 42);
+  const auto code = State().code_generation;
+  write(kRegVsCodeOffset, 3);
+  write(kRegVsCodeData0, 42);
+  assert(State().code_generation == code);
+  assert(State().regs[kRegVsCodeOffset] == 4);
+
+  // Code and swizzle bursts wrap independently on the two shader units.
+  write(kRegVsCodeOffset, 4095);
+  write(kRegGsCodeOffset, 7);
+  cmd[0] = 11;
+  cmd[1] = (2u << 20) | (15u << 16) | kRegVsCodeData7;
+  cmd[2] = 12;
+  cmd[3] = 13;
+  RunCommandList(0, 16);
+  assert(State().code[4095] == 11 && State().code[0] == 12 && State().code[1] == 13);
+  assert(State().gs_code[7] == 11 && State().gs_code[9] == 13);
+  assert(State().regs[kRegVsCodeOffset] == 4098 && State().regs[kRegGsCodeOffset] == 10);
+  assert(State().code_generation == code + 3);
+  write(kRegVsSwizzleOffset, 127);
+  cmd[0] = 14;
+  cmd[1] = (2u << 20) | (15u << 16) | kRegVsSwizzleData0;
+  RunCommandList(0, 16);
+  assert(State().swizzle[127] == 14 && State().gs_swizzle[0] == 12);
+  cmd[1] = (1u << 31) | (2u << 20) | (15u << 16) | kRegAttribBufferBase;
+  RunCommandList(0, 16);
+  assert(State().regs[kRegAttribFormatHigh] == 13);
+  cmd[0] = 0xabcdef00;
+  cmd[1] = (14u << 16) | kRegAttribFormatHigh;
+  RunCommandList(0, 8);
+  assert(State().regs[kRegAttribFormatHigh] == 0xabcdef0d);
+
+  // Mirrored VS/GS upload, split inside the first and last vectors.
+  write(kRegVsFloatUniformIndex, 0x80000006);
+  write(kRegVsFloatUniformData0, 0x3f800000);
+  cmd[0] = 0x40000000;
+  cmd[1] = (9u << 20) | (15u << 16) | kRegVsFloatUniformData0;
+  for (int i = 2; i <= 10; ++i) cmd[i] = 0x40400000;
+  RunCommandList(0, 48);
+  write(kRegVsFloatUniformData0, 0x40800000);
+  assert(State().uniforms[6][3] == 1 && State().gs_uniforms[6][2] == 2);
+  assert(State().uniforms[7][1] == 3 && State().gs_uniforms[7][0] == 3);
+  assert(State().uniforms[8][0] == 4 && State().gs_uniforms[8][0] == 4);
+  assert(State().regs[kRegGsFloatIndex] == 0x80000009);
   write(kRegVsComMode, 1);
   write(kRegGsCodeOffset, 3);
   write(kRegGsCodeOffset + 1, 7);
@@ -507,6 +571,8 @@ void Generations() {
   cmd[0] = 5u;
   cmd[1] = (15u << 16) | kRegVsFloatUniformIndex;
   RunCommandList(0, 8);
+  const auto v5 = State().uniform_versions[5];
+  const auto v20 = State().uniform_versions[20];
   const std::uint32_t u0 = State().uniform_generation;
   const std::uint32_t s0 = State().static_uniform_generation;
   const std::uint32_t b0 = State().bone_generation;
@@ -521,6 +587,16 @@ void Generations() {
   assert(State().static_uniform_generation == s0 + 1);
   assert(State().bone_generation == b0);
 
+  // Rewriting identical bits must still advance the cursor.
+  cmd[0] = 5;
+  cmd[1] = (15u << 16) | kRegVsFloatUniformIndex;
+  RunCommandList(0, 8);
+  cmd[0] = 0x3f000000;
+  cmd[1] = (2u << 20) | (15u << 16) | kRegVsFloatUniformData0;
+  RunCommandList(0, 16);
+  assert(State().regs[kRegVsFloatUniformIndex] == 6);
+  assert(State().uniform_generation == u0 + 1);
+
   // Float24 upload to c20 (bone palette range): bumps bone_generation only.
   cmd[0] = 20u;
   cmd[1] = (15u << 16) | kRegVsFloatUniformIndex;
@@ -532,12 +608,242 @@ void Generations() {
   cmd[4] = 0u;
   cmd[5] = 0u;
   RunCommandList(0, 24);
+  assert(State().uniform_versions[5] == v5 + 1);
+  assert(State().uniform_versions[20] == v20 + 1);
   assert(State().uniform_generation == u0 + 2);
   assert(State().static_uniform_generation == s0 + 1);
   assert(State().bone_generation == b0 + 1);
 }
 
+static void TestTextureHash() {
+  // Golden values from the original byte-copy loop, including partial words.
+  constexpr struct {
+    uint32_t size;
+    uint64_t hash;
+  } cases[] = {
+      {0, 0x1f2be47c81adec15ULL},    {1, 0x94c3316bffba5988ULL},
+      {3, 0xe41aded4716a7af6ULL},    {4, 0x02fb6c61c11e25acULL},
+      {7, 0x6ca9feb5bd4f235dULL},    {8, 0x5ec7755f17e938edULL},
+      {11, 0xeb925054d3115a49ULL},   {12, 0xcceeb552d5eba270ULL},
+      {16, 0xf49c5b0c6eae44f7ULL},   {32, 0xe20faf6a132b14d0ULL},
+      {4096, 0xb367c2d54a671950ULL},
+  };
+  alignas(4) uint8_t bytes[4096 + 3];
+  for (unsigned offset = 0; offset < 4; ++offset) {
+    auto* data = bytes + offset;
+    for (unsigned i = 0; i < 4096; ++i) {
+      data[i] = static_cast<uint8_t>(i * 73 + 9);
+    }
+    for (const auto& test : cases) {
+      assert(FastHash(data, test.size) == test.hash);
+    }
+  }
+}
+
+static void TestIndexSnapshot() {
+  alignas(4) std::uint8_t data[20] = {};
+  data[16] = 253;
+  IndexSnapshot cache;
+  assert(!cache.Update(data, 17, false, 1) && cache.maximum == 253);
+  assert(cache.Update(data, 17, false, 2));
+  data[16] = 1;
+  assert(!cache.Update(data, 17, false, 2) && cache.maximum == 1);
+  data[15] = 255;
+  assert(!cache.Update(data, 18, false, 3) && cache.maximum == 255);
+  assert(!cache.Update(data, 9, true, 4) && cache.maximum == 65280);
+  assert(cache.Update(data, 9, true, 5));
+  data[14] = 255;
+  assert(!cache.Update(data, 9, true, 5) && cache.maximum == 65535);
+  assert(MaxIndex(data + 1, 8, true) == 65280);
+  assert(MaxIndex(data, 0, false) == 0);
+}
+
+static void TestVertexSnapshot() {
+  VertexSnapshot cache;
+  using Use = VertexSnapshot::Use;
+  uint8_t data[1024] = {};
+  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 2, false) == Use::Upload);
+  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Reuse);
+  data[477] = 5;
+  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 3, false) == Use::Upload);
+  data[1023] = 1;
+  assert(cache.Observe(data, sizeof(data), 4, true) == Use::Client);
+  assert(cache.Observe(data, 511, 5, false) == Use::Client);
+  for (int i = 0; i < 511; ++i) {
+    data[i] ^= 1;
+    assert(!cache.Matches(data, 511));
+    data[i] ^= 1;
+  }
+  assert(cache.Matches(data, 511));
+  assert(cache.Observe(data + 1, 510, 6, false) == Use::Client);
+  assert(cache.Matches(data + 1, 510));
+}
+
+static void TestFlushTracking() {
+  DirtyPages pages;
+  pages.Mark(4095, 2);
+  assert(pages.Version(0, 1) && pages.Version(4096, 1));
+  assert(!pages.Version(8192, 1));
+  auto version = pages.Version(4095, 2);
+  pages.Mark(8192, 1);
+  assert(pages.Version(4095, 2) == version);
+  pages.Mark(5000, 1);
+  assert(pages.Version(4095, 2) != version);
+  pages.Mark(0, ~0u);
+  assert(pages.Version(0xf0000000, 1) != 0);
+  Validation v;
+  assert(!v.Clean(0, 1, 1));
+  v.Record(0, 1, false, 4096);
+  assert(!v.Clean(0, 2, 2));
+  v.Record(0, 2, true, 4096);
+  for (unsigned i = 3; i < 10; ++i) assert(v.Clean(0, i, i));
+  assert(!v.Clean(0, 10, 10));
+  assert(v.reason == Validation::Periodic);
+  v.Record(0, 10, true, 4096);
+  assert(!v.Clean(1, 10, 10));
+  assert(v.reason == Validation::Page);
+  v.Record(1, 10, true, 4096);
+  assert(!v.Clean(1, 12, 12));
+  assert(v.reason == Validation::Gap);
+
+  Validation empty;
+  assert(!empty.Clean(1, 100, 30));
+  empty.Record(1, 100, true, 4096);
+  assert(empty.Clean(1, 102, 31));
+  assert(!empty.Clean(1, 108, 32));
+  assert(empty.reason == Validation::Periodic);
+  empty.Record(1, 108, true, 4096);
+  assert(!empty.Clean(2, 110, 33));
+  assert(empty.reason == Validation::Page);
+  empty.Record(2, 110, true, 4096);
+  assert(!empty.Clean(2, 112, 35));
+  assert(empty.reason == Validation::Gap);
+
+  Validation batch[8];
+  for (auto& item : batch) {
+    assert(!item.Clean(0, 0xfffffffcU, 0xfffffffcU));
+    item.Record(0, 0xfffffffcU, true, 1024);
+  }
+  for (unsigned i = 1; i <= 16; ++i) {
+    const unsigned frame = 0xfffffffcU + i;
+    unsigned due = 0;
+    for (auto& item : batch) {
+      if (item.Clean(0, frame, frame)) continue;
+      ++due;
+      item.Record(0, frame, true, 1024);
+      assert(item.Clean(0, frame, frame));
+    }
+    assert(due == 1);
+  }
+  // A single page invalidation followed by a gap must preserve all phases.
+  for (auto& item : batch) {
+    assert(!item.Clean(1, 13, 13));
+    item.Record(1, 13, true, 1024);
+    assert(!item.Clean(1, 16, 16));
+    item.Record(1, 16, true, 1024);
+    assert(item.Clean(1, 16, 16));
+  }
+  for (unsigned frame = 17; frame <= 32; ++frame) {
+    unsigned due = 0;
+    for (auto& item : batch) {
+      if (item.Clean(1, frame, frame)) continue;
+      ++due;
+      item.Record(1, frame, true, 1024);
+    }
+    assert(due == 1);
+  }
+  CheckSchedule schedule;
+  assert(schedule.Assign(1, 8192) == 8);
+  for (int i = 0; i < 7; ++i) schedule.Assign(1, 512);
+  assert(schedule.Assign(1, 1024) == 7);
+  assert(schedule.Assign(2, 1024) == 8);
+  gCacheMode = 0;
+  assert(!batch[0].Clean(1, 33, 33));
+  gCacheMode = 1;
+}
+
+static void TestPresentBoundary() {
+  PresentBoundary boundary;
+  assert(!boundary.Take() && !boundary.Pop(0));
+  assert(boundary.Pop(1));
+  boundary.Request(0);
+  assert(!boundary.Pop(1) && boundary.Take());
+  assert(boundary.Pop(1) && !boundary.Take());
+  boundary.Request(64);
+  for (unsigned i = 0; i < 32; ++i) assert(boundary.Pop(64 - i));
+  assert(!boundary.Take());
+  for (unsigned i = 0; i < 32; ++i) assert(boundary.Pop(34 - i));
+  assert(!boundary.Pop(2));
+  boundary.Request(2);
+  assert(!boundary.Take());
+  assert(boundary.Pop(3) && boundary.Pop(2));
+  assert(!boundary.Pop(1) && boundary.Take() && boundary.Pop(1));
+}
+
+static void TestFrameOrder() {
+  FrameOrder o;
+  for (unsigned i = 0; i < 5; ++i) {
+    o.Submit(11);
+    o.Complete(i == 4 ? 12 : 11);
+  }
+  o.Transfer(13);
+  assert(o.submitted == 5 && o.completed == 5 && o.transfers == 1);
+  assert(o.BeforeSecond(o.submit_tick, 10));
+  assert(o.BeforeSecond(o.complete_tick, 10));
+  assert(!o.BeforeSecond(o.transfer_tick, 10));
+  assert(o.BeforeSecond(1, 0xffffffffu));
+  o = {};
+  assert(!o.submitted && !o.completed && !o.transfers);
+}
+
+static void TestProgramHash() {
+  ProgramHashSlot slot{};
+  VertexShaderKey vs{};
+  FragmentKey fs{};
+  assert(!slot.Matches(0, vs, fs));
+  slot.Store(0, vs, fs, 42);
+  assert(slot.Matches(0, vs, fs) && slot.hash == 42);
+  assert(!slot.Matches(1, vs, fs));
+  vs.entry = 1;
+  assert(!slot.Matches(0, vs, fs));
+  vs.entry = 0;
+  vs.input_mask = 1;
+  assert(!slot.Matches(0, vs, fs));
+  vs.input_mask = 0;
+  fs.lights.flags[7] = 1;
+  assert(!slot.Matches(0, vs, fs));
+  fs.lights.flags[7] = 0;
+  fs.fog = 1;
+  assert(!slot.Matches(0, vs, fs));
+}
+
 int main() {
+  {
+    AttribBinding binding;
+    float row[4] = {};
+    assert(!binding.ReuseArray(0, row, 1, 4, 16));
+    assert(binding.ReuseArray(0, row, 1, 4, 16));
+    assert(!binding.ReuseArray(1, row, 1, 4, 16));
+    assert(!binding.ReuseArray(1, nullptr, 1, 4, 16));
+    assert(!binding.ReuseArray(1, nullptr, 2, 4, 16));
+    assert(!binding.ReuseArray(1, nullptr, 2, 3, 16));
+    assert(!binding.ReuseArray(1, nullptr, 2, 3, 20));
+    assert(!binding.ReuseFixed(row));
+    assert(binding.ReuseFixed(row));
+    row[0] = -0.f;
+    assert(!binding.ReuseFixed(row));
+    assert(!binding.ReuseArray(1, nullptr, 2, 3, 20));
+  }
+  TestProgramHash();
+  TestPresentBoundary();
+  TestFrameOrder();
+  TestFlushTracking();
+  TestIndexSnapshot();
+  TestVertexSnapshot();
+  TestTextureHash();
   BoneRows();
   RigidSpecialization();
   FragmentCanonicalization();

@@ -467,6 +467,9 @@ TInt ReadConfigFile(RFs& fs, const TDesC& path, LoaderConfig* config,
   ApplyConfigKey(text, "dump_shaders", &config->dump_shaders);
   ApplyConfigKey(text, "dump_audio", &config->dump_audio);
   ApplyConfigKey(text, "aa_2x", &config->aa_2x);
+  ApplyConfigKey(text, "cache_mode", &config->cache_mode);
+  ApplyConfigKey(text, "index_cache", &config->index_cache);
+  ApplyConfigKey(text, "vertex_cache", &config->vertex_cache);
   ApplyConfigKey(text, "show_fps", &config->show_fps);
   ApplyConfigKey(text, "perf_log", &config->perf_log);
   return KErrNone;

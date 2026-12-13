@@ -121,19 +121,21 @@ struct PicaState {
   float uniforms[96][4];  // x, y, z, w
   std::uint32_t gs_code[4096];
   std::uint32_t gs_swizzle[128];
+  std::uint32_t uniform_versions[96];
   float gs_uniforms[96][4];
   float fixed[16][4];     // default attribute values
   std::uint32_t fog_lut[128];
   std::uint32_t gas_lut[16];
   std::uint32_t lighting_lut[24][256];
   std::uint32_t light_generation;
-  std::uint32_t light_reg_generation;  // bumped on GPUREG lighting writes
+  std::uint32_t light_rows[24];
+  std::uint32_t light_reg_generation;  // bumped on lighting changes
   std::uint32_t gas_generation;
-  std::uint32_t code_generation;     // bumped on program or swizzle upload
-  std::uint32_t uniform_generation;  // bumped on float uniform upload
+  std::uint32_t code_generation;     // bumped on program or swizzle changes
+  std::uint32_t uniform_generation;  // bumped on float uniform changes
   std::uint32_t static_uniform_generation;  // bumped outside c20..c49
   std::uint32_t bone_generation;            // bumped inside c20..c49
-  std::uint32_t fog_generation;      // bumped on fog LUT upload
+  std::uint32_t fog_generation;      // bumped on fog LUT changes
 };
 
 const PicaState& State();

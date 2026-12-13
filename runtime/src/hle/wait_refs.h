@@ -17,6 +17,19 @@ int ReadyIndex(const Thread* thread, std::span<Object*> objects, bool all) {
   return all && !objects.empty() ? 0 : -1;
 }
 
+// Only a transition on a member of this wait set can make it ready.
+template <class Thread, class Object>
+bool ReadyOnChange(const Thread* thread, std::span<Object*> objects, bool all,
+                   const Object* changed) {
+  for (auto* object : objects) {
+    if (object == changed) {
+      return all ? ReadyIndex(thread, objects, true) >= 0
+                 : !object->ShouldWait(thread);
+    }
+  }
+  return false;
+}
+
 // Sleep releases the kernel lock. Another thread may close the last handle.
 template <class Object>
 class WaitRefs {

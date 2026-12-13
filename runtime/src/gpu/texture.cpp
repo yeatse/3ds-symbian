@@ -10,10 +10,12 @@
 
 #include <e32debug.h>
 
+#include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
+#include "gpu/texture_hash.h"
 #include "runtime.h"
 
 namespace oot3d::gpu {
@@ -197,7 +199,7 @@ void DecodeFlipped(uint32_t format, const uint8_t* src, uint32_t width,
         const uint8_t* tile = src + (ty * tiles_x + tx) * tile_bytes;
         for (uint32_t s = 0; s < 4; ++s) {
           uint64_t block;
-          std::memcpy(&block, tile + s * 8, 8);
+          __builtin_memcpy(&block, tile + s * 8, 8);
           const uint32_t row = height - 1 - ty * 8 - (s / 2) * 4;
           Etc1BlockRgb565(block, dst16 + row * width + tx * 8 + (s % 2) * 4,
                           stride);
@@ -214,7 +216,7 @@ void DecodeFlipped(uint32_t format, const uint8_t* src, uint32_t width,
         for (uint32_t s = 0; s < 4; ++s) {
           const uint8_t* b = tile + s * 16;
           uint64_t block;
-          std::memcpy(&block, b + 8, 8);
+          __builtin_memcpy(&block, b + 8, 8);
           const uint32_t row = height - 1 - ty * 8 - (s / 2) * 4;
           Etc1BlockRgba8(block, b, dst32 + row * width + tx * 8 + (s % 2) * 4,
                          stride);
@@ -322,35 +324,6 @@ void DecodeFlipped(uint32_t format, const uint8_t* src, uint32_t width,
   }
 }
 
-uint64_t FastHash(const uint8_t* data, uint32_t size) {
-  uint32_t h0 = 0x811C9DC5u ^ size;
-  uint32_t h1 = 0x9E3779B9u ^ (size << 7);
-  uint32_t i = 0;
-  for (; i + 8 <= size; i += 8) {
-    uint32_t w0, w1;
-    std::memcpy(&w0, data + i, 4);
-    std::memcpy(&w1, data + i + 4, 4);
-    h0 = (h0 ^ w0) * 0x01000193u;
-    h0 = (h0 << 13) | (h0 >> 19);
-    h1 = (h1 ^ w1) * 0x85EBCA6Bu;
-    h1 = (h1 << 11) | (h1 >> 21);
-  }
-  if (i + 4 <= size) {
-    uint32_t w0;
-    std::memcpy(&w0, data + i, 4);
-    h0 = (h0 ^ w0) * 0x01000193u;
-    i += 4;
-  }
-  for (; i < size; ++i) {
-    h1 = (h1 ^ data[i]) * 0x85EBCA6Bu;
-    h1 ^= h1 >> 15;
-  }
-  h0 ^= h1;
-  h1 = h1 ^ (h0 * 0xC2B2AE35u);
-  const uint64_t result = (static_cast<uint64_t>(h0) << 32) | h1;
-  return result ? result : 1;
-}
-
 struct TexKey {
   const uint8_t* addr[6];
   uint32_t format;
@@ -379,6 +352,7 @@ struct Entry {
   TexKey key;
   GLuint texture = 0;
   uint64_t hash[6] = {};
+  Validation validation[6];
   bool allocated[6] = {};
   uint32_t checked_frame = 0;
   uint32_t sampler = ~0u;
@@ -492,13 +466,26 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
   if (entry.checked_frame != gFrame) {
     entry.checked_frame = gFrame;
     for (uint32_t face = 0; face < faces; ++face) {
+      auto& check = entry.validation[face];
+      const auto addr = reinterpret_cast<uintptr_t>(key.addr[face]);
+      const auto version = gDirtyPages.Version(addr, bytes);
+      const bool clean = check.Clean(version, gFrame, gDrawFrame);
+      if (clean && gCacheMode == 1) continue;
       if (perf) {
         auto& acc = PerfAccum();
         ++acc.tex_hashes;
         acc.tex_hash_bytes += bytes;
+        if (check.reason == Validation::Gap) acc.gap_bytes += bytes;
+        if (check.reason == Validation::Page) acc.page_bytes += bytes;
+        if (check.reason == Validation::Periodic) acc.periodic_bytes += bytes;
       }
+      const uint64_t start = PerfDrawTiming() ? PerfNowUs() : 0;
       const uint64_t hash = FastHash(key.addr[face], bytes);
-      if (hash != entry.hash[face]) {
+      if (PerfDrawTiming()) PerfAccum().hash_us += PerfNowUs() - start;
+      const bool same = hash == entry.hash[face];
+      if (clean && !same) RDebug::Printf("OOT3D cache audit texture miss %u", bytes);
+      if (!clean || !same) check.Record(version, gFrame, same, bytes);
+      if (!same) {
         entry.hash[face] = hash;
         Upload(entry, face, target);
       }

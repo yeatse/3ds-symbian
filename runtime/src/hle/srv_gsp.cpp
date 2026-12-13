@@ -51,7 +51,7 @@ uint8_t* FramebufferUpdate(uint8_t* shared, uint32_t id, uint32_t screen) {
 
 class Gsp;
 Gsp* gGsp = nullptr;
-void CompleteOnGpu(uint8_t interrupt);
+void CompleteOnGpu(uint8_t interrupt, bool display);
 
 class Gsp : public Service {
  public:
@@ -72,6 +72,9 @@ class Gsp : public Service {
       case 0x0019:  // SaveVramSysArea
       case 0x001A:  // RestoreVramSysArea
       case 0x001E:  // SetInternalPriorities(a, b)
+        if (id == 0x0008 || id == 0x0009) {
+          gpu::NotifyFlush(cmd[1], cmd[2]);
+        }
         if (id == 0x0005) {
           SetScreen(cmd[1], &cmd[2]);
         }
@@ -110,6 +113,12 @@ class Gsp : public Service {
   }
 
   // Called with the kernel lock held.
+  void Complete(uint8_t interrupt, bool display) {
+    if (interrupt == kP3d) order_.Complete(vblanks_);
+    if (display) order_.Transfer(vblanks_);
+    Raise(interrupt);
+  }
+
   void Raise(uint8_t interrupt) {
     if (!event_ || !block_->host) {
       return;
@@ -159,6 +168,7 @@ class Gsp : public Service {
     if (!event_) {
       Fatal("RegisterInterruptRelayQueue without an event", cmd[3]);
     }
+    event_->relay = true;
     event_->AddRef();
     block_ = new KMemoryBlock(kSharedSize);
     block_->AddRef();
@@ -198,7 +208,7 @@ class Gsp : public Service {
 
   void Execute(const uint32_t* command) {
     const uint32_t type = command[0] & 0xFF;
-    Mem::Copy(recent_[recent_next_++ % kRecent], command, 0x20);
+    __builtin_memcpy(recent_[recent_next_++ % kRecent], command, 0x20);
     if (!(seen_ & (1u << type))) {
       seen_ |= 1u << type;
       RDebug::Printf(
@@ -208,6 +218,7 @@ class Gsp : public Service {
     switch (type) {
       case 1:  // SubmitGpuCommandList
         ++command_lists_;
+        order_.Submit(vblanks_);
         [[fallthrough]];
       case 0:  // RequestDma
       case 2:  // MemoryFill
@@ -216,6 +227,9 @@ class Gsp : public Service {
         gpu::Submit(command);
         return;
       case 5:  // FlushCacheRegions
+        for (int i = 1; i <= 5; i += 2) {
+          gpu::NotifyFlush(command[i], command[i + 1]);
+        }
         return;
       default:
         Fatal("unknown GSP command", command[0]);
@@ -269,7 +283,8 @@ class Gsp : public Service {
     }
     if (screens_dirty_) {
       screens_dirty_ = false;
-      gpu::Present(screens_[0], screens_[1]);
+      gpu::Present(screens_[0], screens_[1], vblanks_, order_);
+      order_ = {};
     }
     Raise(kPdc0);
     Raise(kPdc1);
@@ -320,15 +335,16 @@ class Gsp : public Service {
   KEvent* event_ = nullptr;
   uint32_t seen_ = 0;
   uint32_t swaps_ = 0;
+  gpu::FrameOrder order_;
   uint32_t vblanks_ = 0;
   uint32_t last_swaps_ = 0;
   bool dumped_ = false;
   uint32_t command_lists_ = 0;
 };
 
-void CompleteOnGpu(uint8_t interrupt) {
+void CompleteOnGpu(uint8_t interrupt, bool display) {
   Lock();
-  gGsp->Raise(interrupt);
+  gGsp->Complete(interrupt, display);
   Unlock();
 }
 

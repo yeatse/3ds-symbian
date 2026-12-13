@@ -5,10 +5,12 @@
 #include <e32std.h>
 
 #include "audio/audio_out.h"
+#include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
 #include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
 #include "gpu/shader_dump.h"
+#include "hle/kernel.h"
 #include "hle/memory.h"
 #include "hle/svc_dispatch.h"
 #include "loader.h"
@@ -28,6 +30,9 @@ int main() {
   TInt err = ReadConfig(&config);
   if (err == KErrNone) {
     gpu::SetTopHalfScale(config.aa_2x == 0);
+    gpu::gCacheMode = config.cache_mode;
+    gpu::SetIndexCache(config.index_cache == 2);
+    gpu::SetVertexCache(config.vertex_cache != 0);
     gpu::ConfigurePerf(config.show_fps, config.perf_log);
     err = InitSlots(kSlotCount);
   }
@@ -36,6 +41,8 @@ int main() {
   }
   if (err == KErrNone) {
     InitMemory();
+    // GPU startup samples guest CPU time under the kernel lock before WaitReady.
+    InitKernel();
     gpu::Start();
   }
   if (err == KErrNone) {

@@ -199,15 +199,15 @@ int16_t Reference(int nibble, int scale, int c1, int c2, int16_t (&yn)[2]) {
 
 // ADPCM decodes through the per-source coefficient table and the history
 // from the buffer.
-void TestAdpcm() {
+void TestAdpcm(int length) {
   Regions regions;
   Core core(Read, ReportUnsupported);
   core.Reset();
   uint8_t* data = gArena.data() + 0x10000;
   const int16_t coefficients[16] = {0, 0, 2048, 0, 4096, -2048, 1000, 500,
                                     -300, 200, 3000, -1500, 100, 100, 0, 1024};
-  for (int f = 0; f < 4; ++f) {
-    data[f * 8] = static_cast<uint8_t>(((f * 3 + 1) & 7) << 4 | (f + 2));
+  for (int f = 0; f < (length + 13) / 14; ++f) {
+    data[f * 8] = static_cast<uint8_t>(((f * 3 + 1) & 7) << 4 | (f % 4 + 2));
     for (int i = 1; i < 8; ++i) {
       data[f * 8 + i] = static_cast<uint8_t>(f * 37 + i * 29);
     }
@@ -220,7 +220,7 @@ void TestAdpcm() {
   Put<uint8_t>(s, 56, 2);
   Put<uint8_t>(s, 160, 1);
   PutDsp32(s, 172, 0x10000);
-  PutDsp32(s, 176, 56);
+  PutDsp32(s, 176, length);
   Put<uint16_t>(s, 180, 1 | 2 << 2);
   Put<int16_t>(s, 184, 300);
   Put<int16_t>(s, 186, -200);
@@ -232,7 +232,12 @@ void TestAdpcm() {
   regions.Next();
   core.Tick(regions.r[0].data(), regions.r[1].data(), out);
   int16_t yn[2] = {300, -200};
-  for (int n = 0; n < 56; ++n) {
+  for (int n = 0; n < length; ++n) {
+    const int slot = (n + 1) % kFrameSamples;
+    if (!slot) {
+      regions.Next();
+      core.Tick(regions.r[0].data(), regions.r[1].data(), out);
+    }
     const uint8_t* frame = data + n / 14 * 8;
     const int i = n % 14;
     int nibble = i & 1 ? frame[1 + i / 2] & 0xF : frame[1 + i / 2] >> 4;
@@ -241,9 +246,10 @@ void TestAdpcm() {
     const int16_t expect = Reference(nibble, 1 << (frame[0] & 0xF), coefficients[index * 2],
                                      coefficients[index * 2 + 1], yn);
     // Interpolation "none" holds x0, so the output trails by one sample.
-    CHECK(std::abs(out[n + 1][0] - expect) <= 1);
+    CHECK(out[slot][0] == out[slot][1]);
+    CHECK(std::abs(out[slot][0] - expect) <= 1);
   }
-  CHECK(out[100][0] == 0);
+  CHECK(out[kFrameSamples - 1][0] == 0);
 }
 
 // With master volume left at zero, nothing is audible.
@@ -476,7 +482,8 @@ int main() {
   TestOutputRing();
   TestPcm16Embedded();
   TestQueue();
-  TestAdpcm();
+  TestAdpcm(56);
+  TestAdpcm(377);  // Two full blocks, then a partial tail.
   TestMasterVolumeDefault();
   if (gFailures) {
     std::fprintf(stderr, "%d failures\n", gFailures);

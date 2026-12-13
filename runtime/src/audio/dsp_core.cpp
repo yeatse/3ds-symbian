@@ -440,9 +440,9 @@ class Source {
         return;
       case kPcm16:
         if (stereo_) {
-          std::memcpy(out, data_ + 4 * i, 4);
+          __builtin_memcpy(out, data_ + 4 * i, 4);
         } else {
-          std::memcpy(out, data_ + 2 * i, 2);
+          __builtin_memcpy(out, data_ + 2 * i, 2);
           out[1] = out[0];
         }
         return;
@@ -475,9 +475,62 @@ class Source {
     primed_ = false;
   }
 
+  // Decode a contiguous mono block without crossing queue or loop boundaries.
+  void GenerateMono(uint32_t count) {
+    auto* samples = mono_block_;
+    samples[0] = past_[1][0];
+    samples[1] = past_[0][0];
+    samples[2] = x0_[0];
+    samples[3] = x1_[0];
+    auto* dst = samples + 4;
+    if (format_ == kPcm16) {
+      std::memcpy(dst, data_ + 2 * position_, count * 2);
+    } else if (format_ == kPcm8) {
+      for (uint32_t i = 0; i < count; ++i) {
+        dst[i] = static_cast<int16_t>(data_[position_ + i] << 8);
+      }
+    } else {
+      int y1 = adpcm_[0], y2 = adpcm_[1];
+      uint32_t pos = position_;
+      const uint32_t end = pos + count;
+      while (pos < end) {
+        const auto* block = data_ + pos / 14 * 8;
+        const int scale = 1 << (block[0] & 15);
+        const auto* coef = coefficients_ + ((block[0] >> 4) & 7) * 2;
+        for (uint32_t i = pos % 14; i < 14 && pos < end; ++i, ++pos) {
+          const int byte = block[1 + i / 2];
+          const int code = i & 1 ? byte & 15 : byte >> 4;
+          const int delta = ((code ^ 8) - 8) * scale;
+          const int v = (delta << 11) + 0x400 + coef[0] * y1 + coef[1] * y2;
+          y2 = y1;
+          *dst++ = y1 = Saturate16(v >> 11);
+        }
+      }
+      adpcm_[0] = y1;
+      adpcm_[1] = y2;
+    }
+    position_ += count;
+    uint32_t phase = fraction_;
+    for (auto& pair : frame_) {
+      const auto sample = interpolation_ == kPolyphase
+          ? Polyphase(samples[0], samples[1], samples[2], samples[3], phase, bank_)
+          : interpolation_ == kNone ? samples[2]
+                                    : Interpolate(samples[2], samples[3], phase);
+      pair[0] = pair[1] = sample;
+      phase += rate_;
+      samples += phase >> kFractionBits;
+      phase &= kUnit - 1;
+    }
+    fraction_ = phase;
+    past_[1][0] = past_[1][1] = samples[0];
+    past_[0][0] = past_[0][1] = samples[1];
+    x0_[0] = x0_[1] = samples[2];
+    x1_[0] = x1_[1] = samples[3];
+  }
+
   void GenerateFrame() {
-    std::memset(frame_, 0, sizeof(frame_));
     if (!rate_) {
+      std::memset(frame_, 0, sizeof(frame_));
       return;  // a zero rate holds the position
     }
     if (!primed_) {
@@ -486,8 +539,19 @@ class Source {
         std::memset(x1_, 0, sizeof(x1_));
       }
     }
+    // A mono channel can retain stereo history for the first three advances.
+    const bool mono = !stereo_ && x0_[0] == x0_[1] && x1_[0] == x1_[1] &&
+                      past_[0][0] == past_[0][1] && past_[1][0] == past_[1][1];
+    if (mono && rate_ <= 2 * kUnit && has_current_ && position_ < current_.length) {
+      const uint32_t count = (fraction_ + std::uint64_t{rate_} * kFrameSamples) >> kFractionBits;
+      if (count <= current_.length - position_) {
+        GenerateMono(count);
+        Filter();
+        return;
+      }
+    }
     for (size_t s = 0; s < kFrameSamples; ++s) {
-      for (int c = 0; c < 2; ++c) {
+      for (int c = 0; c < (mono ? 1 : 2); ++c) {
         if (interpolation_ == kPolyphase) {
           frame_[s][c] = Polyphase(past_[1][c], past_[0][c], x0_[c], x1_[c],
                                    fraction_, bank_);
@@ -497,11 +561,12 @@ class Source {
                              : Interpolate(x0_[c], x1_[c], fraction_);
         }
       }
+      if (mono) frame_[s][1] = frame_[s][0];
       const auto next = std::uint64_t{fraction_} + rate_;
       fraction_ = static_cast<uint32_t>(next) & (kUnit - 1);
       for (auto steps = next >> kFractionBits; steps; --steps) {
-        std::memcpy(past_[1], past_[0], sizeof(x0_));
-        std::memcpy(past_[0], x0_, sizeof(x0_));
+        __builtin_memcpy(past_[1], past_[0], sizeof(x0_));
+        __builtin_memcpy(past_[0], x0_, sizeof(x0_));
         x0_[0] = x1_[0];
         x0_[1] = x1_[1];
         if (!Next(x1_)) {
@@ -548,6 +613,13 @@ class Source {
       if (!(g[0] | g[1] | g[2] | g[3])) {
         continue;
       }
+      if (!(g[2] | g[3])) {
+        for (size_t s = 0; s < kFrameSamples; ++s) {
+          mixes[mix][s][0] += (frame_[s][0] * g[0]) >> 15;
+          mixes[mix][s][1] += (frame_[s][1] * g[1]) >> 15;
+        }
+        continue;
+      }
       for (size_t s = 0; s < kFrameSamples; ++s) {
         const int32_t l = frame_[s][0];
         const int32_t r = frame_[s][1];
@@ -592,10 +664,11 @@ class Source {
   uint32_t position_ = 0;  // next input sample of the current buffer
   int16_t adpcm_[2] = {};  // decoder history y[n-1], y[n-2]
 
-  int16_t past_[2][2] = {};
-  int16_t x0_[2] = {}, x1_[2] = {};
+  alignas(4) int16_t past_[2][2] = {};
+  alignas(4) int16_t x0_[2] = {}, x1_[2] = {};
   uint32_t fraction_ = 0;
   bool primed_ = false;
+  int16_t mono_block_[4 + 2 * kFrameSamples] = {};
   int16_t frame_[kFrameSamples][2] = {};
 
   bool buffer_update_ = false;
@@ -757,17 +830,17 @@ class Mixer {
       for (size_t s = 0; s < kFrameSamples; ++s) {
         for (int c = 0; c < 4; ++c) {
           uint8_t* p = shared + (c * kFrameSamples + s) * 4;
-          std::memcpy(&value, p, 4);
+          __builtin_memcpy(&value, p, 4);
           buffer[s][c] = value;
-          std::memcpy(p, &input[s][c], 4);
+          __builtin_memcpy(p, &input[s][c], 4);
         }
       }
     } else {
-      std::memcpy(buffer, input, sizeof(Quad));
       if (!Active(bus)) {
         Store(shared, input);
         return;
       }
+      std::memcpy(buffer, input, sizeof(Quad));
     }
     effects_[bus].Process(buffer);
     if (aux_volume_[bus]) {
@@ -785,7 +858,7 @@ class Mixer {
   static void Store(uint8_t* shared, const Quad& samples) {
     for (size_t s = 0; s < kFrameSamples; ++s) {
       for (int c = 0; c < 4; ++c) {
-        std::memcpy(shared + (c * kFrameSamples + s) * 4, &samples[s][c], 4);
+        __builtin_memcpy(shared + (c * kFrameSamples + s) * 4, &samples[s][c], 4);
       }
     }
   }
@@ -894,8 +967,8 @@ class Mixer {
 // The region with the newer frame counter, allowing for wraparound.
 int ReadRegionIndex(const uint8_t* region0, const uint8_t* region1) {
   uint16_t c0, c1;
-  std::memcpy(&c0, region0 + kRegionFrameCounter, 2);
-  std::memcpy(&c1, region1 + kRegionFrameCounter, 2);
+  __builtin_memcpy(&c0, region0 + kRegionFrameCounter, 2);
+  __builtin_memcpy(&c1, region1 + kRegionFrameCounter, 2);
   if (c0 == 0xFFFF && c1 != 0xFFFE) {
     return 1;
   }

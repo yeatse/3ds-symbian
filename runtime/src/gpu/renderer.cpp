@@ -1,5 +1,5 @@
 // PICA draw calls on GLES2: render targets as FBOs, generated programs,
-// client-side vertex arrays read straight from guest memory, fixed-function
+// guest vertex arrays with bounded static buffer reuse, fixed-function
 // state mapped to GL.
 
 #include "gpu/renderer.h"
@@ -12,11 +12,14 @@
 #include <e32debug.h>
 
 #include "gpu/geometry.h"
+#include "gpu/dirty_pages.h"
+#include "gpu/program_hash.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
 #include "gpu/shader_dump.h"
 #include "gpu/tev_shader_gen.h"
+#include "gpu/vertex_cache.h"
 #include "gpu/vshader_trans.h"
 #include "runtime.h"
 
@@ -73,6 +76,9 @@ struct Program {
   bool tested = false;
   bool cs_uses_bones = false;
   bool c_valid = false;
+  uint32_t c_versions[kFloatUniforms] = {};
+  GLint row_locations[kFloatUniforms] = {};  // Encoded as location + 2.
+  GLfloat packed[kFloatUniforms][4] = {};
   bool bone_valid = false;
   bool misc_valid = false;
   GLuint id = 0;
@@ -105,6 +111,18 @@ struct GlStateCache {
   GLuint tex2d[5] = {};
   bool texcube0_valid = false;
   GLuint texcube0 = 0;
+  GLuint array_buffer = 0;
+  void BindArray(GLuint id) {
+    if (array_buffer == id) return;
+    glBindBuffer(GL_ARRAY_BUFFER, id);
+    array_buffer = id;
+  }
+
+  AttribBinding bindings[16];
+  void ResetBindings() {
+    for (auto& binding : bindings) binding.kind = AttribBinding::Empty;
+  }
+
   bool attrib_mask_valid = false;
   uint32_t attrib_enabled_mask = 0;
 
@@ -148,6 +166,7 @@ struct GlStateCache {
     unit_valid = false;
     for (bool& v : tex2d_valid) v = false;
     texcube0_valid = false;
+    ResetBindings();
     attrib_mask_valid = false;
     viewport_valid = false;
     front_face_ccw = false;
@@ -241,6 +260,8 @@ bool gTopHalfScale = true;
 bool gBottomVisible = false;
 uint32_t gCodeGeneration = ~0u;
 uint64_t gCodeHash = 0;
+ProgramHashSlot gProgramHashes[128];
+uint32_t gProgramOrdinal = 0;
 GlAbortFn gAbortHandler = nullptr;
 uint32_t gTotalDraws = 0;
 GlFailureInfo gLastInfo{};
@@ -465,10 +486,17 @@ const Program& GetProgram(const PicaState& state) {
     }
     UsePassthrough(vs, outputs);
   }
-  uint64_t key = Fnv(&vs.entry, sizeof(vs) - offsetof(VertexShaderKey, entry),
-                     expanded ? 0x4753454d4954ULL : gCodeHash);
   const FragmentKey fs = MakeFragmentKey(regs);
-  key = Fnv(&fs, sizeof(fs), key);
+  const auto seed = expanded ? 0x4753454d4954ULL : gCodeHash;
+  auto& slot = gProgramHashes[gProgramOrdinal++ & 127];
+  uint64_t key = slot.hash;
+  if (!slot.Matches(seed, vs, fs)) {
+    key = Fnv(&vs.entry, sizeof(vs) - offsetof(VertexShaderKey, entry), seed);
+    key = Fnv(&fs, sizeof(fs), key);
+    slot.Store(seed, vs, fs, key);
+  } else if (PerfEnabled()) {
+    ++PerfAccum().program_hash_hits;
+  }
   VertexPath path = VertexPath::Dynamic;
   SkinDecisions skin;
   if (!expanded && HasVertexSelector(vs)) {
@@ -648,15 +676,44 @@ void SetUniforms(Program& p, const PicaState& state) {
   const uint32_t c_gen = p.cs_uses_bones ? state.uniform_generation
                                          : state.static_uniform_generation;
   if (!p.c_valid || p.uniform_generation != c_gen) {
+    const bool first_upload = !p.c_valid;
+    GLint upload_rows = 0, first = 0;
     p.c_valid = true;
     p.uniform_generation = c_gen;
     if (p.c >= 0 && p.c_count > 0) {
-      GLfloat packed[kFloatUniforms][4];
       for (int i = 0; i < p.c_count; ++i) {
-        std::memcpy(packed[i], state.uniforms[p.constants.source[i]],
-                    sizeof(packed[i]));
+        const auto src = p.constants.source[i];
+        if (!first_upload && p.c_versions[i] == state.uniform_versions[src])
+          continue;
+        p.c_versions[i] = state.uniform_versions[src];
+        __builtin_memcpy(p.packed[i], state.uniforms[src], sizeof(p.packed[i]));
+        if (!upload_rows) first = i;
+        upload_rows = i + 1;
       }
-      glUniform4fv(p.c, p.c_count, &packed[0][0]);
+      if (upload_rows) {
+        GLint location = p.c;
+        if (first) {
+          // Array locations are opaque. Cache failed lookups and fall back to row zero.
+          auto& encoded = p.row_locations[first];
+          if (!encoded) {
+            const std::string name = (p.constants.split_skin ? "cs[" : "c[") +
+                                     std::to_string(first) + "]";
+            encoded = glGetUniformLocation(p.id, name.c_str()) + 2;
+            if (PerfEnabled()) ++PerfAccum().range_queries;
+          }
+          if (encoded > 1) location = encoded - 2;
+          else first = 0;
+        } else {
+          first = 0;
+        }
+        glUniform4fv(location, upload_rows - first, &p.packed[first][0]);
+        if (PerfEnabled()) {
+          auto& acc = PerfAccum();
+          acc.uniform_rows += upload_rows - first;
+          acc.saved_rows += p.c_count - upload_rows + first;
+          acc.prefix_rows += first;
+        }
+      }
     }
   }
   if (p.constants.split_skin &&
@@ -776,6 +833,8 @@ void BindLights(const PicaState& state) {
   static GLuint texture = 0;
   static uint32_t generation = ~0u;
   static uint32_t reg_generation = ~0u;
+  static uint32_t rows[24] = {};
+  const bool first = !texture;
   static uint8_t last[256 * 4];
   if (!texture) {
     glGenTextures(1, &texture);
@@ -790,8 +849,10 @@ void BindLights(const PicaState& state) {
     gGl.BindTexture(4, false, texture);
   }
   uint8_t row[256 * 4];
-  if (generation != state.light_generation) {
+  if (first || generation != state.light_generation) {
     for (int j = 0; j < 24; ++j) {
+      if (!first && rows[j] == state.light_rows[j]) continue;
+      rows[j] = state.light_rows[j];
       for (int x = 0; x < 256; ++x) {
         PackLightLut(row + 4 * x, state.lighting_lut[j][x]);
       }
@@ -818,7 +879,7 @@ void BindLights(const PicaState& state) {
       }
       PackVector(data + 28, Float24(r[10] << 4), Float24(r[11] << 4), 0);
     }
-    if (std::memcmp(row, last, sizeof(row))) {
+    if (first || std::memcmp(row, last, sizeof(row))) {
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 24, 256, 1, GL_RGBA,
                       GL_UNSIGNED_BYTE, row);
       std::memcpy(last, row, sizeof(row));
@@ -1155,8 +1216,113 @@ uint32_t AttribBytes(uint32_t format) {
   return kBytes[format & 3];
 }
 
+struct VertexBuffer {
+  Validation validation;
+  VertexSnapshot snapshot;
+  GLuint id = 0;
+};
+
+bool gVertexCache = true;
+uint32_t gVertexFrame = 1;
+uint32_t gVertexBytes = 0;
+std::unordered_map<uint64_t, VertexBuffer> gVertexBuffers;
+
+bool gIndexCache = false;
+struct ElementBuffer : IndexSnapshot {
+  GLuint id = 0;
+};
+uint32_t gIndexBytes = 0;
+std::unordered_map<uint64_t, ElementBuffer> gIndices;
+
+uint32_t IndexLimit(const uint8_t* data, uint32_t count, bool shorts,
+                    ElementBuffer** stable) {
+  const auto addr = reinterpret_cast<uintptr_t>(data);
+  if (!gIndexCache || (addr & 3) || count < 128 || count > 65536) {
+    return MaxIndex(data, count, shorts);
+  }
+  const uint32_t size = count * (shorts ? 2u : 1u);
+  const uint64_t key = (uint64_t{addr} << 32) | (count << 1) | shorts;
+  auto it = gIndices.find(key);
+  if (it == gIndices.end()) {
+    if (gIndexBytes + size > 512 * 1024 || gIndices.size() >= 256) {
+      return MaxIndex(data, count, shorts);
+    }
+    it = gIndices.try_emplace(key).first;
+    gIndexBytes += size;
+  }
+  auto& entry = it->second;
+  const bool next_frame = entry.snapshot.frame != gVertexFrame;
+  if (entry.Update(data, count, shorts, gVertexFrame)) {
+    if (PerfEnabled()) PerfAccum().index_reuse += count;
+    if (entry.id || next_frame) *stable = &entry;
+  } else if (entry.id) {
+    glDeleteBuffers(1, &entry.id);
+    entry.id = 0;
+  }
+  return entry.maximum;
+}
+
+void DropBuffer(VertexBuffer& entry) {
+  if (entry.id) {
+    gGl.ResetBindings();
+    if (gGl.array_buffer == entry.id) gGl.BindArray(0);
+    glDeleteBuffers(1, &entry.id);
+    entry.id = 0;
+  }
+}
+
+GLuint BindStaticStream(const uint8_t* data, uint32_t bytes) {
+  constexpr uint32_t kBudget = 2u << 20;
+  const uint64_t key = (uint64_t{reinterpret_cast<uintptr_t>(data)} << 32) | bytes;
+  auto it = gVertexBuffers.find(key);
+  if (it == gVertexBuffers.end()) {
+    if (gVertexBytes + bytes > kBudget || gVertexBuffers.size() >= 256) return 0;
+    it = gVertexBuffers.try_emplace(key).first;
+    gVertexBytes += bytes;
+  }
+  auto& entry = it->second;
+  const auto version = gDirtyPages.Version(reinterpret_cast<uintptr_t>(data), bytes);
+  const bool clean = entry.validation.Clean(version, gVertexFrame, gDrawFrame) &&
+                     entry.id;
+  VertexSnapshot::Use use;
+  if (clean && gCacheMode == 1) {
+    entry.snapshot.frame = gVertexFrame;
+    use = VertexSnapshot::Use::Reuse;
+  } else {
+    use = entry.snapshot.Observe(data, bytes, gVertexFrame, entry.id != 0);
+    const bool changed = use == VertexSnapshot::Use::Client;
+    if (clean && changed) RDebug::Printf("OOT3D cache audit vertex miss %u", bytes);
+    if (!clean || changed)
+      entry.validation.Record(version, gVertexFrame, !changed, bytes);
+    if (PerfEnabled()) {
+      auto& acc = PerfAccum();
+      acc.vbo_check_bytes += bytes;
+      if (entry.validation.reason == Validation::Gap) acc.gap_bytes += bytes;
+      if (entry.validation.reason == Validation::Page) acc.page_bytes += bytes;
+      if (entry.validation.reason == Validation::Periodic)
+        acc.periodic_bytes += bytes;
+    }
+  }
+  if (use == VertexSnapshot::Use::Client) {
+    DropBuffer(entry);
+    return 0;
+  }
+  if (use == VertexSnapshot::Use::Upload) {
+    glGenBuffers(1, &entry.id);
+    if (!entry.id) Fatal("generate vertex buffer", bytes);
+    gGl.BindArray(entry.id);
+    glBufferData(GL_ARRAY_BUFFER, bytes, entry.snapshot.bytes.data(), GL_STATIC_DRAW);
+    CheckGl("vertex buffer upload");
+    if (PerfEnabled()) PerfAccum().vbo_upload_bytes += bytes;
+  } else {
+    gGl.BindArray(entry.id);
+    if (PerfEnabled()) PerfAccum().vbo_reuse_bytes += bytes;
+  }
+  return entry.id;
+}
+
 // Binds every vertex attribute for vertices [0, vertex_end).
-void SetAttributes(const PicaState& state, const Program& p,
+bool SetAttributes(const PicaState& state, const Program& p,
                    uint32_t vertex_end, Attribute* inputs = nullptr) {
   const uint32_t* regs = state.regs;
   const uint32_t base = (regs[kRegAttribBufferBase] & 0x1FFFFFFE) << 3;
@@ -1167,6 +1333,7 @@ void SetAttributes(const PicaState& state, const Program& p,
   const uint32_t count = Bits(regs[kRegAttribFormatHigh], 28, 4) + 1;
   const uint64_t map =
       static_cast<uint64_t>(regs[kRegVsAttribMapHigh]) << 32 | regs[kRegVsAttribMapLow];
+  bool all_buffered = true;
   const bool count_vbuf = !inputs && PerfEnabled();
   bool bound[16] = {};
   for (uint32_t j = 0; j < 12; ++j) {
@@ -1176,6 +1343,13 @@ void SetAttributes(const PicaState& state, const Program& p,
     const uint32_t start = base + Bits(loader[0], 0, 28);
     uint32_t offset = 0;
     bool loader_used = false;
+    // Stage the live fields so the upload ends exactly at the last field.
+    struct Field {
+      int location;
+      uint32_t size, format, offset;
+    } fields[15];
+    unsigned used = 0;
+    uint32_t extent = 0;
     for (uint32_t k = 0; k < components; ++k) {
       const uint32_t attr = k < 8 ? Bits(loader[1], 4 * k, 4) : Bits(loader[2], 4 * (k - 8), 4);
       if (attr >= 12) {  // 4, 8, 12 or 16 bytes of padding
@@ -1191,14 +1365,13 @@ void SetAttributes(const PicaState& state, const Program& p,
         const int reg = (map >> (4 * attr)) & 15;
         const int location = inputs ? reg : p.location[reg];
         if (location >= 0 && vertex_end) {
-          const uint8_t* data =
-              PhysicalPointer(start + offset, (vertex_end - 1) * stride + size * bytes);
           if (inputs) {
+            const uint8_t* data =
+                PhysicalPointer(start + offset, (vertex_end - 1) * stride + size * bytes);
             inputs[location] = {data, stride, format, size};
           } else {
-            gGl.EnableAttrib(location);
-            glVertexAttribPointer(location, size, AttribType(format), GL_FALSE,
-                                  stride, data);
+            fields[used++] = {location, size, format, offset};
+            extent = offset + size * bytes;
             loader_used = true;
           }
           bound[location] = true;
@@ -1206,7 +1379,30 @@ void SetAttributes(const PicaState& state, const Program& p,
       }
       offset += size * bytes;
     }
-    if (count_vbuf && loader_used) {
+    if (!loader_used) continue;
+    const uint32_t length = (vertex_end - 1) * stride + extent;
+    const uint8_t* stream = PhysicalPointer(start, length);
+    GLuint buffer = 0;
+    if (gVertexCache && stride >= extent && !(start & 3) &&
+        length >= 1024 && length <= 128 * 1024) {
+      buffer = BindStaticStream(stream, length);
+    }
+    if (!buffer) {
+      all_buffered = false;
+      gGl.BindArray(0);
+    }
+    for (unsigned i = 0; i < used; ++i) {
+      const auto& field = fields[i];
+      gGl.EnableAttrib(field.location);
+      const void* ptr = buffer ? reinterpret_cast<const void*>(field.offset)
+                               : stream + field.offset;
+      if (!gGl.bindings[field.location].ReuseArray(
+              buffer, ptr, field.format, field.size, stride)) {
+        glVertexAttribPointer(field.location, field.size, AttribType(field.format),
+                              GL_FALSE, stride, ptr);
+      }
+    }
+    if (count_vbuf) {
       PerfAccum().vbuf_bytes += vertex_end * stride;
     }
   }
@@ -1220,26 +1416,33 @@ void SetAttributes(const PicaState& state, const Program& p,
         continue;
       }
       gGl.DisableAttrib(location);
-      glVertexAttrib4fv(location, state.fixed[attr]);
+      if (!gGl.bindings[location].ReuseFixed(state.fixed[attr])) {
+        glVertexAttrib4fv(location, state.fixed[attr]);
+      }
       bound[location] = true;
     }
   }
-  if (inputs) {
-    return;
-  }
+  if (inputs) return false;
   for (int location = 0; location < gMaxAttribs; ++location) {
     if (!bound[location]) {
       gGl.DisableAttrib(location);
     }
   }
   gGl.attrib_mask_valid = true;
+  return all_buffered;
 }
 
 }  // namespace
 
+void SetIndexCache(bool enabled) { gIndexCache = enabled; }
+
+void SetVertexCache(bool enabled) { gVertexCache = enabled; }
+
 void SetTopHalfScale(bool enabled) { gTopHalfScale = enabled; }
 
 void SetBottomVisible(bool visible) { gBottomVisible = visible; }
+
+void PrepareClientArrays() { gGl.BindArray(0); }
 
 void InvalidateGlState() { gGl.Invalidate(); }
 
@@ -1261,6 +1464,12 @@ void InvalidateBoundTexture(GLuint texture) {
 }
 
 void EndFrame() {
+  if (gProgramOrdinal) {
+    ++gDrawFrame;
+  } else if (PerfEnabled()) {
+    ++PerfAccum().empty_presents;
+  }
+  gProgramOrdinal = 0;
   for (Target& t : gTargets) {
     if (t.drawn_this_frame) {
       t.has_rendered = true;
@@ -1268,6 +1477,27 @@ void EndFrame() {
     }
   }
   EndTextureFrame();
+  ++gVertexFrame;
+  for (auto it = gIndices.begin(); it != gIndices.end();) {
+    const auto& snapshot = it->second.snapshot;
+    if (gVertexFrame - snapshot.frame > 8) {
+      if (it->second.id) glDeleteBuffers(1, &it->second.id);
+      gIndexBytes -= snapshot.bytes.size();
+      it = gIndices.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = gVertexBuffers.begin(); it != gVertexBuffers.end();) {
+    auto& entry = it->second;
+    if (gVertexFrame - entry.snapshot.frame > 8) {
+      DropBuffer(entry);
+      gVertexBytes -= entry.snapshot.bytes.size();
+      it = gVertexBuffers.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 int MaxVertexAttribs() { return gMaxAttribs; }
@@ -1304,7 +1534,7 @@ void Draw(const PicaState& state, bool indexed) {
   target.drawn_this_frame = true;
   ++gTotalDraws;
   const bool perf = PerfEnabled();
-  const bool detailed = PerfDetailed();
+  const bool detailed = PerfDrawTiming();
   const bool expanded = (regs[kRegGeostageConfig] & 3) == 2;
   // Without a geometry shader, the shader topology assembles a triangle list.
   const uint32_t topology = Bits(regs[kRegPrimitiveConfig], 8, 2);
@@ -1337,6 +1567,7 @@ void Draw(const PicaState& state, bool indexed) {
       BindTexture(unit, regs);
     }
   }
+  const uint64_t t_lut0 = detailed ? PerfNowUs() : 0;
   if (p.lights >= 0) {
     BindLights(state);
   }
@@ -1352,6 +1583,7 @@ void Draw(const PicaState& state, bool indexed) {
     acc.prog_us += t_uni0 - t_prog0;
     acc.uniform_us += t_tex0 - t_uni0;
     acc.tex_us += t_state0 - t_tex0;
+    acc.lut_us += t_state0 - t_lut0;
     acc.state_us += t_attr0 - t_state0;
   }
   if (!count) {
@@ -1377,6 +1609,7 @@ void Draw(const PicaState& state, bool indexed) {
   };
   auto geometry = [&](uint32_t end, const uint8_t* indices, bool shorts,
                       uint32_t first) {
+    gGl.BindArray(0);
     Attribute attrs[16]{};
     SetAttributes(state, p, end, attrs);
     static std::vector<Emitted> triangles;
@@ -1390,6 +1623,7 @@ void Draw(const PicaState& state, bool indexed) {
       gGl.DisableAttrib(i);
     }
     gGl.attrib_mask_valid = true;
+    gGl.ResetBindings();
     for (int i = 0; i < 7; ++i) {
       const int location = p.location[i];
       if (location < 0) {
@@ -1418,26 +1652,35 @@ void Draw(const PicaState& state, bool indexed) {
     if (perf) {
       PerfAccum().vbuf_bytes += count * (shorts ? 2u : 1u);
     }
-    uint32_t max = 0;
-    if (shorts) {
-      for (uint32_t i = 0; i < count; ++i) {
-        uint16_t s;
-        std::memcpy(&s, indices + 2 * i, 2);
-        if (s > max) max = s;
-      }
-    } else {
-      for (uint32_t i = 0; i < count; ++i) {
-        if (indices[i] > max) max = indices[i];
-      }
-    }
+    ElementBuffer* stable = nullptr;
+    const uint32_t max = expanded ? MaxIndex(indices, count, shorts)
+                                  : IndexLimit(indices, count, shorts, &stable);
     gLastInfo.max_index = max;
     if (expanded) {
       return geometry(max + 1, indices, shorts, 0);
     }
-    SetAttributes(state, p, max + 1);
+    const bool buffered = SetAttributes(state, p, max + 1);
+    // Avoid mixed client arrays and element buffers on the handset driver.
+    const bool use_elements = buffered && stable;
+    if (use_elements) {
+      const auto bytes = stable->snapshot.bytes.size();
+      const bool upload = !stable->id;
+      if (upload) glGenBuffers(1, &stable->id);
+      if (!stable->id) Fatal("generate element buffer", count);
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, stable->id);
+      if (upload) {
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, bytes,
+                     stable->snapshot.bytes.data(), GL_STATIC_DRAW);
+        CheckGl("element buffer upload");
+        if (perf) PerfAccum().ebo_upload_bytes += bytes;
+      } else if (perf) {
+        PerfAccum().ebo_reuse_bytes += bytes;
+      }
+    }
     const uint64_t t_draw0 = detailed ? PerfNowUs() : 0;
     glDrawElements(kModes[topology], count, shorts ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
-                   indices);
+                   use_elements ? nullptr : indices);
+    if (use_elements) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     if (detailed) {
       const uint64_t t_end = PerfNowUs();
       auto& acc = PerfAccum();
