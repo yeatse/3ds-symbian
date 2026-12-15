@@ -57,25 +57,22 @@ void Count(std::atomic<uint32_t>& counter, uint32_t n = 1) {
   counter.fetch_add(n, std::memory_order_relaxed);
 }
 
-int64_t GpuCpuUs() {
-  TTimeIntervalMicroSeconds cpu;
-  return RThread().GetCpuTime(cpu) == KErrNone ? cpu.Int64() : -1;
-}
+int64_t ThreadCpuUs() { return ThreadCpuUs(); }
 
 CpuTimes ReadCpuTimes() {
   if (!gPerfDetailed) return {};
-  return {GpuCpuUs(), GuestCpuTimeUs(), gDspCpuUs.load(std::memory_order_relaxed)};
+  return {ThreadCpuUs(), GuestCpuTimeUs(), gDspCpuUs.load(std::memory_order_relaxed)};
 }
 
 int32_t ProbeCpuUs() {
-  const auto start = GpuCpuUs();
+  const auto start = ThreadCpuUs();
   if (start < 0) return -1;
   uint32_t x = 0x3715u;
   for (unsigned i = 0; i < 32768; ++i) {
     x = (x ^ (x >> 13)) * 0x9e3779b9u + i;
     __asm__ volatile("" : "+r"(x));
   }
-  const auto end = GpuCpuUs();
+  const auto end = ThreadCpuUs();
   return end > start ? static_cast<int32_t>(end - start) : -1;
 }
 
@@ -136,6 +133,11 @@ void ConfigurePerf(int show_fps, int perf_log) {
 }
 
 int64_t PerfStartUs() { return gStartUs; }
+
+int64_t ThreadCpuUs() {
+  TTimeIntervalMicroSeconds cpu;
+  return RThread().GetCpuTime(cpu) == KErrNone ? cpu.Int64() : -1;
+}
 
 uint64_t PerfNowUs() {
   TTime now;

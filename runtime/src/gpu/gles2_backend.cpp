@@ -246,7 +246,9 @@ void RunCommand(const uint32_t* command) {
 }
 
 void Execute(const uint32_t* command) {
-  const uint64_t start = PerfDetailed() ? PerfNowUs() : 0;
+  const bool detailed = PerfDetailed();
+  const uint64_t start = detailed ? PerfNowUs() : 0;
+  const int64_t cpu0 = detailed ? ThreadCpuUs() : -1;
   RunCommand(command);
   if (!PerfEnabled()) return;
   auto& acc = PerfAccum();
@@ -257,6 +259,8 @@ void Execute(const uint32_t* command) {
   }
   if (PerfDetailed()) {
     (list ? acc.cmd_us : acc.other_gsp_us) += PerfNowUs() - start;
+    const int64_t cpu1 = list && cpu0 >= 0 ? ThreadCpuUs() : -1;
+    if (cpu1 >= cpu0 && cpu0 >= 0) acc.cmd_cpu_us += cpu1 - cpu0;
   }
 }
 
@@ -622,7 +626,11 @@ TInt GpuThread(TAny*) {
     const bool timed = PerfDetailed();
     const uint64_t start = timed ? PerfNowUs() : 0;
     Check((*context)->Swap(), "swap");
-    if (timed) PerfAccum().swap_us += PerfNowUs() - start;
+    if (timed) {
+      const uint64_t us = PerfNowUs() - start;
+      PerfAccum().swap_us += us;
+      PerfAccum().swap_long += us >= 5000;
+    }
     swap_pending = false;
   };
   auto wait = [&](TInt timeout) {

@@ -28,6 +28,9 @@ inline PerfCounters& PerfAccum() { return gPerfAccum; }
 
 std::uint64_t PerfNowUs();
 
+// CPU time of the calling thread, -1 when unavailable.
+std::int64_t ThreadCpuUs();
+
 // Zero until the perf window clock starts.
 std::int64_t PerfStartUs();
 
