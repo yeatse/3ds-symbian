@@ -13,7 +13,8 @@ extern bool gPerfDetailed;
 extern bool gDrawTiming;
 extern int gPerfHudMode;
 
-void ConfigurePerf(int show_fps, int perf_log);
+extern bool gGroupStreams;
+void ConfigurePerf(int show_fps, int perf_log, int group_streams);
 
 inline bool PerfEnabled() { return gPerfEnabled; }
 inline bool PerfDetailed() { return gPerfDetailed; }
@@ -21,7 +22,14 @@ inline bool PerfDrawTiming() { return gDrawTiming; }
 inline int PerfHudMode() { return gPerfHudMode; }
 
 std::int64_t PerfGpuCpuUs();
+// Zero until the perf window clock starts.
+std::int64_t PerfStartUs();
 std::uint64_t PerfNowUs();
+std::int32_t PerfProbeCpuUs();
+struct BackgroundCounts {
+  std::uint32_t svcs, mixes, mix_us;
+};
+BackgroundCounts PerfBackgroundCounts();
 
 // Owned exclusively by GpuThread (zero atomics needed for per-draw counters).
 struct PerfFrameAccum {
@@ -96,6 +104,13 @@ struct PerfFrameAccum {
   std::uint32_t tex_evictions = 0;
   std::uint32_t tex_count = 0;
   std::uint32_t tex_vram_bytes = 0;
+  std::uint32_t focus_lost_n = 0, unfocused = 0;
+  std::uint32_t index_scan_bytes = 0, index_cmp_bytes = 0;
+  std::uint32_t group_draws = 0, group_indices = 0, group_bytes = 0;
+  DrawPeak peak;
+  std::uint32_t long_l2_svcs = 0, long_l2_mixes = 0, long_l2_mix_us = 0;
+  UniformSplit uni;
+  SwapSplit swap;
 };
 
 PerfFrameAccum& PerfAccum();
@@ -104,6 +119,7 @@ PerfFrameAccum& PerfAccum();
 void PerfRecordSvc(std::uint32_t number);
 void PerfRecordFsRead(std::uint32_t bytes, bool hit, std::uint32_t io_us);
 void PerfRecordDspMix(std::uint32_t us);
+
 void PerfSetDspCpuUs(std::int64_t cpu_us);
 
 // GpuThread lifecycle hooks.

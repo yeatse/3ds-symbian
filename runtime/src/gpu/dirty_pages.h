@@ -40,10 +40,12 @@ class DirtyPages {
 inline DirtyPages gDirtyPages;
 inline int gCacheMode = 1;  // 0 full validation, 1 reuse, 2 verify every reuse.
 
+inline bool gLongRecheck = false;
+
 // Both caches share a frame clock. Spread each new batch by byte count.
 struct CheckSchedule {
   using Word = std::uint32_t;
-  Word batch = 0, loads[8] = {};
+  Word batch = 0, loads[16] = {};
 
   Word Assign(Word frame, Word bytes) {
     if (batch != frame) {
@@ -51,10 +53,10 @@ struct CheckSchedule {
       for (auto& load : loads) load = 0;
     }
     Word best = 0;
-    for (Word i = 1; i < 8; ++i)
+    for (Word i = 1; i < 16; ++i)
       if (loads[i] < loads[best]) best = i;
     loads[best] += bytes;
-    return 8 - best;
+    return 16 - best;
   }
 };
 
@@ -65,7 +67,7 @@ inline std::uint32_t gDrawFrame = 1;
 
 struct Validation {
   std::uint32_t version = 0, checked = 0, last = 0;
-  std::uint32_t phase = 0, interval = 8;
+  std::uint32_t phase = 0;
   bool stable = false;
 
   enum Reason { Other, Page, Periodic, Gap };
@@ -85,6 +87,9 @@ struct Validation {
       reason = Gap;
       return false;
     }
+    // Fold the same phase into eight slots when the sampling window changes.
+    const auto mask = gLongRecheck ? 15u : 7u;
+    const auto interval = 1 + ((phase - checked - 1) & mask);
     if (frame - checked < interval) return true;
     reason = Periodic;
     return false;
@@ -94,8 +99,7 @@ struct Validation {
               std::uint32_t bytes) {
     // A forced check must not synchronize the next checks of a whole batch.
     if (same && !stable && gCacheMode)
-      phase = (frame + gCheckSchedule.Assign(frame, bytes)) & 7u;
-    interval = 1 + ((phase - frame - 1) & 7u);
+      phase = (frame + gCheckSchedule.Assign(frame, bytes)) & 15u;
     version = current;
     checked = frame;
     stable = same;

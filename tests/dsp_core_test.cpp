@@ -12,6 +12,7 @@
 
 #include "audio/output_ring.h"
 #include "audio/volume.h"
+#include "dsp_fuzz.h"
 
 using namespace oot3d::audio;
 
@@ -473,7 +474,57 @@ static void TestEffects(bool reverb) {
   CHECK(out[2][0] == 0 && out[2][1] == 0);
 }
 
+// Lite mode passes a looping constant through the half-rate mix and the
+// half-band upsampler unchanged once the history has filled.
+void TestLiteDc() {
+  Regions regions;
+  Core core(Read, ReportUnsupported);
+  core.Reset();
+  core.SetLite(true);
+  int16_t* samples = reinterpret_cast<int16_t*>(gArena.data() + 0x3000);
+  for (int i = 0; i < 64; ++i) {
+    samples[i] = 12000;
+  }
+  uint8_t* region = regions.Next();
+  ConfigureUnity(region, 5);
+  uint8_t* s = Source(region, 5);
+  Put<float>(s, 52, 0.75f);
+  Put<uint8_t>(s, 160, 1);
+  PutDsp32(s, 172, 0x3000);
+  PutDsp32(s, 176, 64);
+  Put<uint16_t>(s, 180, 1 | 1 << 2);
+  Put<uint16_t>(s, 188, 2);  // looping
+  Put<uint32_t>(s, 0, (1u << 0) | (1u << 1) | (1u << 16) | (1u << 17) | (1u << 18) |
+                          (1u << 25) | (1u << 30));
+  StereoFrame out;
+  for (int frame = 0; frame < 4; ++frame) {
+    core.Tick(regions.r[0].data(), regions.r[1].data(), out);
+    regions.Next();
+  }
+  for (auto& sample : out) {
+    CHECK(sample[0] == 12000 && sample[1] == 12000);
+  }
+}
+
+// Pins the mixer output bit for bit across optimizations.
+void TestRandomGolden() {
+  static uint8_t regions[2][kRegionSize];
+  Core core(Read, ReportUnsupported);
+  static const uint64_t kGolden[] = {0x8589d4ca5b706bd7ull, 0x1aed60aaa836b44eull, 0x630b3c0f46bd74c0ull,
+                                     0xb9ad1381c768a6c2ull, 0x5f7ff9c63bcb8b11ull, 0x80b3270666fe9df7ull};
+  for (uint64_t seed = 0; seed < 6; ++seed) {
+    const uint64_t h = dsp_fuzz::RandomRun(core, gArena.data(), regions, seed, 700, nullptr);
+    if (h != kGolden[seed]) {
+      std::fprintf(stderr, "random run %llu: 0x%016llxull\n",
+                   static_cast<unsigned long long>(seed), static_cast<unsigned long long>(h));
+      ++gFailures;
+    }
+  }
+}
+
 int main() {
+  TestRandomGolden();
+  gUnsupported = 0;
   TestVolumeKeys();
   TestResampling();
   TestEffects(false);
@@ -485,6 +536,8 @@ int main() {
   TestAdpcm(56);
   TestAdpcm(377);  // Two full blocks, then a partial tail.
   TestMasterVolumeDefault();
+  TestLiteDc();
+  gUnsupported = 0;
   if (gFailures) {
     std::fprintf(stderr, "%d failures\n", gFailures);
     return 1;

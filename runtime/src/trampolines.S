@@ -32,3 +32,21 @@ oot3d_svc_common:
     msr     cpsr_f, r4
     pop     {r0-r12, lr}
     bx      lr
+
+// Entered from a per-hook stub with the guest's r0-r12 and LR pushed and
+// r0 = hook id. oot3d_hook_dispatch returns 0 when it handled the call
+// (results in the frame), else the resume stub, parked below the frame.
+// Flags are not preserved: hooks sit at function entries.
+.global oot3d_hook_common
+.type oot3d_hook_common, %function
+oot3d_hook_common:
+    mov     r1, sp              // HookFrame*
+    mov     r5, sp
+    bic     sp, sp, #7
+    bl      oot3d_hook_dispatch
+    mov     sp, r5
+    cmp     r0, #0
+    strne   r0, [sp, #-4]
+    pop     {r0-r12, lr}
+    bxeq    lr
+    ldr     pc, [sp, #-60]

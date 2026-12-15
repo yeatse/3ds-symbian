@@ -12,6 +12,7 @@
 
 #include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
+#include "gpu/trace.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
@@ -373,9 +374,11 @@ void Upload(Entry& e, uint32_t face, GLenum target) {
   const GLenum face_target =
       target == GL_TEXTURE_2D ? target : GL_TEXTURE_CUBE_MAP_POSITIVE_X + face;
   if (e.allocated[face]) {
+    if (trace::Counting()) ++trace::calls.upload;
     glTexSubImage2D(face_target, 0, 0, 0, e.key.width, e.key.height,
                     info.gl_format, info.gl_type, gScratch.data());
   } else {
+    if (trace::Counting()) ++trace::calls.upload;
     glTexImage2D(face_target, 0, info.gl_format, e.key.width, e.key.height, 0,
                  info.gl_format, info.gl_type, gScratch.data());
     e.allocated[face] = true;

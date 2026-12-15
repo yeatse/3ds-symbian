@@ -17,6 +17,10 @@ std::uint32_t RegionBase(TInt region);
 // one window and be page aligned. Fatal on failure.
 void CommitWindow(std::uint32_t addr, std::uint32_t size);
 
+// Committed bytes of the application heap and of linear memory.
+std::uint32_t HeapSize();
+std::uint32_t LinearSize();
+
 // Heap and linear memory handed out so far, in bytes.
 std::uint32_t CommittedMemory();
 

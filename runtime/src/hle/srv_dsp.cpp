@@ -3,6 +3,7 @@
 // result. Protocol and DSP RAM layout follow Citra/Azahar's HLE DSP.
 
 #include <e32debug.h>
+#include <hal.h>
 
 #include <atomic>
 
@@ -40,7 +41,7 @@ constexpr int64_t kMaxCatchUpFrames = 64;
 constexpr unsigned kDeviceStallTicks = 5000000 / kAudioFrameUs;
 
 const uint8_t* ReadPhysical(uint32_t paddr, uint32_t size) {
-  return gpu::PhysicalPointer(paddr, size);
+  return gpu::RawPhysicalPointer(paddr, size);
 }
 
 void ReportUnsupported(const char* what, uint32_t value) {
@@ -87,6 +88,9 @@ class Dsp : public Service {
     if (mixer_lock_.CreateLocal() != KErrNone) {
       Fatal("DSP mixer lock", 0);
     }
+    // Half-rate mixing: on the 808 nobody heard the top octave go, and it
+    // saves about a sixth of the mixing time (D112).
+    core_.SetLite(true);
     semaphore_event_ = new KEvent(KEvent::kOneShot);
     semaphore_event_->AddRef();
   }
@@ -269,7 +273,7 @@ class Dsp : public Service {
     for (;;) {
       gDspPhase.store(1, std::memory_order_relaxed);
       User::AfterHighRes(kAudioFrameUs);
-      if (gpu::PerfDetailed() && (++ticks % 100u) == 0u) {
+      if (gpu::PerfDetailed() && (++ticks % 20u) == 0u) {
         TTimeIntervalMicroSeconds cpu;
         if (RThread().GetCpuTime(cpu) == KErrNone && cpu.Int64() >= 0) {
           gpu::PerfSetDspCpuUs(cpu.Int64());
@@ -352,13 +356,14 @@ class Dsp : public Service {
       };
       gRegionPair.store((uint32_t{counter(kRegion0)} << 16) | counter(kRegion1),
                         std::memory_order_relaxed);
-      if (gpu::PerfEnabled()) {
-        TTime t0, t1;
-        t0.UniversalTime();
+      if (gpu::PerfEnabled() && counter_hz_ > 0) {
+        const uint32_t t0 = User::FastCounter();
         core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
-        t1.UniversalTime();
-        const int64_t us = t1.MicroSecondsFrom(t0).Int64();
-        gpu::PerfRecordDspMix(us > 0 ? static_cast<uint32_t>(us) : 0u);
+        // Whole microseconds of the running total, so short mixes still count.
+        mix_ticks_ += User::FastCounter() - t0;
+        const uint64_t us = mix_ticks_ * 1000000u / static_cast<uint32_t>(counter_hz_);
+        gpu::PerfRecordDspMix(static_cast<uint32_t>(us - mix_us_));
+        mix_us_ = us;
       } else {
         core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
       }
@@ -374,6 +379,10 @@ class Dsp : public Service {
       return;
     }
     ticking_ = true;
+    if (HAL::Get(HALData::EFastCounterFrequency, counter_hz_) != KErrNone) {
+      counter_hz_ = 0;
+    }
+    RDebug::Printf("OOT3D dsp fast counter %d Hz", counter_hz_);
     audio::SetRefill(Refill, this);
     if (interrupt_ready_.CreateLocal(0) != KErrNone) {
       Fatal("DSP interrupt semaphore", 0);
@@ -410,6 +419,9 @@ class Dsp : public Service {
   uint32_t pipe_read_[kPipes] = {};
   bool on_ = false;
   bool ticking_ = false;
+  TInt counter_hz_ = 0;
+  uint64_t mix_ticks_ = 0;  // FastCounter ticks inside Core::Tick
+  uint64_t mix_us_ = 0;
 };
 
 }  // namespace

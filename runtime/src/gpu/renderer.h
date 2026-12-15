@@ -16,6 +16,7 @@ int MaxVertexAttribs();
 
 void SetIndexCache(bool enabled);
 void SetVertexCache(bool enabled);
+void SetStreamPolicy(int policy);
 void SetTopHalfScale(bool enabled);
 void SetBottomVisible(bool visible);
 void PrepareClientArrays();

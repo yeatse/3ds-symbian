@@ -47,6 +47,10 @@ class Core {
   // The final mix is also returned in out.
   void Tick(std::uint8_t* region0, std::uint8_t* region1, StereoFrame out);
 
+  // Mix at half the DSP rate and interpolate the final output back up.
+  // Buffer positions and statuses stay exact; the sound loses its top octave.
+  void SetLite(bool lite);
+
  private:
   struct Impl;
   Impl* impl_;

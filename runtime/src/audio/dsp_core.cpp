@@ -1,5 +1,6 @@
 #include "audio/dsp_core.h"
 
+#include <array>
 #include <cstring>
 
 #include <cmath>
@@ -136,8 +137,130 @@ enum SourceDirty : uint32_t {
 enum Format : uint32_t { kPcm8 = 0, kPcm16 = 1, kAdpcm = 2 };
 enum Interpolation : uint8_t { kPolyphase = 0, kLinear = 1, kNone = 2 };
 
+// The DSP accumulates in 32 bits and wraps.
+int32_t Wrap(uint32_t v) { return static_cast<int32_t>(v); }
+
 int16_t Saturate16(int64_t v) {
   return static_cast<int16_t>(v < -32768 ? -32768 : (v > 32767 ? 32767 : v));
+}
+
+// ARMv6 DSP instructions where the target has them, with exact C fallbacks
+// for the host tests. dsp_arm_run.py checks the ARM side against the host.
+#if defined(__ARM_FEATURE_DSP) && defined(__ARM_FEATURE_SIMD32) && !defined(__aarch64__)
+#define OOT3D_ARM_DSP 1
+#endif
+
+// Signed 16-bit saturation of v >> shift.
+template <int shift>
+int32_t Sat16(int32_t v) {
+#ifdef OOT3D_ARM_DSP
+  return __builtin_arm_ssat(v >> shift, 16);
+#else
+  v >>= shift;
+  return v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+#endif
+}
+
+constexpr uint32_t Pack(int32_t low, int32_t high) {
+  return (static_cast<uint32_t>(low) & 0xFFFF) | static_cast<uint32_t>(high) << 16;
+}
+
+// acc + low*low + high*high over packed signed halves, wrapping.
+int32_t Dot2(uint32_t x, uint32_t y, int32_t acc) {
+#ifdef OOT3D_ARM_DSP
+  return __builtin_arm_smlad(static_cast<int32_t>(x), static_cast<int32_t>(y), acc);
+#else
+  const int32_t lo = static_cast<int16_t>(x) * static_cast<int16_t>(y);
+  const int32_t hi = static_cast<int16_t>(x >> 16) * static_cast<int16_t>(y >> 16);
+  return Wrap(static_cast<uint32_t>(acc) + static_cast<uint32_t>(lo) + static_cast<uint32_t>(hi));
+#endif
+}
+
+// acc + ((g2 * half) >> 16) for the low or high signed half of pair; with
+// g2 = 2 * gain this is the Q15 product (gain * half) >> 15 exactly.
+int32_t MulLow(int32_t g2, uint32_t pair, int32_t acc) {
+#ifdef OOT3D_ARM_DSP
+  return __builtin_arm_smlawb(g2, static_cast<int32_t>(pair), acc);
+#else
+  return Wrap(static_cast<uint32_t>(acc) +
+              static_cast<uint32_t>((int64_t{g2} * static_cast<int16_t>(pair)) >> 16));
+#endif
+}
+
+int32_t MulHigh(int32_t g2, uint32_t pair, int32_t acc) {
+#ifdef OOT3D_ARM_DSP
+  return __builtin_arm_smlawt(g2, static_cast<int32_t>(pair), acc);
+#else
+  return MulLow(g2, pair >> 16, acc);
+#endif
+}
+
+// Word access to 4-byte aligned sample pairs.
+using Word = uint32_t __attribute__((may_alias));
+
+
+// Adds (gain * sample) >> 15 into plane for n samples (a multiple of 4);
+// High picks the upper half of each word.
+template <bool High>
+void MixWords(int32_t* plane, const Word* words, int32_t g2, uint32_t n) {
+  for (uint32_t i = 0; i < n; i += 4, words += 4, plane += 4) {
+    const uint32_t a = words[0], b = words[1], c = words[2], d = words[3];
+    plane[0] = High ? MulHigh(g2, a, plane[0]) : MulLow(g2, a, plane[0]);
+    plane[1] = High ? MulHigh(g2, b, plane[1]) : MulLow(g2, b, plane[1]);
+    plane[2] = High ? MulHigh(g2, c, plane[2]) : MulLow(g2, c, plane[2]);
+    plane[3] = High ? MulHigh(g2, d, plane[3]) : MulLow(g2, d, plane[3]);
+  }
+}
+
+// The same for packed consecutive mono samples, two per word.
+void MixMono(int32_t* plane, const Word* words, int32_t g2, uint32_t n) {
+  for (uint32_t i = 0; i < n; i += 4, words += 2, plane += 4) {
+    const uint32_t a = words[0], b = words[1];
+    plane[0] = MulLow(g2, a, plane[0]);
+    plane[1] = MulHigh(g2, a, plane[1]);
+    plane[2] = MulLow(g2, b, plane[2]);
+    plane[3] = MulHigh(g2, b, plane[3]);
+  }
+}
+
+// The polyphase banks as packed {w0, w1} and {w2, w3} halves.
+constexpr auto PackBanks() {
+  std::array<std::array<std::array<uint32_t, 2>, 64>, 3> out{};
+  for (int b = 0; b < 3; ++b) {
+    for (int i = 0; i < 64; ++i) {
+      const auto& w = kPhases[b][i];
+      out[b][i] = {Pack(w[0], w[1]), Pack(w[2], w[3])};
+    }
+  }
+  return out;
+}
+
+constexpr bool WeightsFit16() {
+  for (const auto& bank : kPhases) {
+    for (const auto& w : bank) {
+      for (int v : w) {
+        if (v < -32768 || v > 32767) return false;
+      }
+    }
+  }
+  return true;
+}
+static_assert(WeightsFit16());
+
+constexpr auto kPackedPhases = PackBanks();
+
+// Polyphase() of interpolate.h on p[0..3].
+int16_t PolyphaseAt(const int16_t* p, uint32_t phase, const std::array<std::array<uint32_t, 2>, 64>& bank) {
+  const auto& w = bank[phase >> (kFractionBits - 6)];
+  const int32_t acc = Dot2(Pack(p[0], p[1]), w[0], Dot2(Pack(p[2], p[3]), w[1], 8192));
+  return static_cast<int16_t>(Sat16<14>(acc));
+}
+
+// The same on interleaved stereo pairs, one channel.
+int16_t PolyphaseAt2(const int16_t* p, uint32_t phase, const std::array<std::array<uint32_t, 2>, 64>& bank) {
+  const auto& w = bank[phase >> (kFractionBits - 6)];
+  const int32_t acc = Dot2(Pack(p[0], p[2]), w[0], Dot2(Pack(p[4], p[6]), w[1], 8192));
+  return static_cast<int16_t>(Sat16<14>(acc));
 }
 
 // Non-negative float to unsigned fixed point, saturated; NaN and negatives are 0.
@@ -160,7 +283,21 @@ struct Buffer {
   bool has_play_position = false;
 };
 
-using Quad = int32_t[kFrameSamples][4];
+// Channel planes (front L, front R, rear L, rear R), the layout of the
+// intermediate mix in shared memory.
+using Quad = int32_t[4][kFrameSamples];
+
+// Most input samples a frame decodes in one block: rates up to 4.
+inline constexpr uint32_t kMaxInput = 4 * kFrameSamples;
+
+// Per-frame work space shared by all sources, which run one at a time.
+struct Scratch {
+  alignas(8) int16_t block[2 * (4 + kMaxInput)];
+  alignas(8) int16_t mono[kFrameSamples];
+  alignas(8) int16_t stereo[kFrameSamples][2];
+};
+
+enum class Frame { kSilent, kMono, kStereo };
 
 class Source {
  public:
@@ -176,11 +313,11 @@ class Source {
     Bind(read, unsupported);
   }
 
+  // n output samples per frame: kFrameSamples, or half that in lite mode.
   void Tick(SourceConfig& config, const int16_t* coefficients, Quad* mixes,
-            SourceStatus* status) {
+            SourceStatus* status, Scratch& scratch, uint32_t n, uint16_t* touched) {
     if (enabled_) {
-      GenerateFrame();
-      Mix(mixes);
+      Mix(GenerateFrame(scratch, n), scratch, n, mixes, touched);
     }
     ParseConfig(config, coefficients);
     AdvanceBuffers();
@@ -455,9 +592,9 @@ class Source {
         const uint8_t byte = frame[1 + n / 2];
         int nibble = n & 1 ? byte & 0xF : byte >> 4;
         nibble = nibble >= 8 ? nibble - 16 : nibble;
-        const int value = ((nibble * scale) << 11) + 0x400 +
-                          coefficients_[2 * index] * adpcm_[0] +
-                          coefficients_[2 * index + 1] * adpcm_[1];
+        const int value = Wrap(static_cast<uint32_t>((nibble * scale) << 11) + 0x400 +
+                               static_cast<uint32_t>(coefficients_[2 * index] * adpcm_[0]) +
+                               static_cast<uint32_t>(coefficients_[2 * index + 1] * adpcm_[1]));
         const int16_t sample = Saturate16(value >> 11);
         adpcm_[1] = adpcm_[0];
         adpcm_[0] = sample;
@@ -475,93 +612,153 @@ class Source {
     primed_ = false;
   }
 
-  // Decode a contiguous mono block without crossing queue or loop boundaries.
-  void GenerateMono(uint32_t count) {
-    auto* samples = mono_block_;
-    samples[0] = past_[1][0];
-    samples[1] = past_[0][0];
-    samples[2] = x0_[0];
-    samples[3] = x1_[0];
-    auto* dst = samples + 4;
+  // Decodes n samples of the current buffer from position_, which has them.
+  // A stereo layout interleaves pairs; mono sources fill both halves.
+  void DecodeRun(int16_t* dst, uint32_t n, bool pairs) {
+    const uint32_t pos = position_;
+    position_ += n;
     if (format_ == kPcm16) {
-      std::memcpy(dst, data_ + 2 * position_, count * 2);
-    } else if (format_ == kPcm8) {
-      for (uint32_t i = 0; i < count; ++i) {
-        dst[i] = static_cast<int16_t>(data_[position_ + i] << 8);
-      }
-    } else {
-      int y1 = adpcm_[0], y2 = adpcm_[1];
-      uint32_t pos = position_;
-      const uint32_t end = pos + count;
-      while (pos < end) {
-        const auto* block = data_ + pos / 14 * 8;
-        const int scale = 1 << (block[0] & 15);
-        const auto* coef = coefficients_ + ((block[0] >> 4) & 7) * 2;
-        for (uint32_t i = pos % 14; i < 14 && pos < end; ++i, ++pos) {
-          const int byte = block[1 + i / 2];
-          const int code = i & 1 ? byte & 15 : byte >> 4;
-          const int delta = ((code ^ 8) - 8) * scale;
-          const int v = (delta << 11) + 0x400 + coef[0] * y1 + coef[1] * y2;
-          y2 = y1;
-          *dst++ = y1 = Saturate16(v >> 11);
+      if (stereo_) {
+        std::memcpy(dst, data_ + 4 * pos, n * 4);
+      } else if (!pairs) {
+        std::memcpy(dst, data_ + 2 * pos, n * 2);
+      } else {
+        for (uint32_t i = 0; i < n; ++i) {
+          int16_t v;
+          __builtin_memcpy(&v, data_ + 2 * (pos + i), 2);
+          dst[2 * i] = dst[2 * i + 1] = v;
         }
       }
-      adpcm_[0] = y1;
-      adpcm_[1] = y2;
+      return;
     }
-    position_ += count;
-    uint32_t phase = fraction_;
-    for (auto& pair : frame_) {
-      const auto sample = interpolation_ == kPolyphase
-          ? Polyphase(samples[0], samples[1], samples[2], samples[3], phase, bank_)
-          : interpolation_ == kNone ? samples[2]
-                                    : Interpolate(samples[2], samples[3], phase);
-      pair[0] = pair[1] = sample;
-      phase += rate_;
-      samples += phase >> kFractionBits;
-      phase &= kUnit - 1;
+    if (format_ == kPcm8) {
+      if (stereo_) {
+        for (uint32_t i = 0; i < 2 * n; ++i) {
+          dst[i] = static_cast<int16_t>(data_[2 * pos + i] << 8);
+        }
+      } else {
+        const uint32_t step = pairs ? 2 : 1;
+        for (uint32_t i = 0; i < n; ++i) {
+          dst[step * i] = dst[step * i + step - 1] = static_cast<int16_t>(data_[pos + i] << 8);
+        }
+      }
+      return;
     }
-    fraction_ = phase;
-    past_[1][0] = past_[1][1] = samples[0];
-    past_[0][0] = past_[0][1] = samples[1];
-    x0_[0] = x0_[1] = samples[2];
-    x1_[0] = x1_[1] = samples[3];
+    if (pairs) {
+      DecodeAdpcm<2>(dst, pos, n);
+    } else {
+      DecodeAdpcm<1>(dst, pos, n);
+    }
   }
 
-  void GenerateFrame() {
-    if (!rate_) {
-      std::memset(frame_, 0, sizeof(frame_));
-      return;  // a zero rate holds the position
-    }
-    if (!primed_) {
-      primed_ = true;
-      if (!Next(x1_)) {
-        std::memset(x1_, 0, sizeof(x1_));
+  // ADPCM: 8-byte frames of a predictor/scale header and 14 four-bit codes,
+  // high nibble first. Width 2 writes each sample to both halves of a pair.
+  template <int Width>
+  void DecodeAdpcm(int16_t* dst, uint32_t pos, uint32_t n) {
+    uint32_t history = Pack(adpcm_[0], adpcm_[1]);  // y[n-1] low, y[n-2] high
+    auto put = [&](uint32_t coef, int shift, int32_t code) {
+      const int32_t v = Dot2(coef, history, Wrap((static_cast<uint32_t>(code) << shift) + 0x400));
+      const int32_t y = Sat16<11>(v);
+      history = (history << 16) | (static_cast<uint32_t>(y) & 0xFFFF);
+      dst[0] = static_cast<int16_t>(y);
+      if (Width == 2) dst[1] = static_cast<int16_t>(y);
+      dst += Width;
+    };
+    const uint32_t end = pos + n;
+    while (pos < end) {
+      const uint8_t* block = data_ + pos / 14 * 8;
+      const int shift = (block[0] & 15) + 11;
+      const int index = (block[0] >> 4) & 7;
+      const uint32_t coef = Pack(coefficients_[2 * index], coefficients_[2 * index + 1]);
+      uint32_t i = pos % 14;
+      const uint32_t stop = i + (end - pos < 14 - i ? end - pos : 14 - i);
+      pos += stop - i;
+      if (i & 1) {
+        put(coef, shift, static_cast<int32_t>(static_cast<uint32_t>(block[1 + i / 2]) << 28) >> 28);
+        ++i;
+      }
+      for (; i + 2 <= stop; i += 2) {
+        const uint32_t byte = block[1 + i / 2];
+        put(coef, shift, static_cast<int32_t>(byte << 24) >> 28);
+        put(coef, shift, static_cast<int32_t>(byte << 28) >> 28);
+      }
+      if (i < stop) {
+        put(coef, shift, static_cast<int32_t>(static_cast<uint32_t>(block[1 + i / 2]) << 24) >> 28);
       }
     }
-    // A mono channel can retain stereo history for the first three advances.
-    const bool mono = !stereo_ && x0_[0] == x0_[1] && x1_[0] == x1_[1] &&
-                      past_[0][0] == past_[0][1] && past_[1][0] == past_[1][1];
-    if (mono && rate_ <= 2 * kUnit && has_current_ && position_ < current_.length) {
-      const uint32_t count = (fraction_ + std::uint64_t{rate_} * kFrameSamples) >> kFractionBits;
-      if (count <= current_.length - position_) {
-        GenerateMono(count);
-        Filter();
-        return;
+    adpcm_[0] = static_cast<int16_t>(history);
+    adpcm_[1] = static_cast<int16_t>(history >> 16);
+  }
+
+  // The next count input samples, as Next() would deliver them one by one.
+  void Fill(int16_t* dst, uint32_t count, bool pairs) {
+    const uint32_t width = pairs ? 2 : 1;
+    uint32_t done = 0;
+    while (done < count) {
+      if (has_current_ && position_ < current_.length) {
+        const uint32_t left = current_.length - position_;
+        const uint32_t n = count - done < left ? count - done : left;
+        DecodeRun(dst + done * width, n, pairs);
+        done += n;
+        continue;
+      }
+      int16_t pair[2];
+      if (!Next(pair)) {
+        pair[0] = pair[1] = 0;
+      }
+      dst[done * width] = pair[0];
+      dst[done * width + width - 1] = pair[pairs ? 1 : 0];
+      ++done;
+    }
+  }
+
+  int16_t InterpolateAt(const int16_t* p, uint32_t phase, int stride, unsigned bank) const {
+    if (interpolation_ == kPolyphase) {
+      return stride == 1 ? PolyphaseAt(p, phase, kPackedPhases[bank])
+                         : PolyphaseAt2(p, phase, kPackedPhases[bank]);
+    }
+    if (interpolation_ == kNone) {
+      return p[2 * stride];
+    }
+    return Interpolate(p[2 * stride], p[3 * stride], phase);
+  }
+
+  // Interpolates n outputs at step from a window of stride-spaced samples
+  // that starts with past_[1], past_[0], x0_, x1_; returns the new position.
+  const int16_t* Resample(const int16_t* p, int16_t* out, uint32_t n, uint32_t step, int stride,
+                          unsigned bank) {
+    uint32_t phase = fraction_;
+    if (interpolation_ == kPolyphase && stride == 1) {
+      const auto& table = kPackedPhases[bank];
+      for (uint32_t i = 0; i < n; ++i) {
+        out[i] = PolyphaseAt(p, phase, table);
+        phase += step;
+        p += phase >> kFractionBits;
+        phase &= kUnit - 1;
+      }
+    } else {
+      for (uint32_t i = 0; i < n; ++i) {
+        out[i * stride] = InterpolateAt(p, phase, stride, bank);
+        phase += step;
+        p += (phase >> kFractionBits) * stride;
+        phase &= kUnit - 1;
       }
     }
+    fraction_ = phase;
+    return p;
+  }
+
+  // The per-sample path for rates past the block size; always kFrameSamples.
+  void GenerateSlow(int16_t (*frame)[2], bool mono) {
     for (size_t s = 0; s < kFrameSamples; ++s) {
       for (int c = 0; c < (mono ? 1 : 2); ++c) {
         if (interpolation_ == kPolyphase) {
-          frame_[s][c] = Polyphase(past_[1][c], past_[0][c], x0_[c], x1_[c],
-                                   fraction_, bank_);
+          frame[s][c] = Polyphase(past_[1][c], past_[0][c], x0_[c], x1_[c], fraction_, bank_);
         } else {
-          frame_[s][c] = interpolation_ == kNone
-                             ? x0_[c]
-                             : Interpolate(x0_[c], x1_[c], fraction_);
+          frame[s][c] = interpolation_ == kNone ? x0_[c] : Interpolate(x0_[c], x1_[c], fraction_);
         }
       }
-      if (mono) frame_[s][1] = frame_[s][0];
+      if (mono) frame[s][1] = frame[s][0];
       const auto next = std::uint64_t{fraction_} + rate_;
       fraction_ = static_cast<uint32_t>(next) & (kUnit - 1);
       for (auto steps = next >> kFractionBits; steps; --steps) {
@@ -574,12 +771,85 @@ class Source {
         }
       }
     }
-    Filter();
   }
 
-  void Filter() {
+  // One frame of n output samples into scratch. Lite mode (n below
+  // kFrameSamples) steps twice as far per output with the softest bank.
+  Frame GenerateFrame(Scratch& scratch, uint32_t n) {
+    if (!rate_) {
+      return Frame::kSilent;  // a zero rate holds the position
+    }
+    if (!primed_) {
+      primed_ = true;
+      if (!Next(x1_)) {
+        std::memset(x1_, 0, sizeof(x1_));
+      }
+    }
+    // A mono channel can retain stereo history for the first three advances.
+    const bool mono = !stereo_ && x0_[0] == x0_[1] && x1_[0] == x1_[1] &&
+                      past_[0][0] == past_[0][1] && past_[1][0] == past_[1][1];
+    const bool lite = n < kFrameSamples;
+    const uint64_t count = (fraction_ + std::uint64_t{rate_} * kFrameSamples) >> kFractionBits;
+    if (count > kMaxInput) {
+      GenerateSlow(scratch.stereo, mono);
+      for (uint32_t i = 0; lite && i < n; ++i) {
+        __builtin_memcpy(scratch.stereo[i], scratch.stereo[2 * i], 4);
+      }
+      return Filter(scratch.stereo, n);
+    }
+    const uint32_t step = rate_ << (lite ? 1 : 0);
+    const unsigned bank = lite ? 0 : bank_;
+    int16_t* w = scratch.block;
+    if (mono) {
+      w[0] = past_[1][0];
+      w[1] = past_[0][0];
+      w[2] = x0_[0];
+      w[3] = x1_[0];
+      Fill(w + 4, static_cast<uint32_t>(count), false);
+      const int16_t* p;
+      if (!Audible() && !simple_enabled_ && !biquad_enabled_) {
+        // Nothing would hear the output; only the window and phase move.
+        p = w + count;
+        fraction_ = static_cast<uint32_t>(fraction_ + std::uint64_t{step} * n) & (kUnit - 1);
+        n = 0;
+      } else {
+        p = Resample(w, scratch.mono, n, step, 1, bank);
+      }
+      past_[1][0] = past_[1][1] = p[0];
+      past_[0][0] = past_[0][1] = p[1];
+      x0_[0] = x0_[1] = p[2];
+      x1_[0] = x1_[1] = p[3];
+      if (!n) {
+        return Frame::kSilent;
+      }
+      if (!simple_enabled_ && !biquad_enabled_) {
+        return Frame::kMono;
+      }
+      for (uint32_t i = 0; i < n; ++i) {
+        scratch.stereo[i][0] = scratch.stereo[i][1] = scratch.mono[i];
+      }
+      return Filter(scratch.stereo, n);
+    }
+    __builtin_memcpy(w, past_[1], 4);
+    __builtin_memcpy(w + 2, past_[0], 4);
+    __builtin_memcpy(w + 4, x0_, 4);
+    __builtin_memcpy(w + 6, x1_, 4);
+    Fill(w + 8, static_cast<uint32_t>(count), true);
+    const uint32_t start = fraction_;
+    Resample(w, &scratch.stereo[0][0], n, step, 2, bank);
+    fraction_ = start;
+    const int16_t* p = Resample(w + 1, &scratch.stereo[0][1], n, step, 2, bank) - 1;
+    __builtin_memcpy(past_[1], p, 4);
+    __builtin_memcpy(past_[0], p + 2, 4);
+    __builtin_memcpy(x0_, p + 4, 4);
+    __builtin_memcpy(x1_, p + 6, 4);
+    return Filter(scratch.stereo, n);
+  }
+
+  Frame Filter(int16_t (*frame)[2], uint32_t n) {
     if (biquad_enabled_) {
-      for (auto& sample : frame_) {
+      for (uint32_t i = 0; i < n; ++i) {
+        auto& sample = frame[i];
         for (int c = 0; c < 2; ++c) {
           const int64_t acc = int64_t{biquad_[0]} * sample[c] + int64_t{biquad_[1]} * bx1_[c] +
                               int64_t{biquad_[2]} * bx2_[c] + int64_t{biquad_[3]} * by1_[c] +
@@ -595,38 +865,49 @@ class Source {
       }
     }
     if (simple_enabled_) {
-      for (auto& sample : frame_) {
+      for (uint32_t i = 0; i < n; ++i) {
+        auto& sample = frame[i];
         for (int c = 0; c < 2; ++c) {
           sample[c] = Saturate16((simple_b0_ * sample[c] + simple_a1_ * sy1_[c]) >> 15);
           sy1_[c] = sample[c];
         }
       }
     }
+    return Frame::kStereo;
   }
 
-  void Mix(Quad* mixes) {
+  bool Audible() const {
+    for (int mix = 0; mix < (surround_front_ ? 1 : 3); ++mix) {
+      if (gain_[mix][0] | gain_[mix][1] | gain_[mix][2] | gain_[mix][3]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Adds the frame into the mix planes with non-zero gain.
+  void Mix(Frame kind, const Scratch& scratch, uint32_t n, Quad* mixes, uint16_t* touched) {
+    if (kind == Frame::kSilent) {
+      return;
+    }
     for (int mix = 0; mix < 3; ++mix) {
       if (surround_front_ && mix != 0) {
         continue;
       }
-      const uint16_t* g = gain_[mix];
-      if (!(g[0] | g[1] | g[2] | g[3])) {
-        continue;
-      }
-      if (!(g[2] | g[3])) {
-        for (size_t s = 0; s < kFrameSamples; ++s) {
-          mixes[mix][s][0] += (frame_[s][0] * g[0]) >> 15;
-          mixes[mix][s][1] += (frame_[s][1] * g[1]) >> 15;
+      for (int c = 0; c < 4; ++c) {
+        const int32_t g2 = 2 * gain_[mix][c];
+        if (!g2) {
+          continue;
         }
-        continue;
-      }
-      for (size_t s = 0; s < kFrameSamples; ++s) {
-        const int32_t l = frame_[s][0];
-        const int32_t r = frame_[s][1];
-        mixes[mix][s][0] += (l * g[0]) >> 15;
-        mixes[mix][s][1] += (r * g[1]) >> 15;
-        mixes[mix][s][2] += (l * g[2]) >> 15;
-        mixes[mix][s][3] += (r * g[3]) >> 15;
+        *touched |= static_cast<uint16_t>(1u << (4 * mix + c));
+        int32_t* plane = mixes[mix][c];
+        if (kind == Frame::kMono) {
+          MixMono(plane, reinterpret_cast<const Word*>(scratch.mono), g2, n);
+        } else if (c & 1) {
+          MixWords<true>(plane, reinterpret_cast<const Word*>(scratch.stereo), g2, n);
+        } else {
+          MixWords<false>(plane, reinterpret_cast<const Word*>(scratch.stereo), g2, n);
+        }
       }
     }
   }
@@ -668,8 +949,6 @@ class Source {
   alignas(4) int16_t x0_[2] = {}, x1_[2] = {};
   uint32_t fraction_ = 0;
   bool primed_ = false;
-  int16_t mono_block_[4 + 2 * kFrameSamples] = {};
-  int16_t frame_[kFrameSamples][2] = {};
 
   bool buffer_update_ = false;
   uint16_t current_id_ = 0;
@@ -718,16 +997,16 @@ class Effects {
     reverb_ = cfg;
   }
 
-  void Process(Quad& buffer) {
+  void Process(Quad& buffer, uint32_t n) {
     if (delay_.enable) {
       auto& frame = delay_line_.Next(delay_.frame_count);
-      for (size_t i = 0; i < kFrameSamples; ++i) {
+      for (size_t i = 0; i < n; ++i) {
         for (int c = 0; c < 2; ++c) {
           const int16_t echo = frame[i][c];
-          const int16_t input = Saturate16(buffer[i][c]);
+          const int16_t input = Saturate16(buffer[c][i]);
           const int16_t feedback = Saturate16(input + Gain(echo, delay_.g));
           frame[i][c] = Filter(feedback, delay_filter_[c], delay_.a, delay_.b);
-          buffer[i][c] = echo;
+          buffer[c][i] = echo;
         }
       }
     }
@@ -738,10 +1017,10 @@ class Effects {
       auto& comb0 = lines_[2].Next(v.frame_counts[2]);
       auto& comb1 = lines_[3].Next(v.frame_counts[3]);
       auto& ap = lines_[4].Next(v.frame_counts[4]);
-      for (size_t i = 0; i < kFrameSamples; ++i) {
+      for (size_t i = 0; i < n; ++i) {
         for (int c = 0; c < 2; ++c) {
           const int16_t input =
-              Filter(Saturate16(buffer[i][c]), reverb_filter_[c], v.a, v.b);
+              Filter(Saturate16(buffer[c][i]), reverb_filter_[c], v.a, v.b);
           const int16_t reflection = early[i][c];
           const int16_t feed = late[i][c];
           early[i][c] = late[i][c] = input;
@@ -751,7 +1030,7 @@ class Effects {
           const int16_t diffuse =
               Saturate16(ap[i][c] - Gain(sum, v.all_pass_coef));
           ap[i][c] = Saturate16(sum + Gain(diffuse, v.all_pass_coef));
-          buffer[i][c] = Gain(reflection, v.early_g) + Gain(diffuse, v.fused_g);
+          buffer[c][i] = Gain(reflection, v.early_g) + Gain(diffuse, v.fused_g);
         }
       }
     }
@@ -808,11 +1087,15 @@ class Mixer {
     *this = Mixer(unsupported_, effects_);
   }
 
-  void Tick(DspConfig& config, uint8_t* aux_samples, Quad* mixes, StereoFrame out) {
+  // touched marks the planes of mixes that may be non-zero.
+  void Tick(DspConfig& config, uint8_t* aux_samples, Quad* mixes, uint16_t touched,
+            uint32_t n, StereoFrame out) {
+    bool rear[2] = {};
     for (int bus = 0; bus < 2; ++bus) {
-      Aux(bus, aux_samples + bus * sizeof(Quad), mixes[bus + 1]);
+      rear[bus] = Aux(bus, aux_samples + bus * sizeof(Quad), mixes[bus + 1], n,
+                      touched >> (4 * (bus + 1)) & 0xC);
     }
-    Final(mixes[0], out);
+    Final(mixes[0], touched & 0xC, rear, n, out);
     ParseConfig(config);
   }
 
@@ -823,90 +1106,144 @@ class Mixer {
 
   // The aux bus input goes to the application through the intermediate mix
   // samples; with aux_bus_enable it returns, processed, one frame later.
-  void Aux(int bus, uint8_t* shared, const Quad& input) {
+  // Returns whether the rear planes of the bus may be non-zero.
+  bool Aux(int bus, uint8_t* shared, const Quad& input, uint32_t n, uint16_t input_rear) {
     Quad& buffer = aux_[bus];
-    int32_t value;
     if (aux_enable_[bus]) {
-      for (size_t s = 0; s < kFrameSamples; ++s) {
-        for (int c = 0; c < 4; ++c) {
-          uint8_t* p = shared + (c * kFrameSamples + s) * 4;
-          __builtin_memcpy(&value, p, 4);
-          buffer[s][c] = value;
-          __builtin_memcpy(p, &input[s][c], 4);
+      for (int c = 0; c < 4; ++c) {
+        auto* plane = reinterpret_cast<int32_t*>(shared) + c * kFrameSamples;
+        if (n == kFrameSamples) {
+          std::memcpy(buffer[c], plane, sizeof(buffer[c]));
+        } else {
+          for (uint32_t i = 0; i < n; ++i) {
+            __builtin_memcpy(&buffer[c][i], plane + 2 * i, 4);
+          }
         }
       }
+      Store(shared, input, n);
     } else {
       if (!Active(bus)) {
-        Store(shared, input);
-        return;
+        Store(shared, input, n);
+        return false;
       }
       std::memcpy(buffer, input, sizeof(Quad));
     }
-    effects_[bus].Process(buffer);
-    if (aux_volume_[bus]) {
-      for (auto& sample : buffer) {
-        for (auto& v : sample) {
-          v = static_cast<int32_t>((int64_t{v} * aux_volume_[bus]) >> 15);
+    effects_[bus].Process(buffer, n);
+    if (aux_volume_[bus] && aux_volume_[bus] != 0x8000) {
+      for (auto& plane : buffer) {
+        for (uint32_t i = 0; i < n; ++i) {
+          plane[i] = static_cast<int32_t>((int64_t{plane[i]} * aux_volume_[bus]) >> 15);
         }
       }
     }
     if (!aux_enable_[bus]) {
-      Store(shared, buffer);
+      Store(shared, buffer, n);
+    }
+    return aux_enable_[bus] || input_rear;
+  }
+
+  // Writes the planes; lite frames repeat each sample.
+  static void Store(uint8_t* shared, const Quad& samples, uint32_t n) {
+    if (n == kFrameSamples) {
+      std::memcpy(shared, samples, sizeof(Quad));
+      return;
+    }
+    for (int c = 0; c < 4; ++c) {
+      auto* plane = shared + c * kFrameSamples * 4;
+      for (uint32_t i = 0; i < n; ++i) {
+        __builtin_memcpy(plane + 8 * i, &samples[c][i], 4);
+        __builtin_memcpy(plane + 8 * i + 4, &samples[c][i], 4);
+      }
     }
   }
 
-  static void Store(uint8_t* shared, const Quad& samples) {
-    for (size_t s = 0; s < kFrameSamples; ++s) {
-      for (int c = 0; c < 4; ++c) {
-        __builtin_memcpy(shared + (c * kFrameSamples + s) * 4, &samples[s][c], 4);
+  void Final(const Quad& main, uint16_t main_rear, const bool* aux_rear, uint32_t n,
+             StereoFrame out) {
+    // Sums wrap as on the DSP.
+    alignas(8) uint32_t sum[2][kFrameSamples];
+    for (int c = 0; c < 2; ++c) {
+      for (uint32_t i = 0; i < n; ++i) {
+        sum[c][i] = static_cast<uint32_t>(main[c][i]);
       }
     }
-  }
-
-  void Final(const Quad& main, StereoFrame out) {
-    bool audible[2];
-    for (int bus = 0; bus < 2; ++bus) {
-      audible[bus] = Active(bus) && aux_volume_[bus] != 0;
-    }
-    for (size_t s = 0; s < kFrameSamples; ++s) {
-      uint32_t sum[4];
-      uint32_t bypass[2] = {0, 0};
-      for (int c = 0; c < 4; ++c) {
-        sum[c] = static_cast<uint32_t>(main[s][c]);
-      }
-      for (int bus = 0; bus < 2; ++bus) {
-        if (!audible[bus]) {
-          continue;
-        }
-        for (int c = 0; c < 4; ++c) {
-          const uint32_t v = static_cast<uint32_t>(aux_[bus][s][c]);
-          if (c < 2 && aux_front_bypass_[bus]) {
-            bypass[c] += v;
-          } else {
-            sum[c] += v;
-          }
-        }
-      }
-      int32_t mix[2];
+    alignas(8) uint32_t rear[2][kFrameSamples];
+    bool has_rear = rear_ratio_ != 0 && main_rear;
+    if (has_rear) {
       for (int c = 0; c < 2; ++c) {
-        const int64_t rear = (int64_t{static_cast<int32_t>(sum[c + 2])} * rear_ratio_) >> 15;
-        mix[c] = static_cast<int32_t>(sum[c] + bypass[c] + static_cast<uint32_t>(rear));
+        for (uint32_t i = 0; i < n; ++i) {
+          rear[c][i] = static_cast<uint32_t>(main[c + 2][i]);
+        }
       }
+    }
+    for (int bus = 0; bus < 2; ++bus) {
+      if (!Active(bus) || aux_volume_[bus] == 0) {
+        continue;
+      }
+      const Quad& aux = aux_[bus];
+      for (int c = 0; c < 2; ++c) {
+        for (uint32_t i = 0; i < n; ++i) {
+          sum[c][i] += static_cast<uint32_t>(aux[c][i]);
+        }
+      }
+      if (rear_ratio_ == 0 || !aux_rear[bus]) {
+        continue;
+      }
+      if (!has_rear) {
+        has_rear = true;
+        std::memset(rear, 0, sizeof(rear));
+      }
+      for (int c = 0; c < 2; ++c) {
+        for (uint32_t i = 0; i < n; ++i) {
+          rear[c][i] += static_cast<uint32_t>(aux[c + 2][i]);
+        }
+      }
+    }
+    if (has_rear) {
+      for (int c = 0; c < 2; ++c) {
+        for (uint32_t i = 0; i < n; ++i) {
+          sum[c][i] += static_cast<uint32_t>(
+              (int64_t{static_cast<int32_t>(rear[c][i])} * rear_ratio_) >> 15);
+        }
+      }
+    }
+    int16_t (*dst)[2] = n == kFrameSamples ? out : half_;
+    for (uint32_t i = 0; i < n; ++i) {
       if (output_format_ == 0) {
-        out[s][0] = out[s][1] = Sample(static_cast<int32_t>(
-            static_cast<uint32_t>(mix[0]) + static_cast<uint32_t>(mix[1])) >> 1);
+        dst[i][0] = dst[i][1] =
+            Sample(static_cast<int32_t>(sum[0][i] + sum[1][i]) >> 1);
       } else {
-        out[s][0] = Sample(mix[0]);
-        out[s][1] = Sample(mix[1]);
+        dst[i][0] = Sample(static_cast<int32_t>(sum[0][i]));
+        dst[i][1] = Sample(static_cast<int32_t>(sum[1][i]));
       }
+    }
+    if (dst == out) {
+      return;
+    }
+    // Back to the DSP rate with a 4-tap half-band midpoint, which keeps the
+    // images of the lite rate far below a linear one; two lite samples late.
+    for (int c = 0; c < 2; ++c) {
+      int32_t a = history_[c][0], b = history_[c][1], d = history_[c][2];
+      for (uint32_t i = 0; i < n; ++i) {
+        const int32_t e = half_[i][c];
+        out[2 * i][c] = static_cast<int16_t>(b);
+        out[2 * i + 1][c] = static_cast<int16_t>(Sat16<4>(9 * (b + d) - a - e + 8));
+        a = b;
+        b = d;
+        d = e;
+      }
+      history_[c][0] = static_cast<int16_t>(a);
+      history_[c][1] = static_cast<int16_t>(b);
+      history_[c][2] = static_cast<int16_t>(d);
     }
   }
 
   // The scaled sample wraps to 24 bits before it saturates.
   int16_t Sample(int32_t v) const {
-    const int64_t scaled = (int64_t{v} * master_volume_) >> 15;
+    const int32_t scaled = master_volume_ == 0x8000
+                               ? v
+                               : static_cast<int32_t>((int64_t{v} * master_volume_) >> 15);
     const int32_t wrapped = static_cast<int32_t>(static_cast<uint32_t>(scaled) << 8) >> 8;
-    return soft_clip_ ? SoftClip(wrapped) : Saturate16(wrapped);
+    return soft_clip_ ? SoftClip(wrapped) : static_cast<int16_t>(Sat16<0>(wrapped));
   }
 
   void ParseConfig(DspConfig& config) {
@@ -962,7 +1299,10 @@ class Mixer {
   uint16_t output_format_ = 1;
   int32_t rear_ratio_ = 0;
   Quad aux_[2] = {};
+  int16_t half_[kFrameSamples / 2][2] = {};
+  int16_t history_[2][3] = {};  // the last three lite samples per channel
 };
+
 
 // The region with the newer frame counter, allowing for wraparound.
 int ReadRegionIndex(const uint8_t* region0, const uint8_t* region1) {
@@ -991,12 +1331,17 @@ struct Core::Impl {
   Source sources[kSources];
   Effects effects[2];
   Mixer mixer;
-  Quad mixes[3];
+  Quad mixes[3] = {};
+  uint16_t touched = 0;  // planes of mixes written last frame, bit 4 * mix + channel
+  bool lite = false;
+  Scratch scratch;
 };
 
 Core::Core(PhysicalReader read, Unsupported unsupported) : impl_(new Impl(read, unsupported)) {}
 
 Core::~Core() { delete impl_; }
+
+void Core::SetLite(bool lite) { impl_->lite = lite; }
 
 void Core::Reset() {
   for (Source& s : impl_->sources) {
@@ -1009,15 +1354,21 @@ void Core::Tick(uint8_t* region0, uint8_t* region1, StereoFrame out) {
   const bool first = ReadRegionIndex(region0, region1) == 0;
   uint8_t* read = first ? region0 : region1;
   uint8_t* write = first ? region1 : region0;
-  std::memset(impl_->mixes, 0, sizeof(impl_->mixes));
+  for (uint32_t t = impl_->touched; t; t &= t - 1) {
+    const int bit = __builtin_ctz(t);
+    std::memset(impl_->mixes[bit / 4][bit % 4], 0, sizeof(impl_->mixes[0][0]));
+  }
+  impl_->touched = 0;
+  const uint32_t n = impl_->lite ? kFrameSamples / 2 : kFrameSamples;
   auto* configs = reinterpret_cast<SourceConfig*>(read + kRegionSourceConfigurations);
   auto* coefficients = reinterpret_cast<const int16_t*>(read + kRegionAdpcmCoefficients);
   auto* statuses = reinterpret_cast<SourceStatus*>(write + kRegionSourceStatuses);
   for (size_t i = 0; i < kSources; ++i) {
-    impl_->sources[i].Tick(configs[i], coefficients + 16 * i, impl_->mixes, &statuses[i]);
+    impl_->sources[i].Tick(configs[i], coefficients + 16 * i, impl_->mixes, &statuses[i],
+                           impl_->scratch, n, &impl_->touched);
   }
   impl_->mixer.Tick(*reinterpret_cast<DspConfig*>(read + kRegionDspConfiguration),
-                    write + kRegionIntermediateMix, impl_->mixes, out);
+                    write + kRegionIntermediateMix, impl_->mixes, impl_->touched, n, out);
   std::memset(write + kRegionDspStatus, 0, 4);
   std::memcpy(write + kRegionFinalSamples, out, sizeof(StereoFrame));
 }

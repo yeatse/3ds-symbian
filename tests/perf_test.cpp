@@ -109,11 +109,58 @@ void TestHudAndCsvFormatting() {
   s.long_l2_n = 2;
   s.long_l2_wall_us = 80000;
   s.long_l2_cpu_us = 12000;
+  s.focus_lost_n = 56;
+  s.unfocused = 1;
+  s.long_recheck = false;
+  s.index_scan_bytes = 57;
+  s.index_cmp_bytes = 58;
+  s.group_streams = true;
+  s.group_draws = 59;
+  s.group_indices = 60;
+  s.group_bytes = 61;
+  using Peak = oot3d::gpu::DrawPeak;
+  assert(s.peak.Record(Peak::Uniforms, 62, 63, 100, 164) == 64);
+  assert(s.peak.Record(Peak::Draw, 4, 7, 45, 50) == 5);
+  assert(s.peak.Record(Peak::Draw, 4, 7, 50, 45) == 0);
+  s.long_l2_svcs = 65;
+  s.long_l2_mixes = 66;
+  s.long_l2_mix_us = 67;
+  s.uni.cpu_us = 68;
+  s.uni.draw_switch_us = 81;
+  assert(CountCommas(hdr) == 198);
+  assert(std::string(hdr).ends_with(
+      ",focus_lost_n,unfocused,long_recheck,index_scan_bytes,index_cmp_bytes,"
+      "group_streams,group_draws,group_indices,group_bytes,"
+      "draw_peak_stage,draw_peak_at,draw_peak_program,draw_peak_us,"
+      "long_l2_svcs,long_l2_mixes,long_l2_mix_us,"
+      "uni_cpu_us,uni_switch_n,uni_switch_us,uni_switch_cpu_us,"
+      "uni_c_calls,uni_c_rows,uni_c_us,uni_bone_calls,uni_bone_rows,uni_bone_us,"
+      "uni_misc_calls,uni_misc_us,draw_cpu_us,draw_switch_us,"
+      "idle_swaps,forced_swaps,early_swaps"));
   for (unsigned i = 0; i < 8; ++i) {
+    assert(!oot3d::gpu::GroupForWindow(-1, i));
+    assert(!oot3d::gpu::GroupForWindow(0, i));
+    assert(oot3d::gpu::GroupForWindow(1, i));
+    assert(oot3d::gpu::AbForWindow(2, i) == (i == 0 || i == 1 || i == 4 || i == 5));
+    assert(oot3d::gpu::AbForWindow(1, i) && !oot3d::gpu::AbForWindow(0, i));
+    assert(oot3d::gpu::GroupForWindow(2, i) ==
+           (i == 1 || i == 2 || i == 5 || i == 6));
     assert(oot3d::gpu::DrawTimingForWindow(1, i) ==
            (i == 0 || i == 3 || i == 4 || i == 7));
     assert(oot3d::gpu::DrawTimingForWindow(2, i));
+    assert(oot3d::gpu::LongRecheckForWindow(1, i) ==
+           (i == 1 || i == 2 || i == 4 || i == 7));
+    assert(!oot3d::gpu::LongRecheckForWindow(0, i));
+    assert(!oot3d::gpu::LongRecheckForWindow(2, i));
   }
+  unsigned dt_long_counts[4] = {};
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned idx =
+        (oot3d::gpu::DrawTimingForWindow(1, i) ? 2u : 0u) |
+        (oot3d::gpu::LongRecheckForWindow(1, i) ? 1u : 0u);
+    ++dt_long_counts[idx];
+  }
+  for (unsigned c : dt_long_counts) assert(c == 2);
   s.late5.First(100, 130, 160, 150, 5);
   s.late5.First(100, 99, 160, 150, 5);
   s.draw_timing = 0;
@@ -133,11 +180,11 @@ void TestHudAndCsvFormatting() {
   assert(sum.samples == 3 && sum.first_us == 2 && sum.idle_us == 8);
   assert(sum.run_us[2] == 3 && sum.run_us[3] == 2);
   for (int i = 0; i < 5; ++i) s.after_list_us[i] = i + 1;
-  char row[768]{};
+  char row[2048]{};
   const int n = oot3d::gpu::FormatPerfCsvRow(s, row, sizeof(row));
   assert(n > 0);
   assert(row[n - 1] == '\n');
-  assert(std::string(row).ends_with(",123,456,100,200,300,400,0,500,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,1,1,2,2,1,0,2,2,1,2,2,2,2,6,1,30,31,2,32,33,34,1,2,3,4,5,6,7,8,9,10,11,12,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,0,54,55,-1,2,80000,12000,99,20,1,0,0,1,30,30,1,20,5,1,50,5,0,0,6\n"));
+  assert(std::string(row).ends_with(",123,456,100,200,300,400,0,500,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,1,1,2,2,1,0,2,2,1,2,2,2,2,6,1,30,31,2,32,33,34,1,2,3,4,5,6,7,8,9,10,11,12,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,0,54,55,-1,2,80000,12000,99,20,1,0,0,1,30,30,1,20,5,1,50,5,0,0,6,56,1,0,57,58,1,59,60,61,2,62,63,64,65,66,67,68,0,0,0,0,0,0,0,0,0,0,0,0,81,0,0,0\n"));
   assert(CountCommas(hdr) == CountCommas(row));
 }
 

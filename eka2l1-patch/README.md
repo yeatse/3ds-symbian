@@ -66,6 +66,12 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 纹理保持原来的 wrap 模式。OoT3D 的光晕（月亮、Navi）用四分之一贴图加镜像重复拼成整圆，于是画成了方框。
 准备提交上游。
 
+## 0006-thread-context
+
+`RThread::Context`（Belle FP2 的 SVC `0x69`，v10 表的 `0x67`）。只在 `EKA2L1_THREAD_CONTEXT=1` 时返回目标线程的
+R0–R15 和 CPSR，供 runtime 的 `cpu_profile` 采样器在桌面上验证 PC 和调用栈解析。没开时和原来一样不实现，只记一次错误。
+桌面时间分布没有参考意义（GL 是模拟器 HLE），只用来验证工具链。
+
 ## 已有补丁
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
@@ -74,3 +80,4 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 | `0003-gdbstub-null-thread.patch` | `e23eb7180` | gdbstub 无线程时不崩；陷阱模式下只听本机、不改写低地址 |
 | `0004-kernel-condvar-mutex-handover.patch` | `e23eb7180` | 条件变量唤醒、互斥量交接的两处内核错误，见下 |
 | `0005-gles-mirrored-repeat.patch` | `e23eb7180` | GLES 接受 `GL_MIRRORED_REPEAT` |
+| `0006-thread-context.patch` | `1fc998a29` | `EKA2L1_THREAD_CONTEXT=1` 时实现 `RThread::Context` |

@@ -8,6 +8,9 @@
 #include <e32std.h>
 #include <f32file.h>
 
+#include "cpu_profile.h"
+#include "gpu/gpu.h"
+#include "gpu/dirty_pages.h"
 #include "hle/kernel.h"
 
 namespace oot3d::gpu {
@@ -15,11 +18,13 @@ namespace oot3d::gpu {
 bool gPerfEnabled = false;
 bool gPerfDetailed = false;
 bool gDrawTiming = false;
+bool gGroupStreams = false;
 int gPerfHudMode = 0;
 
 namespace {
 
 int gPerfLogMode = 0;
+int gGroupPolicy = 0;
 uint32_t gTimingWindow = 0;
 bool gHudFullyTimed = true;
 PerfFrameAccum gAccum;
@@ -183,6 +188,19 @@ void AddAccum(PerfFrameAccum& dst, const PerfFrameAccum& src) {
   dst.tex_evictions += src.tex_evictions;
   dst.tex_count = src.tex_count;
   dst.tex_vram_bytes = src.tex_vram_bytes;
+  dst.focus_lost_n += src.focus_lost_n;
+  dst.unfocused = src.unfocused;
+  dst.index_scan_bytes += src.index_scan_bytes;
+  dst.index_cmp_bytes += src.index_cmp_bytes;
+  dst.group_draws += src.group_draws;
+  dst.group_indices += src.group_indices;
+  dst.group_bytes += src.group_bytes;
+  if (src.peak.us > dst.peak.us) dst.peak = src.peak;
+  dst.long_l2_svcs += src.long_l2_svcs;
+  dst.long_l2_mixes += src.long_l2_mixes;
+  dst.long_l2_mix_us += src.long_l2_mix_us;
+  dst.uni.Add(src.uni);
+  dst.swap.Add(src.swap);
 }
 
 void FillGpuAndCpuFields(PerfWindowSummary& out, const PerfFrameAccum& a,
@@ -256,6 +274,20 @@ void FillGpuAndCpuFields(PerfWindowSummary& out, const PerfFrameAccum& a,
   out.tex_evictions = a.tex_evictions;
   out.tex_count = a.tex_count;
   out.tex_vram_bytes = a.tex_vram_bytes;
+  out.focus_lost_n = a.focus_lost_n;
+  out.unfocused = a.unfocused;
+  out.index_scan_bytes = a.index_scan_bytes;
+  out.index_cmp_bytes = a.index_cmp_bytes;
+  out.group_streams = gGroupStreams;
+  out.group_draws = a.group_draws;
+  out.group_indices = a.group_indices;
+  out.group_bytes = a.group_bytes;
+  out.peak = a.peak;
+  out.long_l2_svcs = a.long_l2_svcs;
+  out.long_l2_mixes = a.long_l2_mixes;
+  out.long_l2_mix_us = a.long_l2_mix_us;
+  out.uni = a.uni;
+  out.swap = a.swap;
   out.cmd_us = a.cmd_us;
   out.other_gsp_us = a.other_gsp_us;
   out.present_us = a.present_us;
@@ -287,15 +319,19 @@ void ResetCounters(PerfFrameAccum& a) {
   const uint32_t total_progs = a.total_programs;
   const uint32_t tex_cnt = a.tex_count;
   const uint32_t tex_vram = a.tex_vram_bytes;
+  const uint32_t unfocused = a.unfocused;
   a = {};
   a.total_programs = total_progs;
   a.tex_count = tex_cnt;
   a.tex_vram_bytes = tex_vram;
+  a.unfocused = unfocused;
 }
 
 }  // namespace
 
-void ConfigurePerf(int show_fps, int perf_log) {
+void ConfigurePerf(int show_fps, int perf_log, int group_streams) {
+  gGroupPolicy = group_streams;
+  gGroupStreams = GroupForWindow(gGroupPolicy, 0);
   gPerfHudMode = show_fps < 0 ? 0 : (show_fps > 2 ? 2 : show_fps);
   gPerfLogMode = perf_log > 0 ? perf_log : 0;
   gPerfEnabled = gPerfHudMode > 0 || gPerfLogMode > 0;
@@ -303,9 +339,19 @@ void ConfigurePerf(int show_fps, int perf_log) {
   gTimingWindow = 0;
   gHudFullyTimed = true;
   gDrawTiming = gPerfDetailed && DrawTimingForWindow(gPerfLogMode, 0);
+  gLongRecheck = LongRecheckForWindow(gPerfLogMode, 0);
 }
 
 int64_t PerfGpuCpuUs() { return CurrentGpuCpuUs(); }
+int64_t PerfStartUs() { return gStartUs; }
+
+int32_t PerfProbeCpuUs() { return ProbeCpuUs(); }
+
+BackgroundCounts PerfBackgroundCounts() {
+  return {gSvcs.load(std::memory_order_relaxed),
+          gDspMixes.load(std::memory_order_relaxed),
+          gDspMixUs.load(std::memory_order_relaxed)};
+}
 
 uint64_t PerfNowUs() {
   TTime now;
@@ -385,6 +431,7 @@ void PerfInitOnGpuThread() {
 }
 
 void PerfClose() {
+  profile::Stop();
   if (gPerfFileOpen) {
     gPerfFile.Flush();
     gPerfFile.Close();
@@ -443,6 +490,7 @@ void PerfOnFrameEnd(char* hud_line1, std::size_t n1, char* hud_line2,
   if (do_csv) {
     PerfWindowSummary s;
     s.draw_timing = gDrawTiming;
+    s.long_recheck = gLongRecheck;
     const auto relay = TakeRelayTiming();
     s.relay_n = relay.samples;
     s.relay_dispatch = relay.dispatch;
@@ -485,7 +533,7 @@ void PerfOnFrameEnd(char* hud_line1, std::size_t n1, char* hud_line2,
     if (gPerfFileOpen) {
       s.probe_cpu_us = ProbeCpuUs();
       const uint64_t start = PerfNowUs();
-      char row[1536];
+      char row[3072];
       const int len = FormatPerfCsvRow(s, row, sizeof(row));
       if (len > 0) {
         const TInt err = gPerfFile.Write(
@@ -495,7 +543,10 @@ void PerfOnFrameEnd(char* hud_line1, std::size_t n1, char* hud_line2,
         gAccum.csv_write_us += PerfNowUs() - start;
       }
     }
-    gDrawTiming = DrawTimingForWindow(gPerfLogMode, ++gTimingWindow);
+    ++gTimingWindow;
+    gGroupStreams = GroupForWindow(gGroupPolicy, gTimingWindow);
+    gDrawTiming = DrawTimingForWindow(gPerfLogMode, gTimingWindow);
+    gLongRecheck = LongRecheckForWindow(gPerfLogMode, gTimingWindow);
     gCsvFrames = 0;
     ResetCounters(gCsvAccum);
     gCsvWindowUs = now_us;

@@ -93,6 +93,7 @@ void Present(const ScreenSource& top, const ScreenSource& bottom, uint32_t vblan
 uint8_t* GuestPointer(uint32_t addr, uint32_t size);
 
 // Host pointer for a PICA physical address. Fatal outside GPU memory.
+uint8_t* RawPhysicalPointer(uint32_t addr, uint32_t size);
 uint8_t* PhysicalPointer(uint32_t paddr, uint32_t size);
 
 uint32_t BytesPerPixel(uint32_t format);
@@ -108,5 +109,22 @@ void TextureCopy(const uint32_t* command);
 
 // Walks a PICA command list. Runs on the GPU thread.
 void RunCommandList(uint32_t addr, uint32_t size);
+
+// Logs command list and jump target statistics (diagnostic).
+// 1 logs command list statistics; 2 also poisons consumed lists to see which
+// bytes the game rewrites before the next submission (diagnostic only).
+void EnableCmdStats(int mode);
+bool CmdStatsEnabled();
+bool PoisonLists();
+// cmd_stats=4: log program switches per frame and how many sorting would save.
+bool ProgramStats();
+
+// Draws parsed so far, across all lists.
+uint32_t ParsedDraws();
+uint32_t UntaggedDraws();
+
+// Writes the first list with at least `draws` draws and guest memory under
+// E:\oot3d\dump (diagnostic; local, never shared).
+void EnableListDump(uint32_t draws, uint32_t after);
 
 }  // namespace oot3d::gpu

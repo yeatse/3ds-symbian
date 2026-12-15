@@ -136,6 +136,7 @@ struct PicaState {
   std::uint32_t static_uniform_generation;  // bumped outside c20..c49
   std::uint32_t bone_generation;            // bumped inside c20..c49
   std::uint32_t fog_generation;      // bumped on fog LUT changes
+  std::uint32_t engine_object;       // engine shape tagging this draw, or 0
 };
 
 const PicaState& State();

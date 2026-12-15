@@ -13,6 +13,76 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
   return mode != 1 || phase == 0 || phase == 3;
 }
 
+// Orthogonal to DrawTimingForWindow (10011001): 01101001 over 8 CSV windows.
+constexpr bool LongRecheckForWindow(int mode, std::uint32_t window) {
+  constexpr unsigned kPattern = 0b10010110u;
+  return mode == 1 && ((kPattern >> (window & 7u)) & 1u) != 0;
+}
+
+constexpr bool GroupForWindow(int policy, std::uint32_t window) {
+  const auto phase = window & 3u;
+  return policy == 1 || (policy == 2 && (phase == 1 || phase == 2));
+}
+
+// Same-run A/B switches (policy 2): 00110011 over 8 CSV windows, balanced
+// against both patterns above.
+constexpr bool AbForWindow(int policy, std::uint32_t window) {
+  constexpr unsigned kPattern = 0b00110011u;
+  return policy == 1 || (policy == 2 && ((kPattern >> (window & 7u)) & 1u) != 0);
+}
+
+// Detailed timing of the uniform phase (perf_log draw timing only): thread
+// CPU against wall time, draws that switched program, and time inside each
+// kind of glUniform call.
+struct UniformSplit {
+  std::uint64_t cpu_us = 0, switch_n = 0, switch_us = 0, switch_cpu_us = 0;
+  std::uint64_t c_calls = 0, c_rows = 0, c_us = 0;
+  std::uint64_t bone_calls = 0, bone_rows = 0, bone_us = 0;
+  std::uint64_t misc_calls = 0, misc_us = 0;
+  std::uint64_t draw_cpu_us = 0, draw_switch_us = 0;
+  void Add(const UniformSplit& o) {
+    cpu_us += o.cpu_us;
+    switch_n += o.switch_n;
+    switch_us += o.switch_us;
+    switch_cpu_us += o.switch_cpu_us;
+    c_calls += o.c_calls;
+    c_rows += o.c_rows;
+    c_us += o.c_us;
+    bone_calls += o.bone_calls;
+    bone_rows += o.bone_rows;
+    bone_us += o.bone_us;
+    misc_calls += o.misc_calls;
+    misc_us += o.misc_us;
+    draw_cpu_us += o.draw_cpu_us;
+    draw_switch_us += o.draw_switch_us;
+  }
+};
+
+// How each deferred eglSwapBuffers was issued.
+struct SwapSplit {
+  std::uint64_t idle = 0;      // swapped after the queue stayed empty
+  std::uint64_t forced = 0;    // swapped because the next present arrived first
+  std::uint64_t early = 0;     // idle swaps issued before the fifth list
+  void Add(const SwapSplit& o) {
+    idle += o.idle;
+    forced += o.forced;
+    early += o.early;
+  }
+};
+
+struct DrawPeak {
+  enum Stage { Program = 1, Uniforms, Texture, State, Attributes, Draw };
+  std::uint32_t stage = 0, draw = 0, program = 0, us = 0;
+
+  std::uint64_t Record(Stage part, std::uint32_t ordinal, std::uint32_t shader,
+                       std::uint64_t start, std::uint64_t end) {
+    const auto dt = end >= start ? end - start : 0;
+    if (dt > us && dt <= 0xffffffffu)
+      *this = {part, ordinal, shader, static_cast<std::uint32_t>(dt)};
+    return dt;
+  }
+};
+
 struct ListTiming {
   std::uint32_t samples = 0;
   std::uint64_t submit_us = 0, queue_us = 0, run_us = 0;
@@ -186,6 +256,15 @@ struct PerfWindowSummary {
   std::int32_t guest_cpu_pct = -1;
   std::int32_t dsp_cpu_pct = -1;
   std::int32_t total_cpu_pct = -1;
+  std::uint32_t focus_lost_n = 0, unfocused = 0;
+  bool long_recheck = false;
+  std::uint32_t index_scan_bytes = 0, index_cmp_bytes = 0;
+  bool group_streams = false;
+  std::uint32_t group_draws = 0, group_indices = 0, group_bytes = 0;
+  DrawPeak peak;
+  std::uint32_t long_l2_svcs = 0, long_l2_mixes = 0, long_l2_mix_us = 0;
+  UniformSplit uni;
+  SwapSplit swap;
 };
 
 inline void FormatHudLines(const PerfWindowSummary& s, int mode, char* line1,
@@ -277,7 +356,15 @@ inline const char* PerfCsvHeader() {
          "long_l2_n,long_l2_wall_us,long_l2_cpu_us,"
          "prefix_rows,range_queries,relay_n,relay_dispatch_us,relay_relock_us,"
          "gap3_first_n,gap3_prepare_us,gap3_queued_us,gap3_before_swap_end,gap3_overlap_us,gap3_callback_us,"
-         "other_first_n,other_prepare_us,other_queued_us,other_before_swap_end,other_overlap_us,other_callback_us";
+         "other_first_n,other_prepare_us,other_queued_us,other_before_swap_end,other_overlap_us,other_callback_us,"
+         "focus_lost_n,unfocused,long_recheck,index_scan_bytes,index_cmp_bytes,"
+         "group_streams,group_draws,group_indices,group_bytes,"
+         "draw_peak_stage,draw_peak_at,draw_peak_program,draw_peak_us,"
+         "long_l2_svcs,long_l2_mixes,long_l2_mix_us,"
+         "uni_cpu_us,uni_switch_n,uni_switch_us,uni_switch_cpu_us,"
+         "uni_c_calls,uni_c_rows,uni_c_us,uni_bone_calls,uni_bone_rows,uni_bone_us,"
+         "uni_misc_calls,uni_misc_us,draw_cpu_us,draw_switch_us,"
+         "idle_swaps,forced_swaps,early_swaps";
 }
 
 inline int FormatPerfCsvRow(const PerfWindowSummary& s, char* out,
@@ -294,7 +381,8 @@ inline int FormatPerfCsvRow(const PerfWindowSummary& s, char* out,
       "%u,%llu,%llu,%u,%llu,%llu,%u,"
       "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
       "%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%u,%u,%llu,%llu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%llu,%llu,%u,%u,%u,%llu,%llu,"
-      "%u,%llu,%llu,%u,%llu,%llu,%u,%llu,%llu,%u,%llu,%llu\n",
+      "%u,%llu,%llu,%u,%llu,%llu,%u,%llu,%llu,%u,%llu,%llu,%u,%u,%u,%u,%u,"
+      "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
       s.uptime_ms, s.sec_ms, s.frames, fps_tenths / 10, fps_tenths % 10,
       s.cmd_lists, s.cmd_bytes, s.draws, s.skipped_bottom, s.gs_draws, s.verts,
       s.vbuf_bytes, s.skin_draws, s.skin_verts, s.fog_draws, s.blend_draws,
@@ -399,11 +487,26 @@ inline int FormatPerfCsvRow(const PerfWindowSummary& s, char* out,
       s.other5.first_n, static_cast<unsigned long long>(s.other5.prepare),
       static_cast<unsigned long long>(s.other5.queued), s.other5.queued_in_swap,
       static_cast<unsigned long long>(s.other5.swap_overlap),
-      static_cast<unsigned long long>(s.other5.callback));
+      static_cast<unsigned long long>(s.other5.callback), s.focus_lost_n,
+      s.unfocused, s.long_recheck ? 1u : 0u, s.index_scan_bytes,
+      s.index_cmp_bytes, s.group_streams ? 1u : 0u, s.group_draws, s.group_indices,
+      s.group_bytes, s.peak.stage, s.peak.draw, s.peak.program, s.peak.us,
+      s.long_l2_svcs, s.long_l2_mixes, s.long_l2_mix_us);
   if (n < 0) {
     return 0;
   }
-  return static_cast<std::size_t>(n) < cap ? n : static_cast<int>(cap) - 1;
+  if (static_cast<std::size_t>(n) >= cap) return static_cast<int>(cap) - 1;
+  const auto& u = s.uni;
+  using ull = unsigned long long;
+  const int m = std::snprintf(
+      out + n, cap - n, ",%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+      ull(u.cpu_us), ull(u.switch_n), ull(u.switch_us), ull(u.switch_cpu_us), ull(u.c_calls),
+      ull(u.c_rows), ull(u.c_us), ull(u.bone_calls), ull(u.bone_rows), ull(u.bone_us),
+      ull(u.misc_calls), ull(u.misc_us), ull(u.draw_cpu_us), ull(u.draw_switch_us),
+      ull(s.swap.idle), ull(s.swap.forced), ull(s.swap.early));
+  if (m < 0) return 0;
+  const int total = n + m;
+  return static_cast<std::size_t>(total) < cap ? total : static_cast<int>(cap) - 1;
 }
 
 }  // namespace oot3d::gpu
