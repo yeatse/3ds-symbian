@@ -1,4 +1,4 @@
-// svcControlMemory (SPEC 2.1): the application heap and the linear heap are
+// svcControlMemory: the application heap and the linear heap are
 // each one growable chunk, so successive allocations stay contiguous the way
 // the guest's allocators expect. The guest gets real host addresses.
 

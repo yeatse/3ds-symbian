@@ -27,7 +27,7 @@ inline uint32_t OrigToHost(uint32_t addr) { return addr + gImage.delta; }
 
 inline uint32_t HostToOrig(uint32_t addr) { return addr - gImage.delta; }
 
-// Bring-up rule (SPEC section 0): print the full context, then stop the
+// No silent fallbacks: print the full context, then stop the
 // whole process. Never returns.
 [[noreturn]] void Fatal(const char* what, uint32_t detail);
 

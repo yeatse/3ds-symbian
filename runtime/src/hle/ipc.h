@@ -32,7 +32,7 @@ class Service {
   virtual void Handle(uint32_t* cmd) = 0;
 
  protected:
-  // Bring-up rule: an unknown command stops the process with the request.
+  // An unknown command stops the process with the request.
   [[noreturn]] void Unknown(const uint32_t* cmd);
 
  private:

@@ -1,6 +1,6 @@
 """M1 analyzer: a hand-assembled image with one case per rule, plus the gate.
 
-The gate (SPEC section 4, M1) applies every patch and checks with Capstone
+The gate applies every patch and checks with Capstone
 that each patched word is an equal-length ARM B/BL that keeps the original
 condition and lands in the trampoline area. Per-site TLS stubs must compute
 Rd from SP and branch back to the instruction after the site.

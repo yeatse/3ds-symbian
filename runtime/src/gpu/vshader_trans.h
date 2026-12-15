@@ -1,4 +1,4 @@
-// PICA200 vertex shader bytecode to GLSL ES 1.00 (SPEC 2.4). Bool and
+// PICA200 vertex shader bytecode to GLSL ES 1.00. Bool and
 // integer uniforms are folded into the generated source, so every loop has a
 // constant trip count and every uniform branch is resolved.
 #pragma once

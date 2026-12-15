@@ -1,4 +1,4 @@
-// dsp::DSP (SPEC M2 task 3, M4 task 1): the audio pipe handshake and an
+// dsp::DSP: the audio pipe handshake and an
 // audio-frame thread that mixes the shared memory regions and plays the
 // result. Protocol and DSP RAM layout follow Citra/Azahar's HLE DSP.
 
@@ -89,7 +89,7 @@ class Dsp : public Service {
       Fatal("DSP mixer lock", 0);
     }
     // Half-rate mixing: on the 808 nobody heard the top octave go, and it
-    // saves about a sixth of the mixing time (D112).
+    // saves about a sixth of the mixing time.
     core_.SetLite(true);
     semaphore_event_ = new KEvent(KEvent::kOneShot);
     semaphore_event_->AddRef();

@@ -1,11 +1,14 @@
 #!/bin/sh
-# Builds and runs the M0 selftest in the shared EKA2L1, then checks its log.
+# Builds and runs the platform selftest in the EKA2L1 that `symbian app run` is
+# attached to (the iOS simulator build, see docs/development.md), then checks its
+# log.
 # Usage: scripts/selftest.sh [--expect-trap]
 #   --expect-trap  the frontend runs with OOT3D_TRAP_ENABLE=1, so the stale read
 #                  and the TPIDRURO read must be reported.
 set -eu
-root=$(cd "$(dirname "$0")/.." && pwd)
-. "$root/scripts/platform.sh"
+: "${EKA2L1_CONTROL:=http://127.0.0.1:8765}"
+. "$(dirname "$0")/env.sh"
+root=$OOT3D_ROOT
 control=$EKA2L1_CONTROL
 expect_trap=0
 case "${1:-}" in

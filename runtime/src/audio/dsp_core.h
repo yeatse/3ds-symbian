@@ -1,5 +1,5 @@
 // The audio work of the 3DS DSP firmware, run once per audio frame on the
-// shared memory regions the application writes (dsp::DSP, SPEC M4 task 1).
+// shared memory regions the application writes (dsp::DSP).
 // Region layout and semantics follow the HLE DSP of Citra/Azahar; no Symbian
 // dependency, so tests build it on the host.
 #pragma once

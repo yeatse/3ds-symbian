@@ -1,5 +1,5 @@
 // Writes generated GLSL to E:\oot3d\shaders\ for tools/validate_shaders.py
-// (SPEC M3 gate), when config.ini sets dump_shaders=1.
+// when config.ini sets dump_shaders=1.
 #pragma once
 
 #include <cstdint>

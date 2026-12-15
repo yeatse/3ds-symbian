@@ -33,7 +33,7 @@ bool Inside(uint32_t base, uint32_t region_size, uint32_t addr, uint32_t size) {
 
 // The game converts addresses with the 3DS offsets (linear 0x14000000 ->
 // 0x20000000, VRAM 0x1F000000 -> 0x18000000) applied to host addresses
-// (decisions D13), so these are the offsets back.
+// (docs/bring-up.md), so these are the offsets back.
 constexpr uint32_t kLinearToPhys = 0x0C000000;
 constexpr uint32_t kVramToPhys = 0x07000000;
 

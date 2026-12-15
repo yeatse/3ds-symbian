@@ -1,4 +1,4 @@
-// Binary contract shared with tools/patch_format.py (SPEC.md section 2.2).
+// Binary contract shared with tools/patch_format.py.
 // Little-endian, packed. Bump the version on any layout change.
 #pragma once
 

@@ -1,5 +1,4 @@
-// M0 selftest: checks the emulator facilities Route B relies on (see SPEC M0 and
-// docs/status.md). Every result goes to RDebug as "SELFTEST <name> PASS|FAIL ...";
+// Platform selftest: checks the emulator facilities Route B relies on. Every result goes to RDebug as "SELFTEST <name> PASS|FAIL ...";
 // the process exit code is the number of failed checks.
 
 #include <e32debug.h>

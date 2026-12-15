@@ -1,4 +1,4 @@
-// srv: and the small system services (SPEC M2 task 3).
+// srv: and the small system services.
 
 #include <e32debug.h>
 

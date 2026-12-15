@@ -1,4 +1,4 @@
-// 256KB-aligned stack slots (SPEC section 2.3 B). A guest thread runs with
+// 256KB-aligned stack slots holding each thread's TLS. A guest thread runs with
 // SP inside its slot; the TLS stubs clear the low 18 bits of SP to find the
 // slot base, which holds the 3DS TLS block (IPC command buffer at +0x80).
 #pragma once

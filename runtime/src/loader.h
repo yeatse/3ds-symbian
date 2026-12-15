@@ -1,5 +1,5 @@
 // Loads code.bin into one local code chunk, applies oot3d.reloc and
-// oot3d.patch, and builds the trampoline area behind the image (SPEC 2.1).
+// oot3d.patch, and builds the trampoline area behind the image.
 #pragma once
 
 #include <e32std.h>

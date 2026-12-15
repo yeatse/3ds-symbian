@@ -616,7 +616,7 @@ TInt GpuThread(TAny*) {
   char hud_line1[64]{};
   char hud_line2[64]{};
   // Compose at the present request and swap once idle, so the next frame's
-  // lists need not queue behind a blocking eglSwapBuffers (D107).
+  // lists need not queue behind a blocking eglSwapBuffers.
   bool swap_pending = false;
   auto swap = [&] {
     const bool timed = PerfDetailed();

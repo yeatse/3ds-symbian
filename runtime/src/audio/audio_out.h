@@ -1,6 +1,6 @@
-// Plays the DSP final mix through CMMFDevSound on its own thread (SPEC M4
-// task 1). Audio is optional: when DevSound fails the reason is logged once
-// and frames are dropped.
+// Plays the DSP final mix through CMMFDevSound on its own thread.
+// Audio is optional: when DevSound fails the reason is logged once and frames
+// are dropped.
 #pragma once
 
 #include <cstddef>

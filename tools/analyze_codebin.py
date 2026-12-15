@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static analyzer: code.bin + exheader.bin -> oot3d.reloc / oot3d.patch.
 
-Milestone M1 (SPEC.md section 4). Exits non-zero when any SVC or MRC site
+Rules: docs/bring-up.md. Exits non-zero when any SVC or MRC site
 could not be given a patch; the report lists those sites.
 
 Usage:

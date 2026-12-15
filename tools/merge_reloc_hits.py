@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Collects MISSED_RELOC trap hits from an EKA2L1 log (milestones M2-M4).
+"""Collects MISSED_RELOC trap hits from an EKA2L1 log.
 
 Parsing works today and prints unique hits grouped by original PC. Turning
 a hit into a relocation entry is not automatic: the trap reports the stale
 address that was dereferenced, not the image word that held it. Locating
-that word needs the analyzer's data-flow view of the faulting instruction
-(see docs/risks.md R5), so the merge stage is still unimplemented.
+that word needs the analyzer's data-flow view of the faulting instruction,
+so the merge stage is still unimplemented.
 
 Usage:
     merge_reloc_hits.py EKA2L1.log [--reloc oot3d.reloc]

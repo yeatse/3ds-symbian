@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validates GLSL ES 1.00 shaders against the BCM2763 rules in SPEC 2.4.
+"""Validates GLSL ES 1.00 shaders against the BCM2763 rules.
 
 Each file must be *.vert or *.frag. A shader fails when glslangValidator
 rejects it as `#version 100` ES, or when it uses a construct the target

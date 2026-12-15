@@ -40,7 +40,7 @@ struct AttribBinding {
 };
 
 // EqualRange prefetch: distance in bytes, and how much of the start of both
-// ranges to request up front (D105).
+// ranges to request up front.
 inline constexpr std::uint32_t kComparePrefetch = 320;
 inline constexpr std::uint32_t kCompareWarm = 160;
 
