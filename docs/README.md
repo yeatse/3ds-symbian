@@ -1,16 +1,21 @@
 # 文档索引
 
-| 日期 | 文档 |
+| 主题 | 文档 |
 | --- | --- |
-| 2026-12-14 | [Nokia 808 引擎级渲染 HLE 与 GLES 直发方案](./engine-hle.md) |
-| 2026-12-14 | [Nokia 808 性能优化与真机数据](./performance-808.md) |
-| 2026-12-13 | [Nokia 808 BCM2763 驱动实测](./bcm2763.md) |
-| 2026-12-11 | [决策记录](./decisions.md) |
-| 2026-12-11 | [进度](./status.md) |
-| 2026-12-11 | [风险与待验证假设](./risks.md) |
-| 2026-12-11 | [开发环境](./environment.md) |
-| 2026-12-11 | [目标版本事实：CTR-P-AQEW](./title-aqew.md) |
-| 2026-12-11 | [迁移到新服务器](./migration.md) |
-| 2026-12-11 | [参考：CTR2Belle 可行性方案](./reference/CTR2Belle-feasibility.md) |
-| 2026-12-12 | [交接：开发迁到 Mac](./handoff-mac.md) |
-| 2026-12-12 | [Nokia 808 试用包部署和验收](../DEPLOY.md) |
+| 开发主线：现状、下一步、里程碑、环境、工具、配置项、打包 | [development.md](development.md) |
+| Bring-up 专题：重定位与补丁、HLE、渲染、音频、存档、真机启动 | [bring-up.md](bring-up.md) |
+| 性能优化专题：真机数据、成本模型、已采用和已否决的优化 | [performance.md](performance.md) |
+| 参考：目标版本的二进制事实 | [reference/title-aqew.md](reference/title-aqew.md) |
+| 参考：808 的 BCM2763 GPU 驱动实测 | [reference/bcm2763.md](reference/bcm2763.md) |
+| 参考：立项时的原始规格（历史文件） | [reference/SPEC.md](reference/SPEC.md) |
+| 参考：CTR2Belle 可行性方案（历史文件） | [reference/CTR2Belle-feasibility.md](reference/CTR2Belle-feasibility.md) |
+| 安装和使用试用包 | [../DEPLOY.md](../DEPLOY.md) |
+
+2026-12-15 之前的逐条决策（D1–D112）、逐日进度和逐版实验记录已归纳进上面的文档。需要原文时从 git 取：
+
+```sh
+git show 0d9fbc6:docs/decisions.md      # D 编号
+git show 0d9fbc6:docs/status.md         # 逐日证据和哈希
+git show 0d9fbc6:docs/performance-808.md
+git show 0d9fbc6:docs/engine-hle.md
+```

@@ -1,0 +1,115 @@
+# 开发主线
+
+## 现状（2026-12-15）
+
+- 游戏在 808 上可以从标题一路玩下去：图像、触控、声音、存档都正常，声音质量用户已认可。
+- 帧率（0.4.66 真机）：树屋约 30，户外木平台约 28.7，科奇里村口 26.8–29.0 FPS。逐绘制计时打开时村口约低 4 FPS。
+- 0.4.67 把半速混音设为默认。0.4.68 是代码和文档精简，运行逻辑按 0.4.67 的默认配置保留，待真机确认。
+
+## 下一步
+
+1. 复杂场景稳定 30 FPS。村口差的是单核 CPU 总量：渲染线程每帧 13–15 ms，游戏主线程约 7 ms。候选方向见
+   [performance.md](performance.md#剩余方向)。
+2. 发布收尾：缓存策略、崩溃信息、正式打包流程，尚未开始。
+
+## 里程碑
+
+| 阶段 | 内容 | 状态 |
+| --- | --- | --- |
+| M0 | 工具链、EKA2L1 重定位陷阱、平台自检 | 完成 |
+| M1 | 离线分析器：406 个补丁，34,442 项重定位 | 完成 |
+| M2 | 加载器和最小 HLE，稳定提交帧 | 完成 |
+| M3 | PICA200 → GLES2、触控、按键 | 完成。可变输入和细分几何着色器未实现，遇到会中止 |
+| M4 | 音频、私有存档、三基址回归、808 试玩 | 完成 |
+| 性能 | 808 复杂场景 30 FPS | 进行中 |
+| M5 | 发布收尾 | 未开始 |
+
+## 环境
+
+全部在 Mac（arm64）上。`source scripts/env.sh` 设好路径，每项都可以用环境变量覆盖。
+
+| 项 | 位置 |
+| --- | --- |
+| 游戏文件 | `~/Developer/oot3d-local/game/{code.bin,exheader.bin,romfs/,romfs.bin,title.json}` |
+| 分析器输出 | `~/Developer/oot3d-local/generated/` |
+| 真机日志、各版本归档 | `~/Developer/oot3d-local/m4-phone-1212/full04NN/`（下文称 `$PHONE`） |
+| Python 环境 | `~/.venvs/oot3d`（`scripts/setup.sh` 创建） |
+| Symbian SDK / CLI | `~/symbian-sdk`、`~/.venvs/symbian`（symbian-platform 0.3.3，clang/lld，直接产出 E32 和 SIS） |
+| EKA2L1 源码和构建 | `~/Developer/Repo/EKA2L1`，构建在 `build/host` |
+| 桌面模拟器数据 | `$EKA2L1_HOME`（`m4-phone-1212/desktop`），RM-807 固件，日志和 E 盘在其 `Library/Application Support/EKA2L1/` 下 |
+
+浮点用 `SYMBIAN_TARGET_FPU=vfpv2`（softfp ABI），不要直接传 `-mfpu=vfp`。全部 C++ 用 `-O2`，热点文件加 `-marm`；
+`main_symbian.cpp` 和 `gles2_backend.cpp` 要保持 Thumb，SDK 的图形 ABI 依赖它。
+
+换一台机器时：装好 SDK 和 CLI，复制 `oot3d-local`（只能放在约定的两处位置），跑 `scripts/setup.sh`。
+
+## 日常流程
+
+```sh
+source scripts/env.sh
+pytest tests                                       # 工具、PICA、混音核心（含 ARMv6 黄金哈希）
+(cd runtime && symbian app build --project .)      # 只构建
+scripts/stage_drive.sh                             # 首次：把游戏数据放进模拟器 E 盘
+scripts/emu.sh host                                # 启动桌面 EKA2L1（已在跑则跳过）
+scripts/emu.sh smoke NAME                          # 安装、进存档 1 的树屋、截图、查错、核对存档
+scripts/emu.sh                                     # 列出其余子命令：key、touch、shot、log、check…
+tools/analyze_codebin.py --game local_assets/game --output local_assets/generated
+tools/validate_shaders.py local_assets/shaders     # 严格校验导出的 GLSL ES 1.00
+scripts/phone_build.sh OUT_DIR                     # 808 安装包，见“打包”
+scripts/selftest.sh                                # 平台自检，用 symbian app run 连 iOS 模拟器版 EKA2L1（8765 端口）
+```
+
+要点：
+
+- 桌面验证的是正确性：看截图、计数和错误行。桌面的帧率和线程耗时不能代表 808，GL 是模拟器 HLE。
+- 桌面按键：`5`/Enter 为 A，`1` B，`2` X，`3` Y，`4` L，`6` R，`0`/右软键 Start，`*`/`#` Select，方向键为摇杆，左软键切下屏。
+- 从树屋走到户外平台：醒来后先按 `down` 离开床尾木桩，再按 `right` 走过工作台，对准双草叉和干草堆之间的亮门按 `up`，
+  用 `5` 推进萨莉亚的对话。平台上每帧约 76–84 次绘制、3.1 万顶点。
+- `emu.sh smoke` 会先备份存档到 `oot3d-local/runs/`，结束时比对。长期备份在 `$PHONE/desktop/save-backup-1214`。
+
+## 重定位回归
+
+改动分析器或加载器后，用三个基址验证没有漏修的指针：`dummy_pad_mb` 取 0、4、12 各跑一遍，每次重启模拟器，
+CPU 后端用 dyncom（只有它的陷阱 PC 精确），并带上 `OOT3D_TRAP_ENABLE=1`，EKA2L1 需打上补丁 0001。
+`tools/check_m4_logs.py LOG0 LOG4 LOG12` 检查三份日志，`tools/merge_reloc_hits.py LOG` 汇总 `MISSED_RELOC`。
+陷阱只给出旧地址和出错指令，不给出存放它的字，需要自己从指令往回找。补丁说明见
+[eka2l1-patch/README.md](../eka2l1-patch/README.md)。
+
+## 配置项
+
+依次读 `E:\oot3d\config.ini`、`E:\Private\E56EBA06\config.ini` 和 C 盘的同名私有文件，后读的覆盖先读的。
+每行 `key=value`，默认全部为 0。
+
+| 键 | 作用 |
+| --- | --- |
+| `show_fps` | 1 显示帧率和帧时间，2 再加一行分项 |
+| `perf_log` | 写 `E:\oot3d\perf.csv`。1 按窗口 1001 交替逐绘制计时，2 始终计时 |
+| `cpu_profile` | 从第 N 秒起以 1 ms 采样各线程的 PC，写 `profile.bin` |
+| `dummy_pad_mb` | 镜像前垫 N MB，用于重定位回归 |
+| `trace_svc` | 打印前 N 个 SVC |
+| `dump_shaders` | 导出生成的 GLSL 到 `E:\oot3d\shaders` |
+| `dump_audio` | 录 N 秒混音结果到 `E:\oot3d\audio.raw`，会改变音频时序 |
+
+`perf.csv` 每行约一秒，列由 `runtime/src/gpu/perf_format.h` 里的一张表生成。`*_us` 是墙钟时间，含调度和等待；
+`tex_us` 包含 `lut_us` 和 `hash_us`。`draw_timing=0` 的行里 `prog_us` 到 `draw_us` 没有测量，不能计入均值。
+`vb_gap3` 是跨了三个 VBlank 的帧数。`probe_cpu_us` 是一段固定运算的 CPU 时间，变大说明 CPU 变慢。
+0.4.67 及以前的 CSV 是 199 列的旧格式，分析脚本和各自版本一起归档在 `$PHONE/full04NN/`。
+
+## 剖析
+
+```sh
+tools/cpu_profile.py profile.bin --elf oot3d.elf --from 40 --to 60
+tests/dsp_arm_run.py     # 混音核心编成 ARMv6 在 Unicorn 上跑，count() 给出每帧指令数
+```
+
+剖析必须用同一次构建的 ELF，所以每个交付版本都要归档 `oot3d.elf`。线程阻塞时，采样会落在内核调用桩上，
+不要当作 CPU 热点。桌面上需要 EKA2L1 补丁 0006 并设 `EKA2L1_THREAD_CONTEXT=1`。
+
+## 打包
+
+1. 递增 `runtime/symbian.toml` 的版本号。
+2. `scripts/phone_build.sh "$PHONE/full04NN"`：构建，把 E32 堆上限改成 128 MiB，签名，加上三个设备兼容目标并复核。
+   签名身份 `oot3d-phone` 只在本机。
+3. 归档同次构建的 `runtime/.symbian/build/oot3d.elf`，把 SISX 复制到 `~/Downloads/OoT3D-0.4.NN/`。
+
+用户在真机上覆盖安装即可，数据文件不变时不用重传。取日志前要从任务管理器正常退出游戏：挂机键只是退后台，CSV 可能没刷完。

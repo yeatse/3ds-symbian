@@ -3,21 +3,22 @@
 Route B 移植：把《塞尔达传说：时之笛 3D》（3DS）的 ARMv6K 代码按原位重定位、等长打补丁，
 配合 Symbian HLE 运行时，在 Nokia 808 PureView（Symbian Belle FP2）上原生运行。
 
-- 规格：[SPEC.md](./SPEC.md)
-- Agent 指南：[AGENTS.md](./AGENTS.md)
-- 文档：[docs/](./docs/README.md)
-- [Nokia 808 真机试用包与验收步骤](./DEPLOY.md)
+游戏已能在 808 上连续游玩，当前在优化复杂场景的帧率。
 
-仓库里不包含任何游戏数据。游戏文件放在 Mac 的 `~/Developer/oot3d-local` 或服务器的 `/root/oot3d-local`，需要用户自己提供合法取得、
-已解密的 CIA，再用 `tools/extract_cia.py` 解包。
+- [文档索引](./docs/README.md)，现状和开发流程见[开发主线](./docs/development.md)
+- [在 808 上安装](./DEPLOY.md)
+- [Agent 指南](./AGENTS.md)
+
+仓库里不包含任何游戏数据。需要自己提供合法取得、已解密的 CIA，用 `tools/extract_cia.py` 解包到 `~/Developer/oot3d-local`。
 
 ```text
-tools/          离线工具：解包、分析、补丁格式、着色器校验、陷阱日志汇总
 runtime/        Symbian 运行时（symbian-platform SDK 项目）
+tools/          解包、静态分析、着色器校验、剖析和打包工具
+tests/          工具、PICA 翻译和混音核心的测试
+scripts/        环境、模拟器驱动和 808 打包
+selftest/       平台自检程序
 eka2l1-patch/   EKA2L1 诊断补丁
-scripts/        环境与模拟器脚本
-tests/          工具单元测试
-docs/           决策、进度、风险、环境与版本事实
+docs/           开发主线、bring-up、性能和参考资料
 ```
 
 ## 触屏操作

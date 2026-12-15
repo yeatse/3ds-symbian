@@ -1,7 +1,6 @@
 # 目标版本事实：CTR-P-AQEW
 
-由 `tools/extract_cia.py` 从 `/root/oot3d-local/input/b-zeldaoot3dc.cia` 导出
-（2026-12-11），完整结果在 `local_assets/game/title.json`。
+由 `tools/extract_cia.py` 从 `oot3d-local/input/b-zeldaoot3dc.cia` 导出（2026-12-11），完整结果在 `local_assets/game/title.json`。
 
 ## 身份
 
@@ -50,7 +49,7 @@ SVC 编号分布（编号 < 0x80，次数）：0x32×112、0x23×62、0x28×33�
 
 ## M1 分析器结果（2026-12-11）
 
-递归下降反汇编，详见 `docs/status.md` 的 M1 日志。
+递归下降反汇编，规则见 [bring-up.md](../bring-up.md#重定位与补丁)。
 
 | 项 | 值 |
 | --- | --- |
@@ -61,7 +60,7 @@ SVC 编号分布（编号 < 0x80，次数）：0x32×112、0x23×62、0x28×33�
 | SVC 站点 | 264（5 处带条件） |
 | MRC TPIDRURO 站点 | 127（1 处带条件），Rd：r4×111、r0×11、r1×3、r2×1、r5×1 |
 | 补丁 | 406：`SVC_INLINE_BL` 248、`SVC_WRAPPER_B` 16、`TLS_INLINE_BL` 123、`TLS_SITE_B` 4、`REGION_BASE_SITE` 4（`0x00100250` 堆、`0x00101D1C` AUX、`0x00101D30` MAP、`0x00276F18` VRAM）、`REGION_IMM_SITE` 11 |
-| 重定位 | 34,294：`IMG_DELTA` 34,280、`SHARED_CONFIG` 2、`SHARED_PAGE` 7、`REGION_BASE` 5（VRAM）（M2 结束时的数字，M1 时为 34,660） |
+| 重定位 | 现为 34,442（补上跳转表后）。M2 结束时 34,294：`IMG_DELTA` 34,280、`SHARED_CONFIG` 2、`SHARED_PAGE` 7、`REGION_BASE` 5（VRAM） |
 
 SVC 编号分布：0x32×112、0x23×66、0x28×33、0x0A×15、0x18×9、0x19×7、0x03×3、0x1F×2、0x20×2，
 以下各 1 次：0x01、0x08、0x09、0x14、0x17、0x1E、0x21、0x22、0x25、0x27、0x2D、0x35、0x38、0x3A、0x3C。

@@ -1,6 +1,6 @@
 # 参考：CTR2Belle 3DS 游戏静态重编译技术方案
 
-> 由用户提供的 `CTR2Belle-feasibility.docx` 自动转成纯文本，表格结构已丢失，原件在同一目录。
+> 由用户提供的 `CTR2Belle-feasibility.docx` 自动转成纯文本，表格结构已丢失。历史资料，现状以 [development.md](../development.md) 为准。
 
 ```text
 

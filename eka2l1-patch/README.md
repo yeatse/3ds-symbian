@@ -1,20 +1,17 @@
 # EKA2L1 诊断补丁
 
-只用于本项目的诊断补丁，应用到 `/root/EKA2L1`。不往 EKA2L1 上游提交（D3）。
+只用于本项目的补丁，应用到 `~/Developer/Repo/EKA2L1` 的工作树。
 
 ## 规则
 
-- 每个补丁一个文件，按 `NNNN-topic.patch` 编号，用
-  `git -C /root/EKA2L1 diff > eka2l1-patch/NNNN-topic.patch` 导出。
-  在本文件末尾的表格里记录它基于的 EKA2L1 提交。
-- 全部行为由环境变量开启，默认关闭。关闭时不能改变模拟器的任何行为或性能特征，
-  也不能输出额外日志。
-- `/root/EKA2L1` 更新到新提交后，用 `git apply --3way` 重新应用补丁，重编，再跑一遍 M0 自检程序。
-- 补丁应用在工作树上，不提交进 `/root/EKA2L1` 的分支，以免和上游同步时混在一起。
+- 每个补丁一个文件，编号 `NNNN-topic.patch`，用 `git diff -- <改动的文件>` 导出，并登记到文末表格。不要带进那个仓库里用户自己的改动。
+- 不提交进 EKA2L1 的分支，不往上游提交。
+- 诊断行为由环境变量开启，默认关闭，关闭时不改变模拟器的行为和日志。0004、0005 是正确性修复，始终生效。
+- EKA2L1 更新后用 `git apply --3way` 重新应用，重编（`ninja -C build/host eka2l1_qt`），再跑 `scripts/emu.sh smoke`。
 
 ## 0001-3ds-reloc-trap
 
-SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest_trap.*`，钩子在
+按 PC 过滤的旧地址陷阱。新增 `src/emu/common/{include/common,src}/guest_trap.*`，钩子在
 `mem/src/mmu.cpp`、`mem/include/mem/mmu.h`、`cpu/src/dyncom/armstate.cpp`、
 `kernel/src/svc.cpp`、`kernel/src/kernel.cpp`。
 
@@ -32,7 +29,7 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
   窗口是全局的，不区分进程：runtime 退出前应输出 `OOT3D_TRAP off`。
 - 陷阱范围：`[0x00100000, img_end)` 去掉 `[base, end)`。范围内的页一律不进 CPU TLB，每次访问都会走到检查。
   - 未映射的地址（`< 0x00400000` 的部分总是未映射）：不论 PC 在哪都报告，随后照常走访问错误。
-  - 已映射的地址：只在 PC 落在 `[base, end)` 时报告，因为 `0x00400000` 起可能是普通 chunk（R1）。
+  - 已映射的地址：只在 PC 落在 `[base, end)` 时报告，因为 `0x00400000` 起可能是普通 chunk。
   - 取指落进范围（跳到没重定位的函数指针）总是报告，`is_write=2`。
   - 独占写入口 `write_exclusive` 同样检查。
 - 日志（错误级别，`Memory` 类别），按 `(guest_pc, addr)` 去重，最多 4096 条：
@@ -45,7 +42,7 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
   `is_write`：0 读，1 写，2 取指。PC 不在 `[base, end)` 时 `orig_pc` 写 `0xFFFFFFFF`。
   `MISSED_TLS` 来自 `MRC p15,0,Rd,c13,c0,3`，按 PC 去重。
 - 精度：dyncom 的 `Reg[15]` 在访存回调里就是出错指令地址，`MISSED_TLS` 也只在 dyncom 里有钩子。
-  dynarmic 的 PC 不保证精确，洗代码（M2 起）用 dyncom 跑。
+  dynarmic 的 PC 不保证精确，查漏修时用 dyncom 跑。
 - GDB：`OOT3D_TRAP_BREAK=1` 并且前端开了 `enable-gdb-stub` 时，命中的访问失败，访问错误处理把
   出错线程交给 GDB 断点回调，而不是杀掉线程。出错时的上下文会保存下来，在 reschedule 前装回 CPU，
   所以 GDB 看到的是执行前的寄存器。没有连上 GDB 时线程会拿到 0 继续跑，所以只在调试时打开。
@@ -64,7 +61,6 @@ SPEC §3 的 PC 过滤陷阱。新增 `src/emu/common/{include/common,src}/guest
 
 正确性修复，不受环境变量控制。EKA2L1 的 GLES 层把 `GL_MIRRORED_REPEAT`（GLES2 核心枚举）当作非法参数，
 纹理保持原来的 wrap 模式。OoT3D 的光晕（月亮、Navi）用四分之一贴图加镜像重复拼成整圆，于是画成了方框。
-准备提交上游。
 
 ## 0006-thread-context
 
@@ -76,8 +72,8 @@ R0–R15 和 CPSR，供 runtime 的 `cpu_profile` 采样器在桌面上验证 PC
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
 | --- | --- | --- |
-| `0001-3ds-reloc-trap.patch` | `e23eb7180` | M0 陷阱、参数通道、`MISSED_TLS` |
+| `0001-3ds-reloc-trap.patch` | `e23eb7180` | 陷阱、参数通道、`MISSED_TLS` |
 | `0003-gdbstub-null-thread.patch` | `e23eb7180` | gdbstub 无线程时不崩；陷阱模式下只听本机、不改写低地址 |
-| `0004-kernel-condvar-mutex-handover.patch` | `e23eb7180` | 条件变量唤醒、互斥量交接的两处内核错误，见下 |
+| `0004-kernel-condvar-mutex-handover.patch` | `e23eb7180` | 条件变量唤醒、互斥量交接的两处内核错误 |
 | `0005-gles-mirrored-repeat.patch` | `e23eb7180` | GLES 接受 `GL_MIRRORED_REPEAT` |
 | `0006-thread-context.patch` | `1fc998a29` | `EKA2L1_THREAD_CONTEXT=1` 时实现 `RThread::Context` |
