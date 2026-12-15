@@ -57,8 +57,6 @@ void Count(std::atomic<uint32_t>& counter, uint32_t n = 1) {
   counter.fetch_add(n, std::memory_order_relaxed);
 }
 
-int64_t ThreadCpuUs() { return ThreadCpuUs(); }
-
 CpuTimes ReadCpuTimes() {
   if (!gPerfDetailed) return {};
   return {ThreadCpuUs(), GuestCpuTimeUs(), gDspCpuUs.load(std::memory_order_relaxed)};
