@@ -41,7 +41,7 @@ constexpr int64_t kMaxCatchUpFrames = 64;
 constexpr unsigned kDeviceStallTicks = 5000000 / kAudioFrameUs;
 
 const uint8_t* ReadPhysical(uint32_t paddr, uint32_t size) {
-  return gpu::RawPhysicalPointer(paddr, size);
+  return gpu::PhysicalPointer(paddr, size);
 }
 
 void ReportUnsupported(const char* what, uint32_t value) {

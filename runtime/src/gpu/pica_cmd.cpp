@@ -4,14 +4,8 @@
 #include <e32debug.h>
 
 #include <cstring>
-#include <new>
-#include <unordered_map>
 
-#include "engine_hooks.h"
-#include "gpu/block_stats.h"
-#include "gpu/merge_stats.h"
 #include "gpu/gpu.h"
-#include "gpu/trace.h"
 #include "gpu/pica_regs.h"
 #include "gpu/renderer.h"
 #include "gpu/vshader_trans.h"
@@ -27,7 +21,6 @@ constexpr uint32_t kParsePrefetchWords = 64;
 PicaState gState;
 uint32_t gLists = 0;
 uint32_t gDraws = 0;
-uint32_t gUntagged = 0;
 // Set by a CMDBUF_JUMP write: the list continues at that buffer.
 int gJump = -1;
 uint32_t gUniformWords[2][4];
@@ -36,55 +29,6 @@ uint32_t gFixedWords[3];
 uint32_t gFixedCount = 0;
 uint32_t gGsMirrorMask[3] = {};
 bool gGsMirrorAny = false;
-
-// Diagnostic only (cmd_stats=1): how lists split into jumped sub-buffers.
-struct JumpTarget {
-  uint32_t bytes = 0, seen = 0, changed = 0, draws = 0;
-  uint64_t hash = 0;
-};
-struct CmdStats {
-  uint32_t lists = 0, jumps = 0, main_bytes = 0, sub_bytes = 0;
-  uint32_t main_draws = 0, sub_draws = 0, returns = 0;
-  uint32_t main_regs[kRegCount] = {}, sub_regs[kRegCount] = {};
-  std::unordered_map<uint32_t, JumpTarget> targets;
-};
-CmdStats* gCmdStats = nullptr;
-bool gMergeStats = false;  // cmd_stats=3
-
-uint64_t HashWords(const uint32_t* p, uint32_t n) {
-  uint64_t h = 1469598103934665603ull;
-  for (uint32_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
-  return h;
-}
-
-void ReportCmdStats() {
-  auto& s = *gCmdStats;
-  uint32_t stable = 0, changed = 0, stable_draws = 0;
-  for (const auto& [addr, t] : s.targets) {
-    if (t.changed) ++changed; else ++stable;
-    if (!t.changed) stable_draws += t.draws;
-  }
-  RDebug::Printf(
-      "OOT3D cmdstats lists=%u jumps=%u main_bytes=%u sub_bytes=%u "
-      "main_draws=%u sub_draws=%u targets=%u stable=%u changed=%u "
-      "stable_draws=%u returns=%u",
-      s.lists, s.jumps, s.main_bytes, s.sub_bytes, s.main_draws, s.sub_draws,
-      unsigned(s.targets.size()), stable, changed, stable_draws, s.returns);
-  for (int which = 0; which < 2; ++which) {
-    uint32_t* regs = which ? s.sub_regs : s.main_regs;
-    for (int k = 0; k < 12; ++k) {
-      uint32_t best = 0;
-      for (uint32_t r = 1; r < kRegCount; ++r)
-        if (regs[r] > regs[best]) best = r;
-      if (!regs[best]) break;
-      RDebug::Printf("OOT3D cmdstats %s reg=0x%03x writes=%u",
-                     which ? "sub" : "main", best, regs[best]);
-      regs[best] = 0;
-    }
-  }
-  s.~CmdStats();
-  new (&s) CmdStats();
-}
 
 constexpr uint32_t kMaskTable[16] = {
     0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu,
@@ -494,10 +438,7 @@ void Write(uint32_t id, uint32_t value, uint32_t mask) {
         FlushGsUniformMirror();
       }
       ++gDraws;
-      gUntagged += !gState.engine_object;
-      if (gMergeStats) MergeDraw(gState);
-      if (trace::mode != trace::Parse) Draw(gState, id == kRegDrawElements);
-      gState.engine_object = 0;
+      Draw(gState, id == kRegDrawElements);
       break;
     case kRegCmdBufJump0:
     case kRegCmdBufJump1:
@@ -510,66 +451,12 @@ void Write(uint32_t id, uint32_t value, uint32_t mask) {
 
 }  // namespace
 
-namespace trace {
-namespace {
-PicaState saved;
-uint32_t words[2][4], counts[2], fixed[3], fixed_count;
-}  // namespace
-
-void SaveParser() {
-  saved = State();
-  std::memcpy(words, gUniformWords, sizeof(words));
-  std::memcpy(counts, gUniformCount, sizeof(counts));
-  std::memcpy(fixed, gFixedWords, sizeof(fixed));
-  fixed_count = gFixedCount;
-}
-
-void RestoreParser() {
-  // Never reuse a version belonging to the end of the previous iteration.
-  saved.code_generation = gState.code_generation + 1;
-  saved.uniform_generation = gState.uniform_generation + 1;
-  saved.static_uniform_generation = gState.static_uniform_generation + 1;
-  saved.bone_generation = gState.bone_generation + 1;
-  saved.fog_generation = gState.fog_generation + 1;
-  saved.gas_generation = gState.gas_generation + 1;
-  saved.light_generation = gState.light_generation + 1;
-  saved.light_reg_generation = gState.light_reg_generation + 1;
-  for (unsigned i = 0; i < 96; ++i)
-    saved.uniform_versions[i] = gState.uniform_versions[i] + 1;
-  for (unsigned i = 0; i < 24; ++i)
-    saved.light_rows[i] = gState.light_rows[i] + 1;
-  gState = saved;
-  gGsMirrorAny = false;
-  std::memset(gGsMirrorMask, 0, sizeof(gGsMirrorMask));
-  std::memcpy(gUniformWords, words, sizeof(words));
-  std::memcpy(gUniformCount, counts, sizeof(counts));
-  std::memcpy(gFixedWords, fixed, sizeof(fixed));
-  gFixedCount = fixed_count;
-}
-}  // namespace trace
-
 const PicaState& State() {
   FlushGsUniformMirror();
   return gState;
 }
 
 float Float24(uint32_t value) { return Float32(Float24Bits(value)); }
-
-uint32_t ParsedDraws() { return gDraws; }
-uint32_t UntaggedDraws() { return gUntagged; }
-
-bool CmdStatsEnabled() { return gCmdStats != nullptr; }
-bool gPoison = false;
-bool PoisonLists() { return gPoison; }
-bool gProgramStats = false;
-bool ProgramStats() { return gProgramStats; }
-
-void EnableCmdStats(int mode) {
-  gPoison = mode == 2;
-  gMergeStats = mode == 3;
-  gProgramStats = mode == 4;
-  if (mode <= 2 && !gCmdStats) gCmdStats = new CmdStats();
-}
 
 void RunCommandList(uint32_t addr, uint32_t size) {
   if (size & 7) {
@@ -578,62 +465,7 @@ void RunCommandList(uint32_t addr, uint32_t size) {
   const auto* p = reinterpret_cast<const uint32_t*>(GuestPointer(addr, size));
   const uint32_t* end = p + size / 4;
   gJump = -1;
-  const uint32_t* seg = p;
-  const uint32_t* const list_begin = p;
-  const uint32_t* const list_end = end;
-  uint32_t seg_draws = gDraws;
-  JumpTarget* sub = nullptr;
-  static const engine::Mark kNoMarks[1] = {{~0u, 0, 0}};
-  // Guest addresses are 32-bit; host tests only ever see the sentinel.
-  auto guest = [](const uint32_t* q) {
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(q));
-  };
-  const engine::Mark* mark =
-      engine::Tagging() && !trace::Counting()
-          ? engine::CollectMarks(guest(p), guest(end))
-          : kNoMarks;
-  gState.engine_object = 0;
-  if (gMergeStats) MergeListBegin();
-  const bool blocks = mark != kNoMarks && engine::Blocks();
-  if (blocks) BlockListBegin(p, gDraws);
-  uint32_t block_end = 0;
-  auto close_segment = [&](const uint32_t* stop) {
-    auto& s = *gCmdStats;
-    const uint32_t bytes = uint32_t(stop - seg) * 4;
-    const uint32_t draws = gDraws - seg_draws;
-    if (sub) {
-      s.sub_bytes += bytes;
-      s.sub_draws += draws;
-      sub->draws += draws;
-    } else {
-      s.main_bytes += bytes;
-      s.main_draws += draws;
-    }
-  };
   while (p < end) {
-    if (block_end && guest(p) >= block_end) {
-      BlockEnd(p, gDraws);
-      block_end = 0;
-    }
-    while (guest(p) >= mark->addr) {
-      if (guest(p) == mark->addr) {
-        if (!mark->size) {
-          gState.engine_object = mark->object;
-        } else if (mark->addr + mark->size <= guest(end) &&
-                   !(block_end && mark->addr + mark->size <= block_end)) {
-          // Blocks nested in an enclosing one (a commit inside a direct
-          // writer) are covered by it.
-          BlockBegin(*mark, p, gState, gDraws);
-          block_end = mark->addr + mark->size;
-        }
-      }
-      ++mark;
-    }
-    if (gCmdStats) {
-      const uint32_t id = p[1] & 0xFFFF;
-      const uint32_t extra = (p[1] >> 20) & 0x7FF;
-      if (id < kRegCount) (sub ? gCmdStats->sub_regs : gCmdStats->main_regs)[id] += 1 + extra;
-    }
     // The game wrote these lists long before: most lines miss the cache.
     __builtin_prefetch(p + kParsePrefetchWords);
     const uint32_t value = p[0];
@@ -719,40 +551,12 @@ void RunCommandList(uint32_t addr, uint32_t size) {
       const uint32_t target = gState.regs[kRegCmdBufAddr0 + gJump] << 3;
       const uint32_t bytes = gState.regs[kRegCmdBufSize0 + gJump] << 3;
       gJump = -1;
-      mark = kNoMarks;
-      trace::command_read = true;
-      const uint32_t* from = p;
       p = reinterpret_cast<const uint32_t*>(PhysicalPointer(target, bytes));
-      trace::command_read = false;
       end = p + bytes / 4;
       for (uint32_t w = 8; w < kParsePrefetchWords && w < bytes / 4; w += 8)
         __builtin_prefetch(p + w);
-      if (gCmdStats) {
-        close_segment(from);
-        ++gCmdStats->jumps;
-        seg = p;
-        seg_draws = gDraws;
-        // A jump back into the submitted list ends a sub-buffer.
-        if (p >= list_begin && p < list_end) {
-          ++gCmdStats->returns;
-          sub = nullptr;
-          continue;
-        }
-        auto& t = gCmdStats->targets[target];
-        const uint64_t h = HashWords(p, bytes / 4);
-        if (t.seen && (t.hash != h || t.bytes != bytes)) ++t.changed;
-        t.hash = h;
-        t.bytes = bytes;
-        ++t.seen;
-        sub = &t;
-      }
     }
   }
-  if (gCmdStats) {
-    close_segment(p);
-    if (++gCmdStats->lists == 300) ReportCmdStats();
-  }
-  if (blocks) BlockListEnd(p, size, gDraws);
   if (++gLists % 600 == 0) {
     RDebug::Printf("OOT3D pica lists=%u draws=%u", gLists, gDraws);
   }

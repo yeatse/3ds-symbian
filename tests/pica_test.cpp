@@ -7,9 +7,6 @@
 #include <cmath>
 
 #include "gpu/dirty_pages.h"
-#include "gpu/trace.h"
-#include "gpu/stream_group.h"
-#include "gpu/trace_memory.h"
 #include "gpu/geometry.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
@@ -17,19 +14,12 @@
 #include "gpu/tev_shader_gen.h"
 #include "gpu/texture_hash.h"
 #include "gpu/vertex_cache.h"
-#include "engine_hooks.h"
 #include "gpu/vshader_trans.h"
 
 namespace oot3d {
 [[noreturn]] void Fatal(const char*, std::uint32_t) {
   std::abort();
 }
-namespace engine {
-// Host tests never tag draws.
-bool Tagging() { return false; }
-bool Blocks() { return false; }
-const Mark* CollectMarks(std::uint32_t, std::uint32_t) { std::abort(); }
-}  // namespace engine
 }  // namespace oot3d
 
 using namespace oot3d::gpu;
@@ -50,87 +40,7 @@ void Draw(const PicaState&, bool) {
   std::abort();
 }
 
-void BlockListBegin(const std::uint32_t*, std::uint32_t) { std::abort(); }
-void BlockListEnd(const std::uint32_t*, std::uint32_t, std::uint32_t) { std::abort(); }
-void BlockBegin(const engine::Mark&, const std::uint32_t*, const PicaState&, std::uint32_t) {
-  std::abort();
-}
-void BlockEnd(const std::uint32_t*, std::uint32_t) { std::abort(); }
-void MergeListBegin() {}
-void MergeDraw(const PicaState&) { std::abort(); }
 }  // namespace oot3d::gpu
-
-void InterleavedTrace() {
-  using namespace trace;
-  for (unsigned round = 0; round < kStreamRounds; ++round) {
-    for (unsigned slot = 0; slot < kStreamSlots; ++slot) {
-      const auto b = GroupPass(slot).kind;
-      assert(b == (slot & 1 ? Grouped : Separate));
-      assert(Expected(b, 86, round & 3) == 86);
-      const auto m = StreamPass(round, slot).kind;
-      const bool packed = (slot % 4 == 1) != bool(round & 1);
-      assert(m == (!(slot & 1) ? BaseStreams : packed ? PackedStreams : IndexedStreams));
-      assert(Expected(m, 96, round & 3) == 96);
-      assert(Prefix(m, 6936, true) == 6936);
-    }
-  }
-  unsigned appearances[kVariantsPerRound][kVariantsPerRound] = {};
-  for (unsigned round = 0; round < kRounds; ++round) {
-    unsigned seen = 0;
-    for (unsigned slot = 0; slot < kSlots; ++slot) {
-      const auto pass = Interleaved(round, slot);
-      if (!(slot & 1)) {
-        assert(pass.kind == Full);
-        continue;
-      }
-      unsigned i = 0;
-      while (i < kVariantsPerRound && kVariants[i].kind != pass.kind) ++i;
-      assert(i < kVariantsPerRound && !(seen & (1u << i)));
-      seen |= 1u << i;
-      ++appearances[i][slot / 2];
-    }
-    assert(seen == (1u << kVariantsPerRound) - 1);
-  }
-  for (const auto& row : appearances)
-    for (unsigned n : row) assert(n == 2);
-
-  for (auto variant : {Draw25, Draw50, Draw75, NoDraw, Full, Profile}) {
-    mode = variant;
-    const unsigned weight = mode == Draw25 ? 1 : mode == Draw50 ? 2 :
-                            mode == Draw75 ? 3 : mode == NoDraw ? 0 : 4;
-    unsigned hit[91] = {};
-    for (phase = 0; phase < 4; ++phase) {
-      calls = {};
-      for (unsigned i = 0; i < 91; ++i) {
-        const auto n = DrawCount(i + 3, false);
-        assert(!n || n == i + 3);
-        hit[i] += n != 0;
-      }
-      assert(calls.candidates == 91);
-      assert(calls.draws == Expected(mode, 91, phase));
-      assert(calls.draws >= 91 * weight / 4 &&
-             calls.draws <= (91 * weight + 3) / 4);
-    }
-    for (auto count : hit) assert(count == weight);
-  }
-  mode = Live;
-  calls = {};
-  phase = 0;
-  assert(DrawCount(20, false) == 20 && !calls.candidates);
-  Segments t{};
-  t.previous = {10, 1};
-  t.Mark({18, 4}, Prepare, 1);
-  t.Mark({118, 6}, DriverDraw, 1);
-  t.Mark({128, 12}, Prepare, 2);
-  t.Mark({132, 15}, DriverDraw, 2);
-  t.Mark({134, 16}, Tail, 2);
-  assert(t.peak_us == 100 && t.peak_cpu == 2 && t.peak_stage == DriverDraw &&
-         t.peak_at == 1 && t.draw_us == 104 && t.draw_cpu == 5);
-  t.Mark({135, -1}, DriverDraw, 3);
-  assert(t.draw_cpu == -1 && !t.backwards);
-  t.Mark({134, 21}, Tail, 3);
-  assert(t.backwards && CpuDelta({0, 20}, {0, 10}) == -1);
-}
 
 void Uploads() {
   auto write = [](std::uint32_t id, std::uint32_t word) {
@@ -949,7 +859,7 @@ static void TestTextureHash() {
   }
 }
 
-static std::uint32_t MaxIndex(const std::uint8_t* data, std::uint32_t count,
+static std::uint32_t SlowMaxIndex(const std::uint8_t* data, std::uint32_t count,
                               bool wide) {
   std::uint32_t maximum = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
@@ -960,100 +870,42 @@ static std::uint32_t MaxIndex(const std::uint8_t* data, std::uint32_t count,
   return maximum;
 }
 
-static void TestStreamGroup() {
-  std::uint32_t regs[kRegCount]{};
-  int locations[16]{};
-  locations[1] = 1;
-  regs[kRegAttribFormatHigh] = 1u << 28;
-  regs[kRegAttribFormatLow] = 0xb9;
-  regs[kRegVsAttribMapLow] = 0x10;
-  auto* loader = regs + kRegAttribLoader0;
-  loader[0] = 1;
-  loader[2] = (1u << 28) | (3u << 16);
-  loader[3] = 256;
-  loader[4] = 1;
-  loader[5] = (1u << 28) | (12u << 16);
-  StreamGroup group;
-  assert(group.Plan(regs, locations, 5));
-  assert(group.used == 2 && group.mask == 3 && group.bytes == 76);
-  assert(group.slices[0].bytes == 15 && group.slices[1].offset == 16);
-  std::uint8_t data[316]{};
-  data[15] = 7;
-  data[315] = 12;
-  group.Resolve([&](unsigned addr, unsigned size) {
-    assert(addr + size <= sizeof(data));
-    return data + addr;
-  });
-  using Use = VertexSnapshot::Use;
-  VertexSnapshot snapshot;
-  assert(group.Observe(snapshot, 4, false) == Use::Client);
-  assert(snapshot.bytes[14] == 7 && snapshot.bytes[15] == 0);
-  assert(snapshot.bytes[75] == 12);
-  assert(group.Observe(snapshot, 4, false) == Use::Client);
-  data[16] = 99;
-  assert(group.Observe(snapshot, 5, false) == Use::Upload);
-  assert(group.Observe(snapshot, 6, true) == Use::Reuse);
-  ++data[315];
-  assert(group.Observe(snapshot, 6, true) == Use::Client);
-  assert(snapshot.bytes[75] == 13);
-  assert(group.Observe(snapshot, 7, false) == Use::Upload);
-  ++data[1];
-  assert(group.Observe(snapshot, 8, true) == Use::Client);
-  assert(!group.Plan(regs, locations, 0));
-  assert(!group.Plan(regs, locations, 1025));
-  assert(!group.Plan(regs, locations, 342));  // No short stream.
-  assert(!group.Plan(regs, locations, 800));
-  locations[1] = -1;
-  assert(!group.Plan(regs, locations, 5));
-  locations[1] = 0;
-  assert(!group.Plan(regs, locations, 5));
-  locations[1] = 1;
-  loader[3] += 2;
-  assert(!group.Plan(regs, locations, 5));
-  loader[3] -= 2;
-  loader[5] += 1u << 16;
-  assert(!group.Plan(regs, locations, 5));
-  loader[5] = (2u << 28) | (12u << 16);
-  assert(!group.Plan(regs, locations, 5));
-}
-
 static void TestIndexSnapshot() {
-  assert(CacheIndexRange(0, 128, false, false));
-  assert(!CacheIndexRange(2, 6936, true, false));
-  assert(CacheIndexRange(2, 6936, true, true));
-  assert(!CacheIndexRange(2, 6936, false, true));
-  assert(!CacheIndexRange(1, 6936, true, true));
-  assert(!CacheIndexRange(2, 127, true, true));
-  assert(!CacheIndexRange(2, 65537, true, true));
+  assert(CacheIndexRange(0, 128, false));
+  assert(CacheIndexRange(2, 6936, true));
+  assert(!CacheIndexRange(2, 6936, false));
+  assert(!CacheIndexRange(1, 6936, true));
+  assert(!CacheIndexRange(2, 127, true));
+  assert(!CacheIndexRange(2, 65537, true));
   alignas(4) uint8_t raw[2 + 6936 * 2] = {};
   IndexSnapshot wide;
-  assert(!wide.UpdateFast(raw + 2, 6936, true, 1));
-  assert(wide.UpdateFast(raw + 2, 6936, true, 2));
+  assert(!wide.Update(raw + 2, 6936, true, 1));
+  assert(wide.Update(raw + 2, 6936, true, 2));
   raw[sizeof(raw) - 1] = 12;
-  assert(!wide.UpdateFast(raw + 2, 6936, true, 2));
+  assert(!wide.Update(raw + 2, 6936, true, 2));
   assert(wide.maximum == 3072);
   raw[0] = 1;
-  assert(wide.UpdateFast(raw + 2, 6936, true, 3));
+  assert(wide.Update(raw + 2, 6936, true, 3));
   alignas(4) std::uint8_t data[20] = {};
   data[16] = 253;
   IndexSnapshot fast_cache;
-  assert(!fast_cache.UpdateFast(data, 17, false, 1) && fast_cache.maximum == 253);
-  assert(fast_cache.UpdateFast(data, 17, false, 2));
+  assert(!fast_cache.Update(data, 17, false, 1) && fast_cache.maximum == 253);
+  assert(fast_cache.Update(data, 17, false, 2));
   data[16] = 1;
-  assert(!fast_cache.UpdateFast(data, 17, false, 2) && fast_cache.maximum == 1);
+  assert(!fast_cache.Update(data, 17, false, 2) && fast_cache.maximum == 1);
   data[15] = 255;
-  assert(!fast_cache.UpdateFast(data, 18, false, 3) && fast_cache.maximum == 255);
-  assert(!fast_cache.UpdateFast(data, 9, true, 4) && fast_cache.maximum == 65280);
-  assert(fast_cache.UpdateFast(data, 9, true, 5));
+  assert(!fast_cache.Update(data, 18, false, 3) && fast_cache.maximum == 255);
+  assert(!fast_cache.Update(data, 9, true, 4) && fast_cache.maximum == 65280);
+  assert(fast_cache.Update(data, 9, true, 5));
   data[14] = 255;
-  assert(!fast_cache.UpdateFast(data, 9, true, 5) && fast_cache.maximum == 65535);
+  assert(!fast_cache.Update(data, 9, true, 5) && fast_cache.maximum == 65535);
+  assert(SlowMaxIndex(data + 1, 8, true) == 65280);
   assert(MaxIndex(data + 1, 8, true) == 65280);
-  assert(MaxIndexFast(data + 1, 8, true) == 65280);
+  assert(SlowMaxIndex(data, 0, false) == 0);
   assert(MaxIndex(data, 0, false) == 0);
-  assert(MaxIndexFast(data, 0, false) == 0);
-  assert(MaxIndexFast(data, 0, true) == 0);
+  assert(MaxIndex(data, 0, true) == 0);
 
-  // Exhaustive parity between MaxIndex and MaxIndexFast across alignments & sizes.
+  // Exhaustive parity between MaxIndex and MaxIndex across alignments & sizes.
   alignas(8) std::uint8_t pool[2100]{};
   for (std::size_t i = 0; i < sizeof(pool); ++i) {
     pool[i] = static_cast<std::uint8_t>((i * 73u + 19u) & 0x7Fu);
@@ -1061,11 +913,11 @@ static void TestIndexSnapshot() {
   for (std::uint32_t align = 0; align < 4; ++align) {
     const std::uint8_t* ptr = pool + align;
     for (std::uint32_t n = 0; n <= 135; ++n) {
-      assert(MaxIndexFast(ptr, n, false) == MaxIndex(ptr, n, false));
-      assert(MaxIndexFast(ptr, n, true) == MaxIndex(ptr, n, true));
+      assert(MaxIndex(ptr, n, false) == SlowMaxIndex(ptr, n, false));
+      assert(MaxIndex(ptr, n, true) == SlowMaxIndex(ptr, n, true));
     }
-    assert(MaxIndexFast(ptr, 1024, false) == MaxIndex(ptr, 1024, false));
-    assert(MaxIndexFast(ptr, 1024, true) == MaxIndex(ptr, 1024, true));
+    assert(MaxIndex(ptr, 1024, false) == SlowMaxIndex(ptr, 1024, false));
+    assert(MaxIndex(ptr, 1024, true) == SlowMaxIndex(ptr, 1024, true));
   }
   // Edge values placed at each position (head peel, SIMD accumulators, tail).
   alignas(8) std::uint8_t scratch[256];
@@ -1082,8 +934,8 @@ static void TestIndexSnapshot() {
           } else {
             scratch[align + pos] = static_cast<std::uint8_t>(target);
           }
-          assert(MaxIndexFast(scratch + align, count, shorts) == target);
           assert(MaxIndex(scratch + align, count, shorts) == target);
+          assert(SlowMaxIndex(scratch + align, count, shorts) == target);
         }
       }
     }
@@ -1094,26 +946,26 @@ static void TestVertexSnapshot() {
   VertexSnapshot cache;
   using Use = VertexSnapshot::Use;
   uint8_t data[1024] = {};
-  assert(cache.ObserveFast(data, sizeof(data), 1, false) == Use::Client);
-  assert(cache.ObserveFast(data, sizeof(data), 1, false) == Use::Client);
-  assert(cache.ObserveFast(data, sizeof(data), 2, false) == Use::Upload);
-  assert(cache.ObserveFast(data, sizeof(data), 2, true) == Use::Reuse);
+  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 2, false) == Use::Upload);
+  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Reuse);
   data[477] = 5;
-  assert(cache.ObserveFast(data, sizeof(data), 2, true) == Use::Client);
-  assert(cache.ObserveFast(data, sizeof(data), 3, false) == Use::Upload);
+  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 3, false) == Use::Upload);
   data[1023] = 1;
-  assert(cache.ObserveFast(data, sizeof(data), 4, true) == Use::Client);
-  assert(cache.ObserveFast(data, 511, 5, false) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 4, true) == Use::Client);
+  assert(cache.Observe(data, 511, 5, false) == Use::Client);
   for (int i = 0; i < 511; ++i) {
     data[i] ^= 1;
-    assert(!cache.MatchesFast(data, 511));
+    assert(!cache.Matches(data, 511));
     data[i] ^= 1;
   }
-  assert(cache.MatchesFast(data, 511));
-  assert(cache.ObserveFast(data + 1, 510, 6, false) == Use::Client);
-  assert(cache.MatchesFast(data + 1, 510));
+  assert(cache.Matches(data, 511));
+  assert(cache.Observe(data + 1, 510, 6, false) == Use::Client);
+  assert(cache.Matches(data + 1, 510));
 
-  // Verify MatchesFast across alignments, prefetch threshold (>=160), and single-byte flips.
+  // Verify Matches across alignments, prefetch threshold (>=160), and single-byte flips.
   alignas(8) uint8_t aligned_buf[520];
   for (std::size_t i = 0; i < sizeof(aligned_buf); ++i) {
     aligned_buf[i] = static_cast<uint8_t>(i * 37u + 11u);
@@ -1123,16 +975,16 @@ static void TestVertexSnapshot() {
   for (std::uint32_t align : {0u, 1u, 2u, 3u}) {
     for (std::uint32_t sz : sizes) {
       VertexSnapshot fast_cache;
-      const auto f1 = fast_cache.ObserveFast(aligned_buf + align, sz, 1, false);
+      const auto f1 = fast_cache.Observe(aligned_buf + align, sz, 1, false);
       assert(!sz || f1 == Use::Client);
-      assert(fast_cache.MatchesFast(aligned_buf + align, sz));
+      assert(fast_cache.Matches(aligned_buf + align, sz));
       for (std::uint32_t pos = 0; pos < sz; ++pos) {
         aligned_buf[align + pos] ^= 0x80u;
-        assert(!fast_cache.MatchesFast(aligned_buf + align, sz));
+        assert(!fast_cache.Matches(aligned_buf + align, sz));
         aligned_buf[align + pos] ^= 0x80u;
       }
-      assert(fast_cache.ObserveFast(aligned_buf + align, sz, 2, false) == Use::Upload);
-      assert(fast_cache.ObserveFast(aligned_buf + align, sz, 2, true) == Use::Reuse);
+      assert(fast_cache.Observe(aligned_buf + align, sz, 2, false) == Use::Upload);
+      assert(fast_cache.Observe(aligned_buf + align, sz, 2, true) == Use::Reuse);
     }
   }
 }
@@ -1156,26 +1008,20 @@ static void TestFlushTracking() {
   v.Record(0, 2, true, 4096);
   for (unsigned i = 3; i < 10; ++i) assert(v.Clean(0, i, i));
   assert(!v.Clean(0, 10, 10));
-  assert(v.reason == Validation::Periodic);
   v.Record(0, 10, true, 4096);
   assert(!v.Clean(1, 10, 10));
-  assert(v.reason == Validation::Page);
   v.Record(1, 10, true, 4096);
   assert(!v.Clean(1, 12, 12));
-  assert(v.reason == Validation::Gap);
 
   Validation empty;
   assert(!empty.Clean(1, 100, 30));
   empty.Record(1, 100, true, 4096);
   assert(empty.Clean(1, 102, 31));
   assert(!empty.Clean(1, 108, 32));
-  assert(empty.reason == Validation::Periodic);
   empty.Record(1, 108, true, 4096);
   assert(!empty.Clean(2, 110, 33));
-  assert(empty.reason == Validation::Page);
   empty.Record(2, 110, true, 4096);
   assert(!empty.Clean(2, 112, 35));
-  assert(empty.reason == Validation::Gap);
 
   Validation batch[8];
   for (auto& item : batch) {
@@ -1210,29 +1056,11 @@ static void TestFlushTracking() {
     }
     assert(due == 1);
   }
-  Validation slow;
-  gLongRecheck = true;
-  assert(!slow.Clean(0, 50, 50));
-  slow.Record(0, 50, true, 1024);
-  for (unsigned i = 51; i < 66; ++i) assert(slow.Clean(0, i, i));
-  assert(!slow.Clean(0, 66, 66) && slow.reason == Validation::Periodic);
-  slow.Record(0, 66, true, 1024);
-  assert(!slow.Clean(1, 67, 67) && slow.reason == Validation::Page);
-  slow.Record(1, 67, true, 1024);
-  assert(!slow.Clean(1, 69, 69) && slow.reason == Validation::Gap);
-  slow.Record(1, 69, true, 1024);
-  assert(slow.Clean(1, 74, 70));
-  gLongRecheck = false;
-  assert(!slow.Clean(1, 74, 70) && slow.reason == Validation::Periodic);
-
   CheckSchedule schedule;
-  assert(schedule.Assign(1, 8192) == 16);
-  for (int i = 0; i < 15; ++i) schedule.Assign(1, 512);
-  assert(schedule.Assign(1, 1024) == 15);
-  assert(schedule.Assign(2, 1024) == 16);
-  gCacheMode = 0;
-  assert(!batch[0].Clean(1, 33, 33));
-  gCacheMode = 1;
+  assert(schedule.Assign(1, 8192) == 8);
+  for (int i = 0; i < 7; ++i) schedule.Assign(1, 512);
+  assert(schedule.Assign(1, 1024) == 7);
+  assert(schedule.Assign(2, 1024) == 8);
 }
 
 static void TestPresentBoundary() {
@@ -1251,22 +1079,6 @@ static void TestPresentBoundary() {
   assert(!boundary.Take());
   assert(boundary.Pop(3) && boundary.Pop(2));
   assert(!boundary.Pop(1) && boundary.Take() && boundary.Pop(1));
-}
-
-static void TestFrameOrder() {
-  FrameOrder o;
-  for (unsigned i = 0; i < 5; ++i) {
-    o.Submit(11);
-    o.Complete(i == 4 ? 12 : 11);
-  }
-  o.Transfer(13);
-  assert(o.submitted == 5 && o.completed == 5 && o.transfers == 1);
-  assert(o.BeforeSecond(o.submit_tick, 10));
-  assert(o.BeforeSecond(o.complete_tick, 10));
-  assert(!o.BeforeSecond(o.transfer_tick, 10));
-  assert(o.BeforeSecond(1, 0xffffffffu));
-  o = {};
-  assert(!o.submitted && !o.completed && !o.transfers);
 }
 
 static void TestProgramHash() {
@@ -1291,7 +1103,6 @@ static void TestProgramHash() {
 }
 
 int main() {
-  InterleavedTrace();
   {
     AttribBinding binding;
     float row[4] = {};
@@ -1310,9 +1121,7 @@ int main() {
   }
   TestProgramHash();
   TestPresentBoundary();
-  TestFrameOrder();
   TestFlushTracking();
-  TestStreamGroup();
   TestIndexSnapshot();
   TestVertexSnapshot();
   TestTextureHash();
@@ -1372,55 +1181,4 @@ int main() {
   vs.output_mask = vs.input_mask = 1;
   vs.outmap[0] = 0x03020100;
   std::ofstream("passthrough.vert") << TranslateVertexShader(vs);
-  {
-    for (unsigned n = 0; n < 4096; ++n) {
-      assert(trace::Prefix(trace::Full, n, true) == n);
-      assert(trace::Prefix(trace::Tiny, n, true) == (n > 3 ? 3 : n));
-      for (auto m : {trace::Half, trace::Quarter}) {
-        const auto k = trace::Prefix(m, n, true);
-        assert(k <= n && (n < 3 || (k >= 3 && k % 3 == 0)));
-        assert(trace::Prefix(m, n, false) <= n);
-      }
-    }
-    trace::mode = trace::Quarter;
-    assert(trace::DrawCount(120, true) == 30);
-    assert(trace::DrawCount(24, true) == 6);
-    ++trace::calls.uniforms;
-    trace::DrawCount(24, true);
-    ++trace::calls.program;
-    trace::DrawCount(24, true);
-    assert(trace::calls.vertices == 48 && trace::calls.adjacent == 2 &&
-           trace::calls.unchanged == 1);
-    trace::calls = {};
-    trace::mode = trace::Live;
-    trace::Reads reads;
-    alignas(8) unsigned char data[8] = {1, 2, 3};
-    assert(reads.Save(data + 1, 2));
-    assert(reads.Save(data + 1, 2));
-    assert(reads.Size() == 3);
-    data[1] = 9;
-    assert(!reads.Next(data, 2));
-    assert(!reads.Next(data + 1, 1));
-    auto* saved = reads.Next(data + 1, 2);
-    assert(saved && saved[0] == 2 && saved[1] == 3);
-    assert((reinterpret_cast<uintptr_t>(saved) & 7) == 1);
-    assert(reads.Next(data + 1, 2) == saved);
-    assert(reads.Done() && !reads.Next(data + 1, 2));
-    reads.Rewind();
-    assert(reads.Next(data + 1, 2) == saved);
-    assert(!reads.Save(data, trace::Reads::limit + 1));
-    const auto xy = State().regs[kRegViewportXY];
-    trace::SaveParser();
-    cmd[0] = 123;
-    cmd[1] = (15u << 16) | kRegViewportXY;
-    RunCommandList(0, 8);
-    assert(State().regs[kRegViewportXY] == 123);
-    trace::RestoreParser();
-    assert(State().regs[kRegViewportXY] == xy);
-    trace::mode = trace::Parse;
-    cmd[1] = (15u << 16) | kRegDrawArrays;
-    RunCommandList(0, 8);
-    trace::mode = trace::Live;
-    trace::RestoreParser();
-  }
 }

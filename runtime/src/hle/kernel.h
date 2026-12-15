@@ -67,7 +67,6 @@ class KEvent : public KObject {
   }
 
   // Caller holds the kernel lock.
-  bool relay = false;
   void Signal();
 
   void Clear() { signaled_ = false; }
@@ -133,7 +132,6 @@ class KThread : public KObject {
   RSemaphore wake;
   bool waiting = false;
   bool notified = false;
-  std::uint64_t relay_signal_us = 0;
   bool has_host_handle = false;
   std::span<KObject*> wait_objects;
   bool wait_all = false;
@@ -186,11 +184,6 @@ KThread* CurrentThread();
 void RegisterThread(KThread* thread);
 
 // Cumulative CPU time across all guest threads (us), or -1 if unsupported.
-struct RelayTiming {
-  uint32_t samples = 0;
-  std::uint64_t dispatch = 0, relock = 0;
-};
-RelayTiming TakeRelayTiming();
 int64_t GuestCpuTimeUs();
 void AddExitedGuestCpuUs(int64_t cpu_us);
 

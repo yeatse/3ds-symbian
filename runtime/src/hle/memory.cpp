@@ -119,9 +119,6 @@ void CommitWindow(uint32_t addr, uint32_t size) {
 
 uint32_t LinearBase() { return gLinear.Base(); }
 
-uint32_t HeapSize() { return static_cast<uint32_t>(gHeap.Size()); }
-uint32_t LinearSize() { return static_cast<uint32_t>(gLinear.Size()); }
-
 uint32_t CommittedMemory() {
   return static_cast<uint32_t>(gHeap.Size() + gLinear.Size());
 }

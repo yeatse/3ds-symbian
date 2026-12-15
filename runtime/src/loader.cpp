@@ -4,7 +4,6 @@
 #include <f32file.h>
 
 #include "config_parse.h"
-#include "engine_hooks.h"
 #include "hle/kernel.h"
 #include "hle/memory.h"
 #include "patch_format.h"
@@ -29,7 +28,6 @@ constexpr uint32_t kSvcStubs = 0x0000;  // 16 bytes per SVC number < 0x80
 constexpr uint32_t kTlsStubs = 0x0800;  // 16 bytes per register r0-r12
 constexpr uint32_t kSiteStubs = 0x1000;
 constexpr uint32_t kWrappers = 0x4000;
-constexpr uint32_t kHookStubs = 0x3F000;  // 64 bytes per engine hook
 constexpr uint32_t kMaxSvc = 0x80;
 constexpr uint32_t kMaxWrapperWords = 24;
 
@@ -162,7 +160,7 @@ uint32_t EmitWrapper(uint32_t* cursor_offset, const PatchEntry& entry) {
         Fatal("wrapper without SVC", entry.img_offset);
       }
       *cursor_offset = (reinterpret_cast<uint32_t>(out) - Tramp(0) + 15) & ~15u;
-      if (*cursor_offset > kHookStubs) {
+      if (*cursor_offset > kTrampolineAreaSize) {
         Fatal("trampoline area full", *cursor_offset);
       }
       return start;
@@ -421,40 +419,6 @@ void ApplyPatches(const PatchEntry* entries, TInt count) {
   User::Free(wrapper_targets);
 }
 
-extern "C" void oot3d_hook_common();
-
-// Entry word -> B stub; the stub enters the dispatcher, and its resume half
-// runs the displaced word and continues at entry + 4.
-void InstallEngineHooks() {
-  if (!engine::Enabled()) return;
-  for (uint32_t id = 0; id < engine::kHookCount; ++id) {
-    if (!engine::Wanted(id)) continue;
-    const auto& site = engine::kSites[id];
-    uint32_t* entry = Word(site.orig);
-    if (*entry != site.expected || ReadsPc(*entry)) {
-      RDebug::Printf("OOT3D engine hook %s word 0x%08x", site.name, *entry);
-      Fatal("engine hook does not match code.bin", site.orig);
-    }
-    uint32_t* stub = reinterpret_cast<uint32_t*>(Tramp(kHookStubs + id * 64));
-    stub[0] = 0xE92D5FFF;  // push {r0-r12, lr}
-    stub[1] = 0xE3A00000 | id;  // mov r0, #id
-    stub[2] = 0xE51FF004;  // ldr pc, [pc, #-4]
-    stub[3] = reinterpret_cast<uint32_t>(&oot3d_hook_common);
-    stub[4] = *entry;
-    stub[5] = Branch(reinterpret_cast<uint32_t>(&stub[5]),
-                     reinterpret_cast<uint32_t>(entry + 1), false, 0xE);
-    stub[6] = 0xE92D5FFF;  // push {r0-r12, lr}
-    stub[7] = 0xE3A00000 | id | engine::kExit;  // mov r0, #(id | exit)
-    stub[8] = 0xE51FF004;  // ldr pc, [pc, #-4]
-    stub[9] = reinterpret_cast<uint32_t>(&oot3d_hook_common);
-    engine::SetStubs(id, reinterpret_cast<uint32_t>(&stub[4]),
-                     reinterpret_cast<uint32_t>(&stub[6]));
-    *entry = Branch(reinterpret_cast<uint32_t>(entry),
-                    reinterpret_cast<uint32_t>(stub), false, 0xE);
-  }
-  RDebug::Printf("OOT3D engine hooks mode=%d", engine::Tagging() ? 2 : 1);
-}
-
 }  // namespace
 
 TInt InitSharedPages() {
@@ -502,22 +466,9 @@ TInt ReadConfigFile(RFs& fs, const TDesC& path, LoaderConfig* config,
   ApplyConfigKey(text, "trace_svc", &config->trace_svc);
   ApplyConfigKey(text, "dump_shaders", &config->dump_shaders);
   ApplyConfigKey(text, "dump_audio", &config->dump_audio);
-  ApplyConfigKey(text, "aa_2x", &config->aa_2x);
-  ApplyConfigKey(text, "cache_mode", &config->cache_mode);
-  ApplyConfigKey(text, "index_cache", &config->index_cache);
-  ApplyConfigKey(text, "vertex_cache", &config->vertex_cache);
   ApplyConfigKey(text, "show_fps", &config->show_fps);
-  ApplyConfigKey(text, "group_streams", &config->group_streams);
-  ApplyConfigKey(text, "gpu_bench", &config->gpu_bench);
-  ApplyConfigKey(text, "gpu_bench_legacy", &config->gpu_bench_legacy);
-  ApplyConfigKey(text, "packed_streams", &config->packed_streams);
   ApplyConfigKey(text, "perf_log", &config->perf_log);
-  ApplyConfigKey(text, "cmd_stats", &config->cmd_stats);
-  ApplyConfigKey(text, "switch_bench", &config->switch_bench);
   ApplyConfigKey(text, "cpu_profile", &config->cpu_profile);
-  ApplyConfigKey(text, "dump_list", &config->dump_list);
-  ApplyConfigKey(text, "dump_after", &config->dump_after);
-  ApplyConfigKey(text, "engine_hle", &config->engine_hle);
   return KErrNone;
 }
 
@@ -550,8 +501,8 @@ TInt ReadConfig(LoaderConfig* config) {
     }
   }
   fs.Close();
-  RDebug::Printf("OOT3D config global=%d e_priv=%d c_priv=%d aa_2x=%d show_fps=%d perf_log=%d",
-                 loaded_global, loaded_e_priv, loaded_c_priv, config->aa_2x,
+  RDebug::Printf("OOT3D config global=%d e_priv=%d c_priv=%d show_fps=%d perf_log=%d",
+                 loaded_global, loaded_e_priv, loaded_c_priv,
                  config->show_fps, config->perf_log);
   return err;
 }
@@ -621,7 +572,6 @@ TInt LoadImage(const LoaderConfig& config) {
     err = ApplyRelocations(reloc, static_cast<TInt>(header.entry_count),
                            patches, patch_count);
   }
-  if (err == KErrNone) InstallEngineHooks();
   User::Free(patches);
   reloc.Close();
   code.Close();

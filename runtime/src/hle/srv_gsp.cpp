@@ -51,7 +51,7 @@ uint8_t* FramebufferUpdate(uint8_t* shared, uint32_t id, uint32_t screen) {
 
 class Gsp;
 Gsp* gGsp = nullptr;
-void CompleteOnGpu(uint8_t interrupt, bool display);
+void CompleteOnGpu(uint8_t interrupt);
 
 class Gsp : public Service {
  public:
@@ -113,12 +113,6 @@ class Gsp : public Service {
   }
 
   // Called with the kernel lock held.
-  void Complete(uint8_t interrupt, bool display) {
-    if (interrupt == kP3d) order_.Complete(vblanks_);
-    if (display) order_.Transfer(vblanks_);
-    Raise(interrupt);
-  }
-
   void Raise(uint8_t interrupt) {
     if (!event_ || !block_->host) {
       return;
@@ -168,7 +162,6 @@ class Gsp : public Service {
     if (!event_) {
       Fatal("RegisterInterruptRelayQueue without an event", cmd[3]);
     }
-    event_->relay = true;
     event_->AddRef();
     block_ = new KMemoryBlock(kSharedSize);
     block_->AddRef();
@@ -218,7 +211,6 @@ class Gsp : public Service {
     switch (type) {
       case 1:  // SubmitGpuCommandList
         ++command_lists_;
-        order_.Submit(vblanks_);
         [[fallthrough]];
       case 0:  // RequestDma
       case 2:  // MemoryFill
@@ -283,8 +275,7 @@ class Gsp : public Service {
     }
     if (screens_dirty_) {
       screens_dirty_ = false;
-      gpu::Present(screens_[0], screens_[1], vblanks_, order_);
-      order_ = {};
+      gpu::Present(screens_[0], screens_[1], vblanks_);
     }
     Raise(kPdc0);
     Raise(kPdc1);
@@ -335,16 +326,15 @@ class Gsp : public Service {
   KEvent* event_ = nullptr;
   uint32_t seen_ = 0;
   uint32_t swaps_ = 0;
-  gpu::FrameOrder order_;
   uint32_t vblanks_ = 0;
   uint32_t last_swaps_ = 0;
   bool dumped_ = false;
   uint32_t command_lists_ = 0;
 };
 
-void CompleteOnGpu(uint8_t interrupt, bool display) {
+void CompleteOnGpu(uint8_t interrupt) {
   Lock();
-  gGsp->Complete(interrupt, display);
+  gGsp->Raise(interrupt);
   Unlock();
 }
 

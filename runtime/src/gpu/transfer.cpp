@@ -8,26 +8,11 @@
 
 #include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
-#include "gpu/trace.h"
 #include "hle/memory.h"
 #include "patch_format.h"
 #include "runtime.h"
 
-#include "gpu/trace_memory.h"
-
 namespace oot3d::gpu {
-namespace trace {
-Reads commands, resources;
-uint8_t* Read(Reads& reads, uint8_t* source, unsigned size) {
-  if (mode == Capture) {
-    if (!reads.Save(source, size)) Fatal("trace exceeds capacity", size);
-    return source;
-  }
-  auto* p = reads.Next(source, size);
-  if (!p) Fatal("trace read mismatch", size);
-  return p;
-}
-}  // namespace trace
 
 namespace {
 
@@ -171,14 +156,13 @@ uint8_t* GuestPointer(uint32_t addr, uint32_t size) {
   EnsureBases();
   if (Inside(gLinearBase, kRegionOrigSize[REGION_LINEAR], addr, size) ||
       Inside(gVramBase, kRegionOrigSize[REGION_VRAM], addr, size)) {
-    auto* p = reinterpret_cast<uint8_t*>(addr);
-    return trace::Counting() ? trace::Read(trace::commands, p, size) : p;
+    return reinterpret_cast<uint8_t*>(addr);
   }
   RDebug::Printf("OOT3D gpu guest range 0x%08x size 0x%x", addr, size);
   Fatal("GPU access outside linear memory and VRAM", addr);
 }
 
-uint8_t* RawPhysicalPointer(uint32_t paddr, uint32_t size) {
+uint8_t* PhysicalPointer(uint32_t paddr, uint32_t size) {
   EnsureBases();
   const uint32_t from_linear = paddr - kLinearToPhys;
   const uint32_t from_vram = paddr + kVramToPhys;
@@ -187,18 +171,11 @@ uint8_t* RawPhysicalPointer(uint32_t paddr, uint32_t size) {
   const bool vram =
       Inside(gVramBase, kRegionOrigSize[REGION_VRAM], from_vram, size);
   if (linear != vram) {
-    auto* p = reinterpret_cast<uint8_t*>(linear ? from_linear : from_vram);
-    return p;
+    return reinterpret_cast<uint8_t*>(linear ? from_linear : from_vram);
   }
   RDebug::Printf("OOT3D gpu physical range 0x%08x size 0x%x (linear %d, vram %d)", paddr,
                  size, linear, vram);
   Fatal("PICA address outside GPU memory or ambiguous", paddr);
-}
-
-uint8_t* PhysicalPointer(uint32_t addr, uint32_t size) {
-  auto* p = RawPhysicalPointer(addr, size);
-  if (!trace::Counting()) return p;
-  return trace::Read(trace::command_read ? trace::commands : trace::resources, p, size);
 }
 
 void MemoryFill(uint32_t start, uint32_t value, uint32_t end,

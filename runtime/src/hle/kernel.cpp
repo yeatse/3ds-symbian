@@ -1,7 +1,6 @@
 #include "hle/kernel.h"
 
 #include "hle/wait_refs.h"
-#include "gpu/perf_stats.h"
 #include "runtime.h"
 
 namespace oot3d {
@@ -13,7 +12,6 @@ constexpr uint32_t kHandleBase = 0x1000;
 constexpr TInt kMaxThreads = 32;
 
 RMutex gLock;
-RelayTiming gRelay;
 KObject* gHandles[kMaxHandles];
 KThread* gThreads[kMaxThreads];
 TInt gThreadCount = 0;
@@ -47,10 +45,6 @@ void WakeReady(const KObject* changed) {
   for (auto* t : AllThreads()) {
     if (!t->waiting || t->notified || t->arbiter_address) continue;
     if (ReadyOnChange(t, t->wait_objects, t->wait_all, changed)) {
-      if (gpu::PerfDetailed() && changed && changed->type() == KType::kEvent &&
-          static_cast<const KEvent*>(changed)->relay) {
-        t->relay_signal_us = gpu::PerfNowUs();
-      }
       t->notified = true;
       t->wake.Signal();
     }
@@ -75,17 +69,7 @@ static void Block(TInt timeout) {
   } else {
     err = t->wake.Wait(timeout);
   }
-  const auto resumed = !err && gpu::PerfDetailed() ? gpu::PerfNowUs() : 0;
   Lock();
-  if (t->relay_signal_us && resumed >= t->relay_signal_us) {
-    const auto acquired = gpu::PerfNowUs();
-    if (acquired >= resumed) {
-      ++gRelay.samples;
-      gRelay.dispatch += resumed - t->relay_signal_us;
-      gRelay.relock += acquired - resumed;
-    }
-  }
-  t->relay_signal_us = 0;
   t->waiting = false;
   if (err == KErrTimedOut && t->notified) {
     // A signal arrived between timeout and reacquiring the lock.
@@ -170,14 +154,6 @@ void AddExitedGuestCpuUs(int64_t cpu_us) {
   if (cpu_us > 0) {
     gExitedGuestCpuUs += cpu_us;
   }
-}
-
-RelayTiming TakeRelayTiming() {
-  Lock();
-  const auto result = gRelay;
-  gRelay = {};
-  Unlock();
-  return result;
 }
 
 int64_t GuestCpuTimeUs() {

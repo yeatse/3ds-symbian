@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 
 #include "gpu/perf_stats.h"
 #include "runtime.h"
@@ -275,23 +274,6 @@ void Start(int delay_s) {
   gSampler.SetPriority(EPriorityRealTime);
   gStarted = true;
   gSampler.Resume();
-}
-
-bool Enabled() { return gStarted; }
-
-void WriteInfo(const char* text) {
-  if (!gStarted || !text) return;
-  RFs fs;
-  RFile file;
-  _LIT(KPath, "E:\\oot3d\\gl_info.txt");
-  if (fs.Connect() != KErrNone) return;
-  if (file.Replace(fs, KPath, EFileWrite) == KErrNone) {
-    const TInt err = file.Write(TPtrC8(reinterpret_cast<const TUint8*>(text),
-                                       static_cast<TInt>(std::strlen(text))));
-    if (err != KErrNone) RDebug::Printf("OOT3D gl_info write error %d", err);
-    file.Close();
-  }
-  fs.Close();
 }
 
 void Stop() {

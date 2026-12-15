@@ -5,28 +5,23 @@
 #include "gpu/renderer.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include <EGL/egl.h>
 #include <e32debug.h>
 
 #include "gpu/geometry.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/program_hash.h"
 #include "gpu/gpu.h"
-#include "gpu/trace.h"
-#include "gpu/stream_group.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
 #include "gpu/shader_dump.h"
 #include "gpu/tev_shader_gen.h"
 #include "gpu/vertex_cache.h"
 #include "gpu/vshader_trans.h"
-#include "cpu_profile.h"
 #include "runtime.h"
 
 namespace oot3d::gpu {
@@ -120,7 +115,6 @@ struct GlStateCache {
   GLuint element_buffer = 0;
   void BindElements(GLuint id) {
     if (element_buffer == id) return;
-    if (trace::Counting()) ++trace::calls.buffer;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, id);
     element_buffer = id;
   }
@@ -128,7 +122,6 @@ struct GlStateCache {
   GLuint array_buffer = 0;
   void BindArray(GLuint id) {
     if (array_buffer == id) return;
-    if (trace::Counting()) ++trace::calls.buffer;
     glBindBuffer(GL_ARRAY_BUFFER, id);
     array_buffer = id;
   }
@@ -203,7 +196,6 @@ struct GlStateCache {
 
   void BindFramebuffer(GLuint next) {
     if (!fbo_valid || fbo != next) {
-      if (trace::Counting()) ++trace::calls.fbo;
       glBindFramebuffer(GL_FRAMEBUFFER, next);
       fbo = next;
       fbo_valid = true;
@@ -212,7 +204,6 @@ struct GlStateCache {
 
   void UseProgram(GLuint id) {
     if (!program_valid || program != id) {
-      if (trace::Counting()) ++trace::calls.program;
       glUseProgram(id);
       program = id;
       program_valid = true;
@@ -234,7 +225,6 @@ struct GlStateCache {
     ActiveTexture(unit);
     if (cube) {
       if (!texcube0_valid || texcube0 != texture) {
-        if (trace::Counting()) ++trace::calls.texture;
         glBindTexture(GL_TEXTURE_CUBE_MAP, texture);
         texcube0 = texture;
         texcube0_valid = true;
@@ -243,13 +233,11 @@ struct GlStateCache {
     }
     if (unit < 5) {
       if (!tex2d_valid[unit] || tex2d[unit] != texture) {
-        if (trace::Counting()) ++trace::calls.texture;
         glBindTexture(GL_TEXTURE_2D, texture);
         tex2d[unit] = texture;
         tex2d_valid[unit] = true;
       }
     } else {
-      if (trace::Counting()) ++trace::calls.texture;
       glBindTexture(GL_TEXTURE_2D, texture);
     }
   }
@@ -257,7 +245,6 @@ struct GlStateCache {
   void EnableAttrib(int location) {
     const uint32_t bit = 1u << location;
     if (!attrib_mask_valid || !(attrib_enabled_mask & bit)) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glEnableVertexAttribArray(location);
       attrib_enabled_mask |= bit;
     }
@@ -266,7 +253,6 @@ struct GlStateCache {
   void DisableAttrib(int location) {
     const uint32_t bit = 1u << location;
     if (!attrib_mask_valid || (attrib_enabled_mask & bit)) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glDisableVertexAttribArray(location);
       attrib_enabled_mask &= ~bit;
     }
@@ -278,7 +264,6 @@ std::vector<Alias> gAliases;
 std::unordered_map<uint64_t, Program> gPrograms;
 std::unordered_map<uint64_t, uint32_t> gDecisionMasks;
 GlStateCache gGl;
-bool gTopHalfScale = true;
 bool gBottomVisible = false;
 uint32_t gCodeGeneration = ~0u;
 uint64_t gCodeHash = 0;
@@ -355,10 +340,10 @@ Target& GetTarget(const uint32_t* regs) {
   const uint32_t height = Bits(dims, 12, 10) + 1;
   const uint32_t color_format = Bits(regs[kRegColorBufferFormat], 16, 3);
   const uint32_t depth_format = Bits(regs[kRegDepthBufferFormat], 0, 2);
-  uint8_t* color = RawPhysicalPointer(regs[kRegColorBufferLoc] << 3,
+  uint8_t* color = PhysicalPointer(regs[kRegColorBufferLoc] << 3,
                                    width * height * BytesPerPixel(color_format));
   uint8_t* depth = regs[kRegDepthBufferLoc]
-                       ? RawPhysicalPointer(regs[kRegDepthBufferLoc] << 3, width * height * 2)
+                       ? PhysicalPointer(regs[kRegDepthBufferLoc] << 3, width * height * 2)
                        : nullptr;
   for (Target& t : gTargets) {
     if (t.color == color && t.width == width && t.height == height) {
@@ -374,24 +359,22 @@ Target& GetTarget(const uint32_t* regs) {
   t.depth = depth;
   t.width = width;
   t.height = height;
-  t.scale_x = (gTopHalfScale && width == 480 && height == 400) ? 2 : 1;
+  // The game renders the top screen with 2x horizontal AA; draw it at 1x.
+  t.scale_x = (width == 480 && height == 400) ? 2 : 1;
   t.fb_width = width / t.scale_x;
   t.fb_height = height;
   t.is_bottom = (width == 240 && height == 320);
   t.color_format = color_format;
   t.depth_format = depth_format;
   glGenTextures(1, &t.texture);
-  if (trace::Counting()) ++trace::calls.texture;
   glBindTexture(GL_TEXTURE_2D, t.texture);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  if (trace::Counting()) ++trace::calls.upload;
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t.fb_width, t.fb_height, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, nullptr);
   glGenFramebuffers(1, &t.fbo);
-  if (trace::Counting()) ++trace::calls.fbo;
   glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                          t.texture, 0);
@@ -559,9 +542,8 @@ const Program& GetProgram(const PicaState& state) {
   const bool detailed = PerfDetailed();
   const uint64_t compile_t0 = detailed ? PerfNowUs() : 0;
   if (PerfEnabled()) {
-    auto& acc = PerfAccum();
-    ++acc.compiles;
-    acc.total_programs = static_cast<uint32_t>(gPrograms.size()) + 1u;
+    ++PerfAccum().compiles;
+    gPerfGauges.total_programs = gPrograms.size() + 1;
   }
   Program p;
   const std::string vs_source =
@@ -669,25 +651,16 @@ const Program& GetProgram(const PicaState& state) {
     const std::string name = "u_tex" + std::to_string(i);
     p.tex[i] = glGetUniformLocation(p.id, name.c_str());
     if (p.tex[i] >= 0) {
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        glUniform1i(p.tex[i], i);
-      }
+      glUniform1i(p.tex[i], i);
     }
   }
   p.fog_sampler = glGetUniformLocation(p.id, "u_fog");
   if (p.fog_sampler >= 0) {
-    if (trace::UniformEnabled()) {
-      if (trace::Counting()) ++trace::calls.uniforms;
-      glUniform1i(p.fog_sampler, kFogUnit);
-    }
+    glUniform1i(p.fog_sampler, kFogUnit);
   }
   p.lights = glGetUniformLocation(p.id, "u_lights");
   if (p.lights >= 0) {
-    if (trace::UniformEnabled()) {
-      if (trace::Counting()) ++trace::calls.uniforms;
-      glUniform1i(p.lights, 4);
-    }
+    glUniform1i(p.lights, 4);
   }
   p.gas = glGetUniformLocation(p.id, "u_gas");
   p.fog_color = glGetUniformLocation(p.id, "u_fog_color");
@@ -702,32 +675,6 @@ const Program& GetProgram(const PicaState& state) {
 void Rgba(uint32_t v, GLfloat* out) {
   for (int i = 0; i < 4; ++i) {
     out[i] = Bits(v, 8 * i, 8) / 255.0f;
-  }
-}
-
-enum class UniformKind { Constants, Bones, Misc };
-
-// Times one glUniform call when per-draw timing is on.
-template <typename Call>
-inline void TimedUniform(UniformKind kind, uint32_t rows, Call call) {
-  if (!PerfDrawTiming()) {
-    call();
-    return;
-  }
-  const uint64_t start = PerfNowUs();
-  call();
-  const uint64_t us = PerfNowUs() - start;
-  auto& u = PerfAccum().uni;
-  switch (kind) {
-    case UniformKind::Constants:
-      ++u.c_calls, u.c_rows += rows, u.c_us += us;
-      break;
-    case UniformKind::Bones:
-      ++u.bone_calls, u.bone_rows += rows, u.bone_us += us;
-      break;
-    case UniformKind::Misc:
-      ++u.misc_calls, u.misc_us += us;
-      break;
   }
 }
 
@@ -759,24 +706,17 @@ void SetUniforms(Program& p, const PicaState& state) {
             const std::string name = (p.constants.split_skin ? "cs[" : "c[") +
                                      std::to_string(first) + "]";
             encoded = glGetUniformLocation(p.id, name.c_str()) + 2;
-            if (PerfEnabled()) ++PerfAccum().range_queries;
           }
           if (encoded > 1) location = encoded - 2;
           else first = 0;
         } else {
           first = 0;
         }
-        if (trace::UniformEnabled()) {
-          if (trace::Counting()) ++trace::calls.uniforms;
-          TimedUniform(UniformKind::Constants, upload_rows - first, [&] {
-            glUniform4fv(location, upload_rows - first, &p.packed[first][0]);
-          });
-        }
+        glUniform4fv(location, upload_rows - first, &p.packed[first][0]);
         if (PerfEnabled()) {
           auto& acc = PerfAccum();
           acc.uniform_rows += upload_rows - first;
           acc.saved_rows += p.c_count - upload_rows + first;
-          acc.prefix_rows += first;
         }
       }
     }
@@ -786,12 +726,7 @@ void SetUniforms(Program& p, const PicaState& state) {
     p.bone_valid = true;
     p.bone_generation = state.bone_generation;
     if (p.cb >= 0 && p.cb_count > 0) {
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Bones, p.cb_count, [&] {
-          glUniform4fv(p.cb, p.cb_count, &state.uniforms[p.constants.bone_base][0]);
-        });
-      }
+      glUniform4fv(p.cb, p.cb_count, &state.uniforms[p.constants.bone_base][0]);
     }
     if (p.cn >= 0 && p.cn_count > 0) {
       GLfloat norms[kSkinBoneRows][3];
@@ -804,10 +739,7 @@ void SetUniforms(Program& p, const PicaState& state) {
         norms[i][1] = row[1];
         norms[i][2] = row[2];
       }
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Bones, rows, [&] { glUniform3fv(p.cn, rows, &norms[0][0]); });
-      }
+      glUniform3fv(p.cn, rows, &norms[0][0]);
     }
   }
   const bool first = !p.misc_valid;
@@ -822,15 +754,9 @@ void SetUniforms(Program& p, const PicaState& state) {
       p.cached_depth_regs[1] = ds;
       p.cached_depth_regs[2] = doff;
       if (dt) {
-        if (trace::UniformEnabled()) {
-          if (trace::Counting()) ++trace::calls.uniforms;
-          TimedUniform(UniformKind::Misc, 1, [&] { glUniform2f(p.depth, Float24(ds), Float24(doff)); });
-        }
+        glUniform2f(p.depth, Float24(ds), Float24(doff));
       } else {
-        if (trace::UniformEnabled()) {
-          if (trace::Counting()) ++trace::calls.uniforms;
-          TimedUniform(UniformKind::Misc, 1, [&] { glUniform2f(p.depth, -1, 0); });
-        }
+        glUniform2f(p.depth, -1, 0);
       }
     }
   }
@@ -849,10 +775,7 @@ void SetUniforms(Program& p, const PicaState& state) {
       for (int i = 0; i < p.constant_count; ++i) {
         Rgba(p.cached_const_regs[i], constants[i]);
       }
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Misc, 1, [&] { glUniform4fv(p.constant, p.constant_count, &constants[0][0]); });
-      }
+      glUniform4fv(p.constant, p.constant_count, &constants[0][0]);
     }
   }
   if (p.buffer_color >= 0) {
@@ -861,20 +784,14 @@ void SetUniforms(Program& p, const PicaState& state) {
       p.cached_buffer_color = buf;
       GLfloat buffer[4];
       Rgba(buf, buffer);
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Misc, 1, [&] { glUniform4fv(p.buffer_color, 1, buffer); });
-      }
+      glUniform4fv(p.buffer_color, 1, buffer);
     }
   }
   if (p.alpha_ref >= 0) {
     const uint32_t aref = Bits(regs[kRegAlphaTest], 8, 8);
     if (first || p.cached_alpha_ref_val != aref) {
       p.cached_alpha_ref_val = aref;
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Misc, 1, [&] { glUniform1f(p.alpha_ref, static_cast<GLfloat>(aref)); });
-      }
+      glUniform1f(p.alpha_ref, static_cast<GLfloat>(aref));
     }
   }
   if (p.border >= 0 && p.border_count > 0) {
@@ -891,10 +808,7 @@ void SetUniforms(Program& p, const PicaState& state) {
       for (int i = 0; i < p.border_count; ++i) {
         Rgba(p.cached_border_regs[i], border[i]);
       }
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Misc, 1, [&] { glUniform4fv(p.border, p.border_count, &border[0][0]); });
-      }
+      glUniform4fv(p.border, p.border_count, &border[0][0]);
     }
   }
   if (p.fog_color >= 0) {
@@ -903,10 +817,7 @@ void SetUniforms(Program& p, const PicaState& state) {
       p.cached_fog_color = fcol;
       GLfloat fog[4];
       Rgba(fcol, fog);
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Misc, 1, [&] { glUniform3fv(p.fog_color, 1, fog); });
-      }
+      glUniform3fv(p.fog_color, 1, fog);
     }
   }
   if (p.gas >= 0) {
@@ -917,10 +828,7 @@ void SetUniforms(Program& p, const PicaState& state) {
       p.cached_gas_regs[0] = gmax;
       p.cached_gas_regs[1] = gatt;
       const float peak = Half(gmax);
-      if (trace::UniformEnabled()) {
-        if (trace::Counting()) ++trace::calls.uniforms;
-        TimedUniform(UniformKind::Misc, 1, [&] { glUniform2f(p.gas, (peak > 0 ? 1.f / peak : 1.f), Half(gatt)); });
-      }
+      glUniform2f(p.gas, (peak > 0 ? 1.f / peak : 1.f), Half(gatt));
     }
   }
   p.misc_valid = true;
@@ -940,7 +848,6 @@ void BindLights(const PicaState& state) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (trace::Counting()) ++trace::calls.upload;
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 32, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, nullptr);
   } else {
@@ -954,7 +861,6 @@ void BindLights(const PicaState& state) {
       for (int x = 0; x < 256; ++x) {
         PackLightLut(row + 4 * x, state.lighting_lut[j][x]);
       }
-      if (trace::Counting()) ++trace::calls.upload;
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, j, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE,
                       row);
     }
@@ -979,7 +885,6 @@ void BindLights(const PicaState& state) {
       PackVector(data + 28, Float24(r[10] << 4), Float24(r[11] << 4), 0);
     }
     if (first || std::memcmp(row, last, sizeof(row))) {
-      if (trace::Counting()) ++trace::calls.upload;
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 24, 256, 1, GL_RGBA,
                       GL_UNSIGNED_BYTE, row);
       std::memcpy(last, row, sizeof(row));
@@ -1015,11 +920,9 @@ void BindFog(const PicaState& state) {
       GasColor(table + 4 * i, state.gas_lut, i);
     }
     if (alloc_fmt == GL_RGBA) {
-      if (trace::Counting()) ++trace::calls.upload;
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA,
                       GL_UNSIGNED_BYTE, table);
     } else {
-      if (trace::Counting()) ++trace::calls.upload;
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA,
                    GL_UNSIGNED_BYTE, table);
       alloc_fmt = GL_RGBA;
@@ -1060,11 +963,9 @@ void BindFog(const PicaState& state) {
     factors[i] = static_cast<uint8_t>(f * 255.0f + 0.5f);
   }
   if (alloc_fmt == GL_LUMINANCE) {
-    if (trace::Counting()) ++trace::calls.upload;
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kFogTexels, 1, GL_LUMINANCE,
                     GL_UNSIGNED_BYTE, factors);
   } else {
-    if (trace::Counting()) ++trace::calls.upload;
     glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, kFogTexels, 1, 0,
                  GL_LUMINANCE, GL_UNSIGNED_BYTE, factors);
     alloc_fmt = GL_LUMINANCE;
@@ -1130,10 +1031,7 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
   const GLsizei vh = static_cast<GLsizei>(half_h * 2 + 0.5f);
   if (!gGl.viewport_valid || gGl.vx != vx || gGl.vy != vy || gGl.vw != vw ||
       gGl.vh != vh) {
-    if (trace::mode == trace::Small)
-      glViewport(vx / 2, vy / 2, vw / 2, vh / 2);
-    else
-      glViewport(vx, vy, vw, vh);
+    glViewport(vx, vy, vw, vh);
     gGl.vx = vx;
     gGl.vy = vy;
     gGl.vw = vw;
@@ -1146,11 +1044,9 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
       (cull_bits == 1 || cull_bits == 2) ? static_cast<uint8_t>(cull_bits) : 0;
   if (!gGl.cull_valid || gGl.cull_mode != desired_cull) {
     if (desired_cull == 0) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glDisable(GL_CULL_FACE);
     } else {
       if (!gGl.cull_valid || gGl.cull_mode == 0) {
-        if (trace::Counting()) ++trace::calls.toggle;
         glEnable(GL_CULL_FACE);
       }
       glCullFace(desired_cull == 1 ? GL_FRONT : GL_BACK);
@@ -1174,7 +1070,6 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
     const GLsizei sw = sx2 >= sx ? (sx2 - sx + 1) : 0;
     const GLsizei sh = y2 - y1 + 1;
     if (!gGl.scissor_mode_valid || !gGl.scissor_enabled) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glEnable(GL_SCISSOR_TEST);
       gGl.scissor_mode_valid = true;
       gGl.scissor_enabled = true;
@@ -1194,7 +1089,6 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
       LogOnce(&logged, "exclusive scissor ignored", scissor);
     }
     if (!gGl.scissor_mode_valid || gGl.scissor_enabled) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glDisable(GL_SCISSOR_TEST);
       gGl.scissor_mode_valid = true;
       gGl.scissor_enabled = false;
@@ -1214,10 +1108,8 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
   const bool depth_enable = (mask & 1) != 0;
   if (!gGl.depth_test_valid || gGl.depth_test_enabled != depth_enable) {
     if (depth_enable) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glEnable(GL_DEPTH_TEST);
     } else {
-      if (trace::Counting()) ++trace::calls.toggle;
       glDisable(GL_DEPTH_TEST);
     }
     gGl.depth_test_enabled = depth_enable;
@@ -1246,10 +1138,8 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
         static bool logged = false;
         LogOnce(&logged, "stencil test without a stencil buffer", stencil);
       }
-      if (trace::Counting()) ++trace::calls.toggle;
       glEnable(GL_STENCIL_TEST);
     } else {
-      if (trace::Counting()) ++trace::calls.toggle;
       glDisable(GL_STENCIL_TEST);
     }
     gGl.stencil_enabled = stencil_enable;
@@ -1286,10 +1176,8 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
   const bool blend_enable = (operation & 0x100) != 0;
   if (!gGl.blend_mode_valid || gGl.blend_enabled != blend_enable) {
     if (blend_enable) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glEnable(GL_BLEND);
     } else {
-      if (trace::Counting()) ++trace::calls.toggle;
       glDisable(GL_BLEND);
     }
     gGl.blend_enabled = blend_enable;
@@ -1346,18 +1234,13 @@ constexpr uint32_t kIndexBudget = 2u << 20;
 constexpr uint32_t kIndexMaxEntries = 512;
 constexpr uint32_t kIndexEvictFrames = 180;
 
-bool gVertexCache = true;
 uint32_t gVertexFrame = 1;
 uint32_t gVertexBytes = 0;
 std::unordered_map<uint64_t, VertexBuffer> gVertexBuffers;
 
-bool gIndexCache = false;
-int gStreamPolicy = 2;
 struct ElementBuffer : IndexSnapshot {
   GLuint id = 0;
   bool eligible = false;
-  bool extended = false;
-  bool grouped = false;
   uint32_t buffered_frame = 0;
 };
 uint32_t gIndexBytes = 0;
@@ -1370,31 +1253,27 @@ void DropElements(ElementBuffer& entry) {
   entry.id = 0;
 }
 
+uint64_t IndexKey(uintptr_t addr, uint32_t count, bool shorts) {
+  return (uint64_t{addr} << 32) | (count << 1) | shorts;
+}
+
 uint32_t IndexLimit(const uint8_t* data, uint32_t count, bool shorts,
                     ElementBuffer** stable, ElementBuffer** tracked) {
   const uint32_t size = count * (shorts ? 2u : 1u);
   const auto addr = reinterpret_cast<uintptr_t>(data);
-  const bool cacheable =
-      gIndexCache && CacheIndexRange(addr, count, shorts, gStreamPolicy == 2);
   const bool perf = PerfEnabled();
-  if (!cacheable || gIndices.empty()) {
+  const auto it = CacheIndexRange(addr, count, shorts)
+                      ? gIndices.find(IndexKey(addr, count, shorts))
+                      : gIndices.end();
+  if (it == gIndices.end() || !it->second.eligible) {
     if (perf) PerfAccum().index_scan_bytes += size;
-    return MaxIndexFast(data, count, shorts);
-  }
-  const uint64_t key = (uint64_t{addr} << 32) | (count << 1) | shorts;
-  auto it = gIndices.find(key);
-  if (it == gIndices.end() || !it->second.eligible ||
-      (it->second.extended && gStreamPolicy != 2) ||
-      (it->second.grouped && !gGroupStreams)) {
-    if (perf) PerfAccum().index_scan_bytes += size;
-    return MaxIndexFast(data, count, shorts);
+    return MaxIndex(data, count, shorts);
   }
   auto& entry = it->second;
   *tracked = &entry;
   if (perf) PerfAccum().index_cmp_bytes += size;
   const bool next_frame = entry.snapshot.frame != gVertexFrame;
-  const bool matched = entry.UpdateFast(data, count, shorts, gVertexFrame);
-  if (matched) {
+  if (entry.Update(data, count, shorts, gVertexFrame)) {
     if (perf) PerfAccum().index_reuse += count;
     if (entry.id || next_frame) *stable = &entry;
   } else {
@@ -1416,10 +1295,9 @@ void DropBuffer(VertexBuffer& entry) {
   }
 }
 
-GLuint BindStaticStream(const uint8_t* data, uint32_t bytes,
-                        const StreamGroup* group = nullptr) {
+GLuint BindStaticStream(const uint8_t* data, uint32_t bytes) {
   const auto address = reinterpret_cast<uintptr_t>(data);
-  const uint64_t key = (uint64_t{address} << 32) | bytes | (group ? 0x80000000u : 0);
+  const uint64_t key = (uint64_t{address} << 32) | bytes;
   auto it = gVertexBuffers.find(key);
   if (it == gVertexBuffers.end()) {
     if (gVertexBytes + bytes > kVertexBudget ||
@@ -1430,30 +1308,18 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes,
     gVertexBytes += bytes;
   }
   auto& entry = it->second;
-  const auto version = group ? 0 : gDirtyPages.Version(address, bytes);
-  // Always compare the complete group, including on alternate replay passes.
-  const bool clean = !group && !(address & 3) &&
-                     entry.validation.Clean(version, gVertexFrame, gDrawFrame) &&
-                     entry.id;
+  const auto version = gDirtyPages.Version(address, bytes);
   VertexSnapshot::Use use;
-  if (clean && gCacheMode == 1) {
+  // Packed (unaligned) streams are always compared.
+  if (!(address & 3) &&
+      entry.validation.Clean(version, gVertexFrame, gDrawFrame) && entry.id) {
     entry.snapshot.frame = gVertexFrame;
     use = VertexSnapshot::Use::Reuse;
   } else {
-    use = group ? group->Observe(entry.snapshot, gVertexFrame, entry.id != 0)
-                : entry.snapshot.ObserveFast(data, bytes, gVertexFrame, entry.id != 0);
-    const bool changed = use == VertexSnapshot::Use::Client;
-    if (clean && changed) RDebug::Printf("OOT3D cache audit vertex miss %u", bytes);
-    if (!group && (!clean || changed))
-      entry.validation.Record(version, gVertexFrame, !changed, bytes);
-    if (PerfEnabled()) {
-      auto& acc = PerfAccum();
-      acc.vbo_check_bytes += bytes;
-      if (entry.validation.reason == Validation::Gap) acc.gap_bytes += bytes;
-      if (entry.validation.reason == Validation::Page) acc.page_bytes += bytes;
-      if (entry.validation.reason == Validation::Periodic)
-        acc.periodic_bytes += bytes;
-    }
+    use = entry.snapshot.Observe(data, bytes, gVertexFrame, entry.id != 0);
+    entry.validation.Record(version, gVertexFrame,
+                            use != VertexSnapshot::Use::Client, bytes);
+    if (PerfEnabled()) PerfAccum().vbo_check_bytes += bytes;
   }
   if (use == VertexSnapshot::Use::Client) {
     DropBuffer(entry);
@@ -1463,7 +1329,6 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes,
     glGenBuffers(1, &entry.id);
     if (!entry.id) Fatal("generate vertex buffer", bytes);
     gGl.BindArray(entry.id);
-    if (trace::Counting()) ++trace::calls.upload;
     glBufferData(GL_ARRAY_BUFFER, bytes, entry.snapshot.bytes.data(), GL_STATIC_DRAW);
     CheckGl("vertex buffer upload");
     if (PerfEnabled()) PerfAccum().vbo_upload_bytes += bytes;
@@ -1474,12 +1339,10 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes,
   return entry.id;
 }
 
-enum class Storage { Client, Aligned, Packed, Grouped };
-
-// Binds every vertex attribute for vertices [0, vertex_end).
-Storage SetAttributes(const PicaState& state, const Program& p,
-                      uint32_t vertex_end, Attribute* inputs = nullptr,
-                      bool indexed = false) {
+// Binds every vertex attribute for vertices [0, vertex_end), or fills `inputs`
+// for the geometry stage. True when every array comes from a vertex buffer.
+bool SetAttributes(const PicaState& state, const Program& p,
+                   uint32_t vertex_end, Attribute* inputs = nullptr) {
   const uint32_t* regs = state.regs;
   const uint32_t base = (regs[kRegAttribBufferBase] & 0x1FFFFFFE) << 3;
   const uint64_t formats =
@@ -1489,46 +1352,10 @@ Storage SetAttributes(const PicaState& state, const Program& p,
   const uint32_t count = Bits(regs[kRegAttribFormatHigh], 28, 4) + 1;
   const uint64_t map =
       static_cast<uint64_t>(regs[kRegVsAttribMapHigh]) << 32 | regs[kRegVsAttribMapLow];
-  Storage storage = Storage::Aligned;
+  bool buffered = true;
   const bool count_vbuf = !inputs && PerfEnabled();
   bool bound[16] = {};
-  StreamGroup group;
-  const bool combine = gGroupStreams && indexed && !inputs && gVertexCache &&
-                       gIndexCache && gStreamPolicy == 2 &&
-                       regs[kRegNumVertices] >= 128 &&
-                       group.Plan(regs, p.location, vertex_end);
-  if (combine) {
-    group.Resolve(PhysicalPointer);
-    const auto buffer = BindStaticStream(group.sources[0], group.bytes, &group);
-    storage = buffer ? Storage::Grouped : Storage::Client;
-    if (!buffer) gGl.BindArray(0);
-    for (unsigned i = 0; i < group.used; ++i) {
-      const auto& s = group.slices[i];
-      const void* ptr = buffer ? reinterpret_cast<const void*>(s.offset) : group.sources[i];
-      gGl.EnableAttrib(s.location);
-      bound[s.location] = true;
-      if (!gGl.bindings[s.location].ReuseArray(
-              buffer, ptr, s.format, s.size, s.stride)) {
-        if (trace::Counting()) ++trace::calls.attrib;
-        glVertexAttribPointer(s.location, s.size, AttribType(s.format),
-                              GL_FALSE, s.stride, ptr);
-      }
-      if (count_vbuf) PerfAccum().vbuf_bytes += s.bytes;
-    }
-    if (buffer) {
-      if (trace::Counting()) {
-        ++trace::calls.group_draws;
-        trace::calls.group_indices += regs[kRegNumVertices];
-        trace::calls.group_bytes += group.bytes;
-      }
-      if (PerfEnabled()) {
-        ++PerfAccum().group_draws;
-        PerfAccum().group_indices += regs[kRegNumVertices];
-        PerfAccum().group_bytes += group.bytes;
-      }
-    }
-  }
-  for (uint32_t j = 0; !combine && j < 12; ++j) {
+  for (uint32_t j = 0; j < 12; ++j) {
     const uint32_t* loader = regs + kRegAttribLoader0 + 3 * j;
     const uint32_t components = Bits(loader[2], 28, 4);
     const uint32_t stride = Bits(loader[2], 16, 8);
@@ -1575,19 +1402,16 @@ Storage SetAttributes(const PicaState& state, const Program& p,
     const uint32_t length = (vertex_end - 1) * stride + extent;
     const uint8_t* stream = PhysicalPointer(start, length);
     GLuint buffer = 0;
-    const bool packed = (start & 3) && gStreamPolicy && stride == 3 &&
-                        extent == 3 && used == 1 && fields[0].format <= 1 &&
-                        fields[0].size == 3 && !fields[0].offset;
-    if (gVertexCache && stride >= extent && (!(start & 3) || packed) &&
+    // Byte triples may start anywhere; other streams must be word aligned.
+    const bool packed = stride == 3 && extent == 3 && used == 1 &&
+                        fields[0].format <= 1 && fields[0].size == 3;
+    if (stride >= extent && (!(start & 3) || packed) &&
         length >= 1024 && length <= 128 * 1024) {
       buffer = BindStaticStream(stream, length);
     }
     if (!buffer) {
-      storage = Storage::Client;
+      buffered = false;
       gGl.BindArray(0);
-    } else if (packed) {
-      if (storage != Storage::Client) storage = Storage::Packed;
-      if (trace::Counting()) trace::calls.packed_bytes += length;
     }
     for (unsigned i = 0; i < used; ++i) {
       const auto& field = fields[i];
@@ -1596,11 +1420,8 @@ Storage SetAttributes(const PicaState& state, const Program& p,
                                : stream + field.offset;
       if (!gGl.bindings[field.location].ReuseArray(
               buffer, ptr, field.format, field.size, stride)) {
-        if (trace::AttribEnabled()) {
-          if (trace::Counting()) ++trace::calls.attrib;
-          glVertexAttribPointer(field.location, field.size, AttribType(field.format),
-                                GL_FALSE, stride, ptr);
-        }
+        glVertexAttribPointer(field.location, field.size, AttribType(field.format),
+                              GL_FALSE, stride, ptr);
       }
     }
     if (count_vbuf) {
@@ -1618,49 +1439,22 @@ Storage SetAttributes(const PicaState& state, const Program& p,
       }
       gGl.DisableAttrib(location);
       if (!gGl.bindings[location].ReuseFixed(state.fixed[attr])) {
-        if (trace::AttribEnabled()) {
-          if (trace::Counting()) ++trace::calls.attrib;
-          glVertexAttrib4fv(location, state.fixed[attr]);
-        }
+        glVertexAttrib4fv(location, state.fixed[attr]);
       }
       bound[location] = true;
     }
   }
-  if (inputs) return Storage::Client;
+  if (inputs) return false;
   for (int location = 0; location < gMaxAttribs; ++location) {
     if (!bound[location]) {
       gGl.DisableAttrib(location);
     }
   }
   gGl.attrib_mask_valid = true;
-  return storage;
+  return buffered;
 }
 
 }  // namespace
-
-void trace::ClearTargets() {
-  if (trace::Counting()) ++trace::calls.toggle;
-  glDisable(GL_SCISSOR_TEST);
-  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  glDepthMask(GL_TRUE);
-  glStencilMask(0xff);
-  for (auto& t : gTargets) {
-    if (t.is_bottom) continue;
-    if (trace::Counting()) ++trace::calls.fbo;
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-  }
-  InvalidateGlState();
-}
-
-void SetIndexCache(bool enabled) { gIndexCache = enabled; }
-
-void SetVertexCache(bool enabled) { gVertexCache = enabled; }
-void SetStreamPolicy(int policy) {
-  gStreamPolicy = policy == 1 || policy == 2 ? policy : 0;
-}
-
-void SetTopHalfScale(bool enabled) { gTopHalfScale = enabled; }
 
 void SetBottomVisible(bool visible) { gBottomVisible = visible; }
 
@@ -1688,107 +1482,9 @@ void InvalidateBoundTexture(GLuint texture) {
   }
 }
 
-// cmd_stats=4: program per draw this frame, and whether the draw could move
-// within a run of opaque depth-tested draws to the same target.
-struct ProgramUse {
-  uint32_t program, target;
-  bool opaque;
-  uint32_t c_count, cb_count, vs_bytes, fs_bytes;
-};
-std::vector<ProgramUse> gProgramUses;
-struct ProgramTotals {
-  uint32_t frames = 0, draws = 0, switches = 0, sorted = 0, opaque = 0, distinct = 0;
-} gProgramTotals;
-
-void NoteProgram(const uint32_t* regs, const Program& p, const Target& t) {
-  const uint32_t blend = regs[kRegBlendFunc];
-  const bool replace = !(regs[kRegColorOperation] & 0x100) ||
-                       ((blend & 0x707) == 0 && Bits(blend, 16, 4) == 1 &&
-                        Bits(blend, 20, 4) == 0 && Bits(blend, 24, 4) == 1 &&
-                        Bits(blend, 28, 4) == 0);
-  const uint32_t depth = regs[kRegDepthColorMask];
-  const uint32_t func = Bits(depth, 4, 3);
-  const bool opaque = replace && (depth & 1) && (depth & 0x1000) && (func == 4 || func == 5) &&
-                      !(regs[0x105] & 1);
-  gProgramUses.push_back({p.number, t.fbo, opaque, uint32_t(p.c_count), uint32_t(p.cb_count),
-                          p.vs_bytes, p.fs_bytes});
-}
-
-void ReportPrograms() {
-  auto& uses = gProgramUses;
-  if (uses.empty()) return;
-  auto& t = gProgramTotals;
-  ++t.frames;
-  t.draws += uses.size();
-  uint32_t last = ~0u;
-  std::vector<uint32_t> seen;
-  for (const auto& u : uses) {
-    t.switches += u.program != last;
-    last = u.program;
-    t.opaque += u.opaque;
-    if (std::find(seen.begin(), seen.end(), u.program) == seen.end()) seen.push_back(u.program);
-  }
-  t.distinct += seen.size();
-  // Stable sort by program inside each opaque run, starting from the program
-  // of the draw before the run.
-  last = ~0u;
-  for (size_t i = 0; i < uses.size();) {
-    if (!uses[i].opaque) {
-      t.sorted += uses[i].program != last;
-      last = uses[i++].program;
-      continue;
-    }
-    size_t j = i;
-    while (j < uses.size() && uses[j].opaque && uses[j].target == uses[i].target) ++j;
-    std::vector<uint32_t> run;
-    for (size_t k = i; k < j; ++k)
-      if (std::find(run.begin(), run.end(), uses[k].program) == run.end())
-        run.push_back(uses[k].program);
-    // The previous program first, then in order of first use.
-    const auto prev = std::find(run.begin(), run.end(), last);
-    t.sorted += run.size() - (prev != run.end());
-    if (prev != run.end()) std::rotate(run.begin(), prev, prev + 1);
-    last = run.back();
-    i = j;
-  }
-  if (t.frames % 100 == 0) {
-    RDebug::Printf("OOT3D programs frames=%u draws=%u switches=%u sorted=%u opaque=%u distinct=%u",
-                   t.frames, t.draws, t.switches, t.sorted, t.opaque, t.distinct);
-    char line[400];
-    int len = 0;
-    for (size_t i = 0; i < uses.size() && len < 380; ++i)
-      len += std::snprintf(line + len, sizeof(line) - len, "%s%u", uses[i].opaque ? " " : " *",
-                           uses[i].program);
-    RDebug::Printf("OOT3D programs sample%s", line);
-    // Size of each program used this frame, with its draws and switches into it.
-    std::vector<uint32_t> done;
-    for (const auto& u : uses) {
-      if (std::find(done.begin(), done.end(), u.program) != done.end()) continue;
-      done.push_back(u.program);
-      uint32_t draws = 0, entries = 0, prev = ~0u;
-      for (const auto& v : uses) {
-        if (v.program == u.program) {
-          ++draws;
-          entries += prev != u.program;
-        }
-        prev = v.program;
-      }
-      RDebug::Printf("OOT3D programs size p=%u c=%u cb=%u vs=%u fs=%u draws=%u entries=%u",
-                     u.program, u.c_count, u.cb_count, u.vs_bytes, u.fs_bytes, draws, entries);
-    }
-    t = ProgramTotals{};
-  }
-  uses.clear();
-}
-
 void EndFrame() {
-  if (ProgramStats()) ReportPrograms();
   gGl.BindElements(0);
-  if (gProgramOrdinal) {
-    ++gDrawFrame;
-  } else if (PerfEnabled()) {
-    ++PerfAccum().empty_presents;
-  }
+  if (gProgramOrdinal) ++gDrawFrame;
   gProgramOrdinal = 0;
   for (Target& t : gTargets) {
     if (t.drawn_this_frame) {
@@ -1840,24 +1536,6 @@ void InitRenderer() {
   RDebug::Printf("OOT3D gpu renderer: %s / packed depth-stencil %d",
                  reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
                  gHasPackedDepthStencil);
-  if (profile::Enabled()) {
-    std::string info = "renderer: ";
-    auto add = [&](const char* label, const GLubyte* s) {
-      info += label;
-      info += s ? reinterpret_cast<const char*>(s) : "(null)";
-      info += "\n";
-    };
-    add("", glGetString(GL_RENDERER));
-    add("vendor: ", glGetString(GL_VENDOR));
-    add("version: ", glGetString(GL_VERSION));
-    add("extensions: ", glGetString(GL_EXTENSIONS));
-    const EGLDisplay display = eglGetCurrentDisplay();
-    add("egl vendor: ", reinterpret_cast<const GLubyte*>(eglQueryString(display, EGL_VENDOR)));
-    add("egl version: ", reinterpret_cast<const GLubyte*>(eglQueryString(display, EGL_VERSION)));
-    add("egl extensions: ",
-        reinterpret_cast<const GLubyte*>(eglQueryString(display, EGL_EXTENSIONS)));
-    profile::WriteInfo(info.c_str());
-  }
   glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &gMaxAttribs);
   if (gMaxAttribs < 8) {
     Fatal("fewer than 8 vertex attributes", gMaxAttribs);
@@ -1866,28 +1544,6 @@ void InitRenderer() {
     gMaxAttribs = 16;
   }
 }
-
-namespace {
-template <typename Submit>
-inline void SubmitDraw(unsigned count, bool triangles, Submit submit) {
-  if (!trace::Counting()) {
-    submit(count);
-    return;
-  }
-  const unsigned n = trace::DrawCount(count, triangles);
-  const unsigned at = trace::calls.candidates;
-  auto mark = [at](trace::Stage stage) {
-    trace::segments.Mark({PerfNowUs(), PerfGpuCpuUs()}, stage, at);
-  };
-  if (trace::mode == trace::Profile) mark(trace::Prepare);
-  if (n) submit(n);
-  if (trace::mode == trace::Profile) {
-    mark(trace::DriverDraw);
-  } else if (trace::mode != trace::Capture && !(at & 15u)) {
-    mark(trace::Block);
-  }
-}
-}  // namespace
 
 void Draw(const PicaState& state, bool indexed) {
   const uint32_t* regs = state.regs;
@@ -1925,24 +1581,10 @@ void Draw(const PicaState& state, bool indexed) {
   const uint64_t t_prog0 = detailed ? PerfNowUs() : 0;
   Program& p = const_cast<Program&>(GetProgram(state));
   RecordProgramInfo(p);
-  if (ProgramStats()) NoteProgram(regs, p, target);
-  const bool switched = !gGl.program_valid || gGl.program != p.id;
   gGl.UseProgram(p.id);
-  const int64_t c_uni0 = detailed ? PerfGpuCpuUs() : 0;
   const uint64_t t_uni0 = detailed ? PerfNowUs() : 0;
   SetUniforms(p, state);
   const uint64_t t_tex0 = detailed ? PerfNowUs() : 0;
-  if (detailed) {
-    const int64_t c_uni1 = PerfGpuCpuUs();
-    auto& u = PerfAccum().uni;
-    const uint64_t cpu = c_uni0 >= 0 && c_uni1 >= c_uni0 ? c_uni1 - c_uni0 : 0;
-    u.cpu_us += cpu;
-    if (switched) {
-      ++u.switch_n;
-      u.switch_us += t_tex0 - t_uni0;
-      u.switch_cpu_us += cpu;
-    }
-  }
   for (uint32_t unit = 0; unit < 3; ++unit) {
     if (p.tex[unit] >= 0 && (regs[kRegTexUnitConfig] & (1u << unit))) {
       BindTexture(unit, regs);
@@ -1958,24 +1600,14 @@ void Draw(const PicaState& state, bool indexed) {
   }
   const uint64_t t_state0 = detailed ? PerfNowUs() : 0;
   SetFixedFunction(regs, target);
-  if (trace::mode == trace::Clip) {
-    if (!gGl.scissor_enabled) {
-      glEnable(GL_SCISSOR_TEST);
-      ++trace::calls.toggle;
-    }
-    glScissor(0, 0, 0, 0);
-    gGl.scissor_mode_valid = gGl.scissor_box_valid = false;
-  }
   const uint64_t t_attr0 = detailed ? PerfNowUs() : 0;
   if (detailed) {
     auto& acc = PerfAccum();
-    auto& peak = acc.peak;
-    const auto at = gProgramOrdinal;
-    acc.prog_us += peak.Record(DrawPeak::Program, at, p.number, t_prog0, t_uni0);
-    acc.uniform_us += peak.Record(DrawPeak::Uniforms, at, p.number, t_uni0, t_tex0);
-    acc.tex_us += peak.Record(DrawPeak::Texture, at, p.number, t_tex0, t_state0);
-    if (t_state0 >= t_lut0) acc.lut_us += t_state0 - t_lut0;
-    acc.state_us += peak.Record(DrawPeak::State, at, p.number, t_state0, t_attr0);
+    acc.prog_us += t_uni0 - t_prog0;
+    acc.uniform_us += t_tex0 - t_uni0;
+    acc.tex_us += t_state0 - t_tex0;
+    acc.lut_us += t_state0 - t_lut0;
+    acc.state_us += t_attr0 - t_state0;
   }
   if (!count) {
     return;
@@ -1992,19 +1624,13 @@ void Draw(const PicaState& state, bool indexed) {
     if (has_fog) ++acc.fog_draws;
     if (regs[kRegColorOperation] & 0x100) ++acc.blend_draws;
   }
-  auto record_draw = [&](uint64_t start, uint64_t end, int64_t cpu0 = -1) {
-    auto& acc = PerfAccum();
-    if (cpu0 >= 0) {
-      const int64_t cpu1 = PerfGpuCpuUs();
-      if (cpu1 >= cpu0) acc.uni.draw_cpu_us += cpu1 - cpu0;
+  auto submit = [&](auto call) {
+    const uint64_t start = detailed ? PerfNowUs() : 0;
+    call();
+    if (detailed) {
+      PerfAccum().attr_us += start - t_attr0;
+      PerfAccum().draw_us += PerfNowUs() - start;
     }
-    if (switched && end >= start) acc.uni.draw_switch_us += end - start;
-    acc.attr_us += acc.peak.Record(DrawPeak::Attributes, gProgramOrdinal, p.number,
-                                   t_attr0, start);
-    acc.draw_us += acc.peak.Record(DrawPeak::Draw, gProgramOrdinal, p.number,
-                                   start, end);
-  };
-  auto after = [&] {
     if (!p.tested) {
       CheckGl("first_draw_post");
       p.tested = true;
@@ -2018,13 +1644,7 @@ void Draw(const PicaState& state, bool indexed) {
     static std::vector<Emitted> triangles;
     triangles.clear();
     ExpandGeometry(state, attrs, indices, shorts, first, count, triangles);
-    if (triangles.empty()) {
-      if (detailed) {
-        const auto end = PerfNowUs();
-        record_draw(end, end);
-      }
-      return;
-    }
+    if (triangles.empty()) return;
     for (int i = 0; i < gMaxAttribs; ++i) {
       gGl.DisableAttrib(i);
     }
@@ -2036,21 +1656,10 @@ void Draw(const PicaState& state, bool indexed) {
         continue;
       }
       gGl.EnableAttrib(location);
-      if (trace::AttribEnabled()) {
-        if (trace::Counting()) ++trace::calls.attrib;
-        glVertexAttribPointer(location, 4, GL_FLOAT, GL_FALSE, sizeof(Emitted),
-                              triangles[0].output[i].v);
-      }
+      glVertexAttribPointer(location, 4, GL_FLOAT, GL_FALSE, sizeof(Emitted),
+                            triangles[0].output[i].v);
     }
-    const int64_t c_draw0 = detailed ? PerfGpuCpuUs() : -1;
-    const uint64_t t_draw0 = detailed ? PerfNowUs() : 0;
-    SubmitDraw(triangles.size(), true, [](unsigned n) {
-      glDrawArrays(GL_TRIANGLES, 0, n);
-    });
-    if (detailed) {
-      record_draw(t_draw0, PerfNowUs(), c_draw0);
-    }
-    after();
+    submit([&] { glDrawArrays(GL_TRIANGLES, 0, triangles.size()); });
   };
   if (indexed) {
     const uint32_t base = (regs[kRegAttribBufferBase] & 0x1FFFFFFE) << 3;
@@ -2064,61 +1673,41 @@ void Draw(const PicaState& state, bool indexed) {
     ElementBuffer* stable = nullptr;
     ElementBuffer* tracked = nullptr;
     const uint32_t max = expanded
-                             ? MaxIndexFast(indices, count, shorts)
+                             ? MaxIndex(indices, count, shorts)
                              : IndexLimit(indices, count, shorts, &stable, &tracked);
     gLastInfo.max_index = max;
     if (expanded) {
       return geometry(max + 1, indices, shorts, 0);
     }
-    const auto storage = SetAttributes(
-        state, p, max + 1, nullptr,
-        CacheIndexRange(reinterpret_cast<uintptr_t>(indices), count, shorts, true));
+    const bool buffered = SetAttributes(state, p, max + 1);
     const auto addr = reinterpret_cast<uintptr_t>(indices);
-    const bool extended = storage == Storage::Packed || (addr & 3);
-    const bool buffered = storage != Storage::Client &&
-                          (!extended || gStreamPolicy == 2);
     if (tracked) {
       if (buffered) {
-        tracked->eligible = true;
-        tracked->extended = extended;
-        tracked->grouped = storage == Storage::Grouped;
         tracked->buffered_frame = gVertexFrame;
       } else if (gVertexFrame - tracked->buffered_frame > 1) {
         tracked->eligible = false;
         DropElements(*tracked);
       }
-    } else if (buffered && gIndexCache &&
-               CacheIndexRange(addr, count, shorts, gStreamPolicy == 2)) {
+    } else if (buffered && CacheIndexRange(addr, count, shorts)) {
       const uint32_t size = count * (shorts ? 2u : 1u);
-      const uint64_t key =
-          (uint64_t{reinterpret_cast<uintptr_t>(indices)} << 32) |
-          (count << 1) | shorts;
+      const uint64_t key = IndexKey(addr, count, shorts);
       auto it = gIndices.find(key);
+      if (it == gIndices.end() && gIndexBytes + size <= kIndexBudget &&
+          gIndices.size() < kIndexMaxEntries) {
+        it = gIndices.try_emplace(key).first;
+        gIndexBytes += size;
+      }
       if (it != gIndices.end()) {
         auto& entry = it->second;
         entry.eligible = true;
-        entry.extended = extended;
-        entry.grouped = storage == Storage::Grouped;
         entry.buffered_frame = gVertexFrame;
         entry.shorts = shorts;
         entry.maximum = max;
         entry.snapshot.frame = gVertexFrame;
-        if (!entry.snapshot.MatchesFast(indices, size)) {
+        if (!entry.snapshot.Matches(indices, size)) {
           entry.snapshot.bytes.assign(indices, indices + size);
           DropElements(entry);
         }
-      } else if (gIndexBytes + size <= kIndexBudget &&
-                 gIndices.size() < kIndexMaxEntries) {
-        auto& entry = gIndices.try_emplace(key).first->second;
-        entry.eligible = true;
-        entry.extended = extended;
-        entry.grouped = storage == Storage::Grouped;
-        entry.buffered_frame = gVertexFrame;
-        entry.shorts = shorts;
-        entry.maximum = max;
-        entry.snapshot.frame = gVertexFrame;
-        entry.snapshot.bytes.assign(indices, indices + size);
-        gIndexBytes += size;
       }
     }
     // Avoid mixed client arrays and element buffers on the handset driver.
@@ -2130,7 +1719,6 @@ void Draw(const PicaState& state, bool indexed) {
       if (!stable->id) Fatal("generate element buffer", count);
       gGl.BindElements(stable->id);
       if (upload) {
-        if (trace::Counting()) ++trace::calls.upload;
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, bytes,
                      stable->snapshot.bytes.data(), GL_STATIC_DRAW);
         CheckGl("element buffer upload");
@@ -2141,22 +1729,12 @@ void Draw(const PicaState& state, bool indexed) {
     } else {
       gGl.BindElements(0);
     }
-    const int64_t c_draw0 = detailed ? PerfGpuCpuUs() : -1;
-    const uint64_t t_draw0 = detailed ? PerfNowUs() : 0;
-    SubmitDraw(count, kModes[topology] == GL_TRIANGLES, [&](unsigned n) {
-      if (use_elements && trace::Counting()) {
-        trace::calls.ebo_indices += n;
-        ++trace::calls.ebo_draws;
-      }
-      glDrawElements(kModes[topology], n,
+    submit([&] {
+      glDrawElements(kModes[topology], count,
                      shorts ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                      use_elements ? nullptr : indices);
     });
-    if (use_elements && storage != Storage::Grouped) gGl.BindElements(0);
-    if (detailed) {
-      record_draw(t_draw0, PerfNowUs(), c_draw0);
-    }
-    after();
+    if (use_elements) gGl.BindElements(0);
   } else {
     const uint32_t first = regs[kRegVertexOffset];
     gLastInfo.max_index = first + count;
@@ -2164,15 +1742,7 @@ void Draw(const PicaState& state, bool indexed) {
       return geometry(first + count, nullptr, false, first);
     }
     SetAttributes(state, p, first + count);
-    const int64_t c_draw0 = detailed ? PerfGpuCpuUs() : -1;
-    const uint64_t t_draw0 = detailed ? PerfNowUs() : 0;
-    SubmitDraw(count, kModes[topology] == GL_TRIANGLES, [&](unsigned n) {
-      glDrawArrays(kModes[topology], first, n);
-    });
-    if (detailed) {
-      record_draw(t_draw0, PerfNowUs(), c_draw0);
-    }
-    after();
+    submit([&] { glDrawArrays(kModes[topology], first, count); });
   }
 }
 
@@ -2203,7 +1773,6 @@ void FillTargetsPair(uint32_t s0, uint32_t v0, uint32_t e0, uint32_t c0,
     GLbitfield mask = 0;
     gGl.BindFramebuffer(t.fbo);
     if (!gGl.scissor_mode_valid || gGl.scissor_enabled) {
-      if (trace::Counting()) ++trace::calls.toggle;
       glDisable(GL_SCISSOR_TEST);
       gGl.scissor_mode_valid = true;
       gGl.scissor_enabled = false;

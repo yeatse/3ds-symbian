@@ -38,14 +38,14 @@ class DirtyPages {
 };
 
 inline DirtyPages gDirtyPages;
-inline int gCacheMode = 1;  // 0 full validation, 1 reuse, 2 verify every reuse.
 
-inline bool gLongRecheck = false;
-
-// Both caches share a frame clock. Spread each new batch by byte count.
+// Clean cache entries are still re-read every kPeriod frames, in case a
+// guest write was never flushed. Both caches share one schedule, which spreads
+// each batch of new entries by byte count.
 struct CheckSchedule {
   using Word = std::uint32_t;
-  Word batch = 0, loads[16] = {};
+  static constexpr Word kPeriod = 8;
+  Word batch = 0, loads[kPeriod] = {};
 
   Word Assign(Word frame, Word bytes) {
     if (batch != frame) {
@@ -53,10 +53,10 @@ struct CheckSchedule {
       for (auto& load : loads) load = 0;
     }
     Word best = 0;
-    for (Word i = 1; i < 16; ++i)
+    for (Word i = 1; i < kPeriod; ++i)
       if (loads[i] < loads[best]) best = i;
     loads[best] += bytes;
-    return 16 - best;
+    return kPeriod - best;
   }
 };
 
@@ -66,40 +66,26 @@ inline CheckSchedule gCheckSchedule;
 inline std::uint32_t gDrawFrame = 1;
 
 struct Validation {
+  static constexpr std::uint32_t kMask = CheckSchedule::kPeriod - 1;
   std::uint32_t version = 0, checked = 0, last = 0;
   std::uint32_t phase = 0;
   bool stable = false;
 
-  enum Reason { Other, Page, Periodic, Gap };
-  Reason reason = Other;
-
+  // True when the entry may be reused without reading guest memory: its pages
+  // are unchanged, it was drawn last frame too, and its check is not due.
   bool Clean(std::uint32_t current, std::uint32_t frame,
              std::uint32_t draw_frame) {
     const bool consecutive = draw_frame - last <= 1;
     last = draw_frame;
-    reason = Other;
-    if (!gCacheMode || !stable) return false;
-    if (current != version) {
-      reason = Page;
-      return false;
-    }
-    if (!consecutive) {
-      reason = Gap;
-      return false;
-    }
-    // Fold the same phase into eight slots when the sampling window changes.
-    const auto mask = gLongRecheck ? 15u : 7u;
-    const auto interval = 1 + ((phase - checked - 1) & mask);
-    if (frame - checked < interval) return true;
-    reason = Periodic;
-    return false;
+    if (!stable || current != version || !consecutive) return false;
+    return frame - checked < 1 + ((phase - checked - 1) & kMask);
   }
 
   void Record(std::uint32_t current, std::uint32_t frame, bool same,
               std::uint32_t bytes) {
     // A forced check must not synchronize the next checks of a whole batch.
-    if (same && !stable && gCacheMode)
-      phase = (frame + gCheckSchedule.Assign(frame, bytes)) & 15u;
+    if (same && !stable)
+      phase = (frame + gCheckSchedule.Assign(frame, bytes)) & kMask;
     version = current;
     checked = frame;
     stable = same;

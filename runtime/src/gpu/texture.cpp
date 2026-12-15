@@ -12,7 +12,6 @@
 
 #include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
-#include "gpu/trace.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
@@ -374,11 +373,9 @@ void Upload(Entry& e, uint32_t face, GLenum target) {
   const GLenum face_target =
       target == GL_TEXTURE_2D ? target : GL_TEXTURE_CUBE_MAP_POSITIVE_X + face;
   if (e.allocated[face]) {
-    if (trace::Counting()) ++trace::calls.upload;
     glTexSubImage2D(face_target, 0, 0, 0, e.key.width, e.key.height,
                     info.gl_format, info.gl_type, gScratch.data());
   } else {
-    if (trace::Counting()) ++trace::calls.upload;
     glTexImage2D(face_target, 0, info.gl_format, e.key.width, e.key.height, 0,
                  info.gl_format, info.gl_type, gScratch.data());
     e.allocated[face] = true;
@@ -425,9 +422,8 @@ void EndTextureFrame() {
     }
   }
   if (PerfEnabled()) {
-    auto& acc = PerfAccum();
-    acc.tex_count = static_cast<uint32_t>(gTextures.size());
-    acc.tex_vram_bytes = gTotalTexBytes;
+    gPerfGauges.tex_count = gTextures.size();
+    gPerfGauges.tex_vram_bytes = gTotalTexBytes;
   }
   ++gFrame;
 }
@@ -472,32 +468,22 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
       auto& check = entry.validation[face];
       const auto addr = reinterpret_cast<uintptr_t>(key.addr[face]);
       const auto version = gDirtyPages.Version(addr, bytes);
-      const bool clean = check.Clean(version, gFrame, gDrawFrame);
-      if (clean && gCacheMode == 1) continue;
+      if (check.Clean(version, gFrame, gDrawFrame)) continue;
       if (perf) {
         auto& acc = PerfAccum();
         ++acc.tex_hashes;
         acc.tex_hash_bytes += bytes;
-        if (check.reason == Validation::Gap) acc.gap_bytes += bytes;
-        if (check.reason == Validation::Page) acc.page_bytes += bytes;
-        if (check.reason == Validation::Periodic) acc.periodic_bytes += bytes;
       }
       const uint64_t start = PerfDrawTiming() ? PerfNowUs() : 0;
       const uint64_t hash = FastHash(key.addr[face], bytes);
       if (PerfDrawTiming()) PerfAccum().hash_us += PerfNowUs() - start;
       const bool same = hash == entry.hash[face];
-      if (clean && !same) RDebug::Printf("OOT3D cache audit texture miss %u", bytes);
-      if (!clean || !same) check.Record(version, gFrame, same, bytes);
+      check.Record(version, gFrame, same, bytes);
       if (!same) {
         entry.hash[face] = hash;
         Upload(entry, face, target);
       }
     }
-  }
-  if (perf) {
-    auto& acc = PerfAccum();
-    acc.tex_count = static_cast<uint32_t>(gTextures.size());
-    acc.tex_vram_bytes = gTotalTexBytes;
   }
   const uint32_t sampler = param & 0x7706u;
   if (entry.sampler == sampler) {

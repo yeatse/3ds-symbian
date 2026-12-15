@@ -7,9 +7,9 @@
 namespace oot3d::gpu {
 
 constexpr bool CacheIndexRange(std::uintptr_t addr, std::uint32_t count,
-                               bool shorts, bool extended) {
+                               bool shorts) {
   return count >= 128 && count <= 65536 &&
-         !(addr & (shorts && extended ? 1u : 3u));
+         !(addr & (shorts ? 1u : 3u));
 }
 
 // One slot per location. Switching between arrays and constants always rebinds.
@@ -79,7 +79,7 @@ struct VertexSnapshot {
     return std::memcmp(copy, data, size) == 0;
   }
 
-  bool MatchesFast(const std::uint8_t* data, std::uint32_t size) const {
+  bool Matches(const std::uint8_t* data, std::uint32_t size) const {
     return bytes.size() == size && EqualRange(bytes.data(), data, size);
   }
 
@@ -132,11 +132,11 @@ struct VertexSnapshot {
     return true;
   }
 
-  Use ObserveFast(const std::uint8_t* data, std::uint32_t size,
+  Use Observe(const std::uint8_t* data, std::uint32_t size,
                   std::uint32_t now, bool uploaded) {
     const bool next_frame = frame != now;
     frame = now;
-    if (MatchesFast(data, size)) {
+    if (Matches(data, size)) {
       if (uploaded) return Use::Reuse;
       return next_frame ? Use::Upload : Use::Client;
     }
@@ -145,7 +145,7 @@ struct VertexSnapshot {
   }
 };
 
-inline std::uint32_t MaxIndexFast(const std::uint8_t* data, std::uint32_t count,
+inline std::uint32_t MaxIndex(const std::uint8_t* data, std::uint32_t count,
                                   bool shorts) {
   if (!count) return 0;
   std::uint32_t max = 0;
@@ -277,14 +277,14 @@ struct IndexSnapshot {
   std::uint32_t maximum = 0;
   bool shorts = false;
 
-  bool UpdateFast(const std::uint8_t* data, std::uint32_t count, bool wide,
+  bool Update(const std::uint8_t* data, std::uint32_t count, bool wide,
                   std::uint32_t frame) {
     const auto size = count * (wide ? 2u : 1u);
     snapshot.frame = frame;
-    if (shorts == wide && snapshot.MatchesFast(data, size)) return true;
+    if (shorts == wide && snapshot.Matches(data, size)) return true;
     shorts = wide;
     snapshot.bytes.assign(data, data + size);
-    maximum = MaxIndexFast(snapshot.bytes.data(), count, wide);
+    maximum = MaxIndex(snapshot.bytes.data(), count, wide);
     return false;
   }
 };

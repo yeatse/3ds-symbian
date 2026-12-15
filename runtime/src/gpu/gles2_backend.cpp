@@ -2,12 +2,9 @@
 // GSP commands in order, shows the top screen scaled to the window with the
 // bottom screen as a toggled overlay, and feeds window input to hid:USER.
 
-#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <optional>
-#include <vector>
 
 #include <GLES2/gl2.h>
 #include <e32debug.h>
@@ -19,26 +16,16 @@
 #include "controls.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
-#include "gpu/switch_bench.h"
-#include "gpu/trace.h"
-#include "gpu/trace_memory.h"
 #include "gpu/pad_overlay.h"
 #include "gpu/perf_hud.h"
 #include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
-#include "hle/kernel.h"
-#include "hle/memory.h"
-#include "engine_hooks.h"
-#include "patch_format.h"
 #include "host_thread.h"
 #include "runtime.h"
 #include "symbian/api/display/gles_window_context.h"
 #include "symbian/api/display/window_surface.h"
 
 namespace oot3d::gpu {
-namespace trace {
-extern Reads commands, resources;
-}
 
 namespace {
 
@@ -63,44 +50,11 @@ RFastLock gQueueLock;
 RSemaphore gWork;
 RSemaphore gReady;
 uint32_t gQueue[kQueueSlots][8];
-uint64_t gSubmitted[kQueueSlots] = {};
-uint64_t gDequeuedStamp = 0, gList5Submit = 0, gList5Start = 0;
 uint32_t gHead = 0;
 uint32_t gCount = 0;
 PresentBoundary gPresent;
-FrameOrder gOrder;
 uint32_t gPresentVBlank = 0, gMerged = 0;
 uint64_t gPresentTime = 0;
-// Only the GPU thread reads or writes these timestamps.
-uint64_t gPreviousRequest = 0, gList5Done = 0;
-uint64_t gFirstSubmit = 0, gSwapEnd = 0, gSecondCallback = 0;
-int64_t gList2CpuUs = -1;
-uint64_t gList2Stages[6];
-BackgroundCounts gList2Background{};
-uint32_t gList2GapBytes;
-uint32_t gList2TexBytes, gList2VboBytes, gList2PageBytes, gList2PeriodicBytes;
-
-void List2Stages(bool finish) {
-  const auto& a = PerfAccum();
-  const auto bg = PerfBackgroundCounts();
-  if (finish) {
-    gList2Background.svcs = bg.svcs - gList2Background.svcs;
-    gList2Background.mixes = bg.mixes - gList2Background.mixes;
-    gList2Background.mix_us = bg.mix_us - gList2Background.mix_us;
-  } else {
-    gList2Background = bg;
-  }
-  gList2TexBytes = a.tex_hash_bytes - (finish ? gList2TexBytes : 0);
-  gList2VboBytes = a.vbo_check_bytes - (finish ? gList2VboBytes : 0);
-  gList2GapBytes = a.gap_bytes - (finish ? gList2GapBytes : 0);
-  gList2PageBytes = a.page_bytes - (finish ? gList2PageBytes : 0);
-  gList2PeriodicBytes = a.periodic_bytes - (finish ? gList2PeriodicBytes : 0);
-  const uint64_t now[] = {a.prog_us, a.uniform_us, a.tex_us,
-                          a.state_us, a.attr_us, a.draw_us};
-  for (int i = 0; i < 6; ++i)
-    gList2Stages[i] = finish ? now[i] - gList2Stages[i] : now[i];
-}
-uint64_t gListStarts[4] = {}, gListEnds[4] = {};
 bool gWorkPending = false;
 ScreenSource gTop;
 ScreenSource gBottom;
@@ -241,283 +195,20 @@ void CheckFrame(const char* stage) {
   }
 }
 
-#include "gpu/trace_bench.inc"
-uint32_t gDumpDraws = 0;
-uint32_t gDumpAfter = 0;
-
-void DumpFile(RFs& fs, const TDesC& name, const void* data, uint32_t size) {
-  RFile file;
-  if (file.Replace(fs, name, EFileWrite)) Fatal("dump open", size);
-  const auto* p = static_cast<const TUint8*>(data);
-  for (uint32_t done = 0; done < size;) {
-    const uint32_t n = size - done < (1u << 20) ? size - done : (1u << 20);
-    if (file.Write(TPtrC8(p + done, n))) Fatal("dump write", done);
-    done += n;
-  }
-  file.Close();
-}
-
-void DumpList(const uint32_t* command) {
-  RFs fs;
-  if (fs.Connect()) Fatal("dump fs", 0);
-  fs.MkDirAll(_L("E:\\oot3d\\dump\\"));
-  DumpFile(fs, _L("E:\\oot3d\\dump\\list.bin"),
-           GuestPointer(command[1], command[2]), command[2]);
-  const uint32_t heap = RegionBase(REGION_APP_HEAP);
-  const uint32_t linear = RegionBase(REGION_LINEAR);
-  DumpFile(fs, _L("E:\\oot3d\\dump\\image.bin"), gImage.base,
-           gImage.orig_end - kOrigImageBase);
-  DumpFile(fs, _L("E:\\oot3d\\dump\\heap.bin"), reinterpret_cast<void*>(heap),
-           HeapSize());
-  DumpFile(fs, _L("E:\\oot3d\\dump\\linear.bin"),
-           reinterpret_cast<void*>(linear), LinearSize());
-  char info[256];
-  const int n = std::snprintf(info, sizeof(info),
-                              "list=%08x size=%u image=%08x heap=%08x linear=%08x\n",
-                              command[1], command[2],
-                              reinterpret_cast<uint32_t>(gImage.base), heap, linear);
-  DumpFile(fs, _L("E:\\oot3d\\dump\\info.txt"), info, n);
-  fs.Close();
-  RDebug::Printf("OOT3D dump %s", info);
-}
-bool armed = false;
-bool requested = false;
-
-// Diagnostic (cmd_stats): which GX DMAs land inside the next command list.
-struct DmaStats {
-  struct Copy { uint32_t src, dst, size; };
-  Copy pending[512];
-  uint32_t pending_count = 0, overflow = 0;
-  uint32_t lists = 0, list_bytes = 0, dmas = 0, dma_bytes = 0;
-  uint32_t in_list = 0, in_list_bytes = 0, sizes[8] = {}, size_counts[8] = {};
-  uint32_t samples = 0;
-};
-DmaStats* gDmaStats = nullptr;
-
-// Poison experiment: a consumed list is snapshotted and filled with kPoison.
-// At the next submission of the same address, surviving words were not
-// rewritten by the game; they are restored from the snapshot before parsing.
-constexpr uint32_t kPoison = 0xD00DFEEDu;
-struct PoisonStats {
-  uint32_t lists = 0, checked = 0, words = 0, survived = 0, fully = 0;
-  uint32_t runs = 0, run_words = 0, longest = 0, bytes_hist[4] = {};
-};
-PoisonStats gPoisonStats;
-// Disjoint poisoned ranges with the words the GPU last consumed there.
-struct PoisonRange {
-  uint32_t addr = 0, stamp = 0;
-  std::vector<uint32_t> words;
-  uint32_t end() const { return addr + words.size() * 4; }
-};
-constexpr unsigned kPoisonRanges = 64;
-std::vector<PoisonRange> gPoisonRanges;
-uint32_t gPoisonStamp = 0;
-
-// Restores poisoned words of `r` inside [lo, hi) and returns how many
-// survived, reporting each run of survivors to `run`.
-template <typename F>
-uint32_t RestorePoison(PoisonRange& r, uint32_t lo, uint32_t hi, F&& run) {
-  const uint32_t a = std::max(lo, r.addr), b = std::min(hi, r.end());
-  if (a >= b) return 0;
-  auto* w = reinterpret_cast<uint32_t*>(GuestPointer(a, b - a));
-  const uint32_t base = (a - r.addr) / 4, n = (b - a) / 4;
-  uint32_t survived = 0, length = 0;
-  for (uint32_t k = 0; k < n; ++k) {
-    if (w[k] == kPoison) {
-      w[k] = r.words[base + k];
-      ++survived;
-      ++length;
-    } else if (length) {
-      run(length);
-      length = 0;
-    }
-  }
-  if (length) run(length);
-  return survived;
-}
-
-void CheckPoison(uint32_t addr, uint32_t size) {
-  auto& s = gPoisonStats;
-  ++s.lists;
-  bool overlapped = false;
-  uint32_t survived = 0;
-  for (auto& r : gPoisonRanges) {
-    if (r.end() <= addr || r.addr >= addr + size) continue;
-    overlapped = true;
-    survived += RestorePoison(r, addr, addr + size, [&](uint32_t run) {
-      ++s.runs;
-      s.run_words += run;
-      if (run > s.longest) s.longest = run;
-      ++s.bytes_hist[run * 4 >= 1104 ? 3 : run * 4 >= 256 ? 2 : run * 4 >= 32 ? 1 : 0];
-    });
-  }
-  if (overlapped) {
-    ++s.checked;
-    s.words += size / 4;
-    s.survived += survived;
-    if (survived == size / 4) ++s.fully;
-  }
-  if (s.lists >= 300) {
-    RDebug::Printf(
-        "OOT3D poison lists=%u checked=%u words=%u survived=%u untouched_lists=%u runs=%u "
-        "run_words=%u longest=%u runs_by_bytes=<32:%u <256:%u <1104:%u >=1104:%u",
-        s.lists, s.checked, s.words, s.survived, s.fully, s.runs, s.run_words, s.longest,
-        s.bytes_hist[0], s.bytes_hist[1], s.bytes_hist[2], s.bytes_hist[3]);
-    s = {};
-  }
-}
-
-// Called after the list was parsed, so [addr, end) holds no poison: older
-// ranges only need clipping.
-void Poison(uint32_t addr, uint32_t size) {
-  const uint32_t end = addr + size / 4 * 4;
-  std::vector<PoisonRange> kept;
-  for (auto& r : gPoisonRanges) {
-    if (r.end() <= addr || r.addr >= end) {
-      kept.push_back(std::move(r));
-      continue;
-    }
-    if (r.addr < addr) {
-      PoisonRange left{r.addr, r.stamp, {}};
-      left.words.assign(r.words.begin(), r.words.begin() + (addr - r.addr) / 4);
-      kept.push_back(std::move(left));
-    }
-    if (r.end() > end) {
-      PoisonRange right{end, r.stamp, {}};
-      right.words.assign(r.words.begin() + (end - r.addr) / 4, r.words.end());
-      kept.push_back(std::move(right));
-    }
-  }
-  gPoisonRanges = std::move(kept);
-  while (gPoisonRanges.size() >= kPoisonRanges) {
-    auto oldest = std::min_element(gPoisonRanges.begin(), gPoisonRanges.end(),
-                                   [](const auto& x, const auto& y) { return x.stamp < y.stamp; });
-    RestorePoison(*oldest, oldest->addr, oldest->end(), [](uint32_t) {});
-    gPoisonRanges.erase(oldest);
-  }
-  auto* w = reinterpret_cast<uint32_t*>(GuestPointer(addr, end - addr));
-  PoisonRange r{addr, ++gPoisonStamp, {}};
-  r.words.assign(w, w + (end - addr) / 4);
-  for (uint32_t k = 0; k < (end - addr) / 4; ++k) w[k] = kPoison;
-  gPoisonRanges.push_back(std::move(r));
-}
-
-void NoteDma(uint32_t src, uint32_t dst, uint32_t size) {
-  if (!CmdStatsEnabled()) return;
-  if (!gDmaStats) gDmaStats = new DmaStats();
-  auto& s = *gDmaStats;
-  ++s.dmas;
-  s.dma_bytes += size;
-  if (s.pending_count < 512) {
-    s.pending[s.pending_count++] = {src, dst, size};
-  } else {
-    ++s.overflow;
-  }
-}
-
-void NoteList(uint32_t addr, uint32_t size) {
-  if (!gDmaStats) return;
-  auto& s = *gDmaStats;
-  ++s.lists;
-  s.list_bytes += size;
-  for (uint32_t i = 0; i < s.pending_count; ++i) {
-    const auto& c = s.pending[i];
-    if (c.dst < addr || c.dst >= addr + size) continue;
-    ++s.in_list;
-    s.in_list_bytes += c.size;
-    if (s.samples < 6) {
-      ++s.samples;
-      RDebug::Printf("OOT3D dma sample src=%08x dst=%08x size=%u list=%08x+%u", c.src, c.dst,
-                     c.size, addr, c.dst - addr);
-    }
-    for (int k = 0; k < 8; ++k) {
-      if (s.size_counts[k] && s.sizes[k] != c.size) continue;
-      s.sizes[k] = c.size;
-      ++s.size_counts[k];
-      break;
-    }
-  }
-  s.pending_count = 0;
-  if (s.lists < 300) return;
-  RDebug::Printf(
-      "OOT3D dma lists=%u list_bytes=%u dmas=%u dma_bytes=%u in_list=%u in_list_bytes=%u "
-      "overflow=%u",
-      s.lists, s.list_bytes, s.dmas, s.dma_bytes, s.in_list, s.in_list_bytes, s.overflow);
-  for (int k = 0; k < 8 && s.size_counts[k]; ++k)
-    RDebug::Printf("OOT3D dma size=%u count=%u", s.sizes[k], s.size_counts[k]);
-  const uint32_t samples = s.samples;
-  s = {};
-  s.samples = samples;
-}
-
-void Execute(const uint32_t* command) {
-  const bool detailed = PerfDetailed();
-  const uint64_t t0 = detailed ? PerfNowUs() : 0;
+void RunCommand(const uint32_t* command) {
   switch (command[0] & 0xFF) {
     case 0:  // RequestDma(src, dst, size)
       if (command[3]) {
-        NoteDma(command[1], command[2], command[3]);
         gDirtyPages.Mark(command[2], command[3]);
         std::memmove(GuestPointer(command[2], command[3]),
                      GuestPointer(command[1], command[3]), command[3]);
       }
-      gComplete(kDma, false);
-      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
+      gComplete(kDma);
       return;
-    case 1: {  // SubmitGpuCommandList(addr, size, ...)
-      const auto cpu = detailed && PerfAccum().cmd_lists == 1
-                           ? PerfGpuCpuUs()
-                           : -1;
-      if (cpu >= 0) List2Stages(false);
-      NoteList(command[1], command[2]);
-      if (PoisonLists()) CheckPoison(command[1], command[2]);
-      if (armed && PerfAccum().cmd_lists == 1) {
-        trace::SaveParser();
-        trace::calls = {};
-        trace::mode = trace::Capture;
-        RunCommandList(command[1], command[2]);
-        Benchmark(command);
-      }
-      if (gDumpDraws) {
-        const uint32_t before = engine::Tagging() ? UntaggedDraws() : ParsedDraws();
-        RunCommandList(command[1], command[2]);
-        const uint32_t after = engine::Tagging() ? UntaggedDraws() : ParsedDraws();
-        if (after - before >= gDumpDraws && !(gDumpAfter && --gDumpAfter)) {
-          gDumpDraws = 0;
-          DumpList(command);
-        }
-      } else {
-        RunCommandList(command[1], command[2]);
-      }
-      if (PoisonLists()) Poison(command[1], command[2]);
-      const auto callback = detailed && PerfAccum().cmd_lists == 1 ? PerfNowUs() : 0;
-      gComplete(kP3d, false);
-      if (PerfEnabled()) {
-        auto& acc = PerfAccum();
-        ++acc.cmd_lists;
-        acc.cmd_bytes += command[2];
-        if (detailed) {
-          const auto done = PerfNowUs();
-          if (acc.cmd_lists == 1) gFirstSubmit = gDequeuedStamp;
-          if (acc.cmd_lists == 2) {
-            gSecondCallback = done >= callback ? done - callback : 0;
-            const auto end = cpu >= 0 ? PerfGpuCpuUs() : -1;
-            if (cpu >= 0) List2Stages(true);
-            gList2CpuUs = cpu >= 0 && end >= cpu ? end - cpu : -1;
-          }
-          acc.cmd_us += done - t0;
-          if (acc.cmd_lists <= 4) {
-            gListStarts[acc.cmd_lists - 1] = t0;
-            gListEnds[acc.cmd_lists - 1] = done;
-          } else if (acc.cmd_lists == 5) {
-            gList5Submit = gDequeuedStamp;
-            gList5Start = t0;
-            gList5Done = done;
-          }
-        }
-      }
+    case 1:  // SubmitGpuCommandList(addr, size, ...)
+      RunCommandList(command[1], command[2]);
+      gComplete(kP3d);
       return;
-    }
     case 2: {  // MemoryFill: buf0 start/value/end, buf1 start/value/end,
                // control0 | control1 << 16
       bool hit0 = false;
@@ -533,28 +224,39 @@ void Execute(const uint32_t* command) {
       }
       // With both buffers set only PSC0 is raised.
       if (command[1]) {
-        gComplete(kPsc0, false);
+        gComplete(kPsc0);
       } else if (command[4]) {
-        gComplete(kPsc1, false);
+        gComplete(kPsc1);
       }
-      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
       return;
     }
     case 3:
       if (!TransferFromTarget(command)) {
         DisplayTransfer(command);
       }
-      gComplete(kPpf, true);
-      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
+      gComplete(kPpf);
       return;
     case 4:
-      NoteDma(command[1], command[2], command[3] | 1u);  // odd size marks TextureCopy
       TextureCopy(command);
-      gComplete(kPpf, false);
-      if (detailed) PerfAccum().other_gsp_us += PerfNowUs() - t0;
+      gComplete(kPpf);
       return;
     default:
       Fatal("unknown GSP command", command[0]);
+  }
+}
+
+void Execute(const uint32_t* command) {
+  const uint64_t start = PerfDetailed() ? PerfNowUs() : 0;
+  RunCommand(command);
+  if (!PerfEnabled()) return;
+  auto& acc = PerfAccum();
+  const bool list = (command[0] & 0xFF) == 1;
+  if (list) {
+    ++acc.cmd_lists;
+    acc.cmd_bytes += command[2];
+  }
+  if (PerfDetailed()) {
+    (list ? acc.cmd_us : acc.other_gsp_us) += PerfNowUs() - start;
   }
 }
 
@@ -841,9 +543,6 @@ bool PopCommand(uint32_t* command) {
       gDirtyPages.Mark(gFlushes[i].addr, gFlushes[i].size);
     }
     gFlushCount = 0;
-  }
-  if (any) {
-    gDequeuedStamp = gSubmitted[gHead];
     std::memcpy(command, gQueue[gHead], sizeof(gQueue[0]));
     gHead = (gHead + 1) % kQueueSlots;
     --gCount;
@@ -859,71 +558,18 @@ bool TakePresent(ScreenSource* top, ScreenSource* bottom) {
     return false;
   }
   if (PerfDetailed()) {
-    if (gCount) ++PerfAccum().presents_with_backlog;
-    PerfAccum().deferred_commands += gCount;
+    auto& acc = PerfAccum();
+    if (gCount) ++acc.presents_with_backlog;
     static uint32_t previous = 0;
     const uint32_t gap = gPresentVBlank - previous;
-    auto& acc = PerfAccum();
-    if (gFrames && gap) ++acc.vblank_gaps[gap >= 4 ? 3 : gap - 1];
-    if (gFrames && !gMerged && gap == 3 &&
-        gOrder.submitted == 5 && gOrder.completed == 5) {
-      ++acc.gap3_order;
-      acc.gap3_submit2 += gOrder.BeforeSecond(gOrder.submit_tick, previous);
-      acc.gap3_done2 += gOrder.BeforeSecond(gOrder.complete_tick, previous);
-      if (gOrder.transfers) {
-        ++acc.gap3_transfer;
-        acc.gap3_transfer2 += gOrder.BeforeSecond(gOrder.transfer_tick, previous);
-      }
-    }
-    if (gPreviousRequest && !gMerged && acc.cmd_lists == 5 &&
-        gList5Done >= gPreviousRequest && gList5Done <= gPresentTime) {
-      const auto elapsed = gList5Done - gPreviousRequest;
-      if (gList5Submit >= gPreviousRequest && gList5Submit <= gList5Start &&
-          gList5Start <= gList5Done) {
-        auto& prefix = gap == 3 ? acc.late_prefix : acc.other_prefix;
-        prefix.Record(gPreviousRequest, gList5Submit, gListStarts, gListEnds);
-        auto& split = gap == 3 ? acc.late5 : acc.other5;
-        split.First(gPreviousRequest, gFirstSubmit, gListStarts[0], gSwapEnd, gSecondCallback);
-        if (gList2CpuUs >= 0 && gListStarts[1] >= gPreviousRequest &&
-            gListEnds[1] >= gListStarts[1] && gListEnds[1] <= gList5Start) {
-          const auto wall = gListEnds[1] - gListStarts[1];
-          if (wall >= 33334) {
-            ++acc.long_l2_n;
-            acc.long_l2_wall_us += wall;
-            acc.long_l2_cpu_us += gList2CpuUs;
-            acc.long_l2_svcs += gList2Background.svcs;
-            acc.long_l2_mixes += gList2Background.mixes;
-            acc.long_l2_mix_us += gList2Background.mix_us;
-          }
-          ++split.cpu_samples;
-          split.list2_wall_us += gListEnds[1] - gListStarts[1];
-          split.list2_cpu_us += gList2CpuUs;
-          split.tex_bytes += gList2TexBytes;
-          split.vbo_bytes += gList2VboBytes;
-          split.gap_bytes += gList2GapBytes;
-          split.page_bytes += gList2PageBytes;
-          split.periodic_bytes += gList2PeriodicBytes;
-          for (int i = 0; i < 6; ++i) split.stages[i] += gList2Stages[i];
-        }
-        ++split.samples;
-        split.submit_us += gList5Submit - gPreviousRequest;
-        split.queue_us += gList5Start - gList5Submit;
-        split.run_us += gList5Done - gList5Start;
-      }
-      ++acc.list5_samples;
-      acc.list5_elapsed_us += elapsed;
-      if (elapsed <= 33334) {
-        ++acc.list5_by_33ms;
-        if (gap == 3) ++acc.list5_gap3_by_33ms;
-      }
-    }
-    gPreviousRequest = gPresentTime;
-    gList5Done = 0;
     previous = gPresentVBlank;
+    if (gFrames && gap) {
+      ++(gap == 1 ? acc.vb_gap1 : gap == 2 ? acc.vb_gap2 : gap == 3 ? acc.vb_gap3
+                                                                   : acc.vb_gap4plus);
+    }
     acc.merged_presents += gMerged;
     gMerged = 0;
-    const uint64_t now = PerfNowUs();
-    if (now >= gPresentTime) acc.present_queue_us += now - gPresentTime;
+    acc.present_queue_us += PerfNowUs() - gPresentTime;
   }
   *top = gTop;
   *bottom = gBottom;
@@ -950,10 +596,6 @@ TInt GpuThread(TAny*) {
   Check((*context)->MakeCurrent(), "make context current");
   Check((*context)->SetSwapInterval(0), "set swap interval");
   InitRenderer();
-  if (SwitchBenchEnabled()) {
-    RunSwitchBench();
-    InvalidateGlState();
-  }
   PerfInitOnGpuThread();
   SetGlAbortHandler(AbortOnGlError);
   auto presenter = new Presenter;
@@ -973,53 +615,31 @@ TInt GpuThread(TAny*) {
   uint32_t command[8];
   char hud_line1[64]{};
   char hud_line2[64]{};
-  bool after_transfer = false;
   // Compose at the present request and swap once idle, so the next frame's
   // lists need not queue behind a blocking eglSwapBuffers (D107).
   bool swap_pending = false;
-  uint64_t idle_swap_us = 0;  // swap time inside the wait, kept out of wait_us
   auto swap = [&] {
     const bool timed = PerfDetailed();
-    const uint64_t swap_t0 = timed ? PerfNowUs() : 0;
+    const uint64_t start = timed ? PerfNowUs() : 0;
     Check((*context)->Swap(), "swap");
-    if (timed) {
-      const uint64_t end = PerfNowUs();
-      // Deferred swaps keep the compose time as the frame's swap end.
-      if (!swap_pending) gSwapEnd = end;
-      PerfAccum().swap_us += end - swap_t0;
-    }
+    if (timed) PerfAccum().swap_us += PerfNowUs() - start;
     swap_pending = false;
+  };
+  auto wait = [&](TInt timeout) {
+    const bool timed = PerfDetailed();
+    const uint64_t start = timed ? PerfNowUs() : 0;
+    const TInt err = gWork.Wait(timeout);
+    if (timed) PerfAccum().wait_us += PerfNowUs() - start;
+    return err;
   };
   for (;;) {
     const bool detailed = PerfDetailed();
-    const uint64_t wait_t0 = detailed ? PerfNowUs() : 0;
-    if (swap_pending) {
-      if (gWork.Wait(kIdleSwapUs) == KErrTimedOut) {
-        if (PerfEnabled()) {
-          auto& acc = PerfAccum();
-          ++acc.swap.idle;
-          acc.swap.early += acc.cmd_lists < 5;
-        }
-        const uint64_t t0 = detailed ? PerfNowUs() : 0;
-        swap();
-        if (detailed) idle_swap_us = PerfNowUs() - t0;
-        gWork.Wait(kPollUs);
-      }
-    } else {
-      gWork.Wait(kPollUs);
-    }
-    if (detailed) {
-      auto& acc = PerfAccum();
-      const uint64_t elapsed = PerfNowUs() - wait_t0 - idle_swap_us;
-      idle_swap_us = 0;
-      acc.wait_us += elapsed;
-      if (after_transfer) {
-        acc.post_transfer_wait_us += elapsed;
-      } else if (!acc.cmd_lists) {
-        acc.pre_cmd_wait_us += elapsed;
-      } else {
-        acc.after_list_us[acc.cmd_lists < 5 ? acc.cmd_lists - 1 : 4] += elapsed;
-      }
+    if (!swap_pending) {
+      wait(kPollUs);
+    } else if (wait(kIdleSwapUs) == KErrTimedOut) {
+      if (PerfEnabled()) ++PerfAccum().idle_swaps;
+      swap();
+      wait(kPollUs);
     }
     gQueueLock.Wait();
     gWorkPending = false;
@@ -1029,34 +649,20 @@ TInt GpuThread(TAny*) {
     while (batch < 32 && PopCommand(command)) {
       ++batch;
       Execute(command);
-      if ((command[0] & 0xFF) == 3) after_transfer = true;
-      if ((command[0] & 0xFF) == 1) after_transfer = false;
     }
     ScreenSource top, bottom;
     if (batch < 32 && TakePresent(&top, &bottom)) {
       if (swap_pending) {
-        if (PerfEnabled()) ++PerfAccum().swap.forced;
+        if (PerfEnabled()) ++PerfAccum().forced_swaps;
         swap();
       }
       const uint64_t pres_t0 = detailed ? PerfNowUs() : 0;
       presenter->Draw(layout, top, bottom, controls);
       if (detailed) PerfAccum().present_us += PerfNowUs() - pres_t0;
       swap_pending = true;
-      // Lets the first list of the next frame record from this point.
-      if (detailed) gSwapEnd = PerfNowUs();
-      after_transfer = false;
       ++gFrames;
       if ((gFrames & 31u) == 0) {
         CheckFrame("present draw");
-      }
-      if (trace::threshold > 0) {
-        const auto& a = PerfAccum();
-        static int stable = 0;
-        stable = a.cmd_lists == 5 && a.skipped_bottom &&
-                         a.draws >= static_cast<unsigned>(trace::threshold) &&
-                         !a.compiles && !a.tex_uploads
-                     ? stable + 1 : 0;
-        armed = stable >= 6 && (trace::threshold > 1 || requested);
       }
       EndFrame();
       if (PerfEnabled()) {
@@ -1106,7 +712,6 @@ TInt GpuThread(TAny*) {
             }
           } else {
             input::Key(in.scan_code, down);
-            if (detailed && down) PerfAccum().pad_mask |= input::Snapshot().buttons;
           }
           break;
         }
@@ -1120,21 +725,10 @@ TInt GpuThread(TAny*) {
                               : in.kind == display::WindowInputKind::kPointerUp
                                   ? input::Action::Up
                                   : input::Action::Move;
-          if (trace::threshold == 1 && action == input::Action::Down &&
-              x < layout.view_w / 10 && y < layout.view_h / 8) {
-            requested = true;
-            RDebug::Printf("OOT3D bench requested");
-            break;
-          }
           int bx = 0, by = 0;
           const bool on_lcd = layout.ToBottom(in.x, in.y, &bx, &by);
           controls.Pointer(action, in.pointer, x * 640 / layout.view_w,
                            y * 360 / layout.view_h, on_lcd, bx, by);
-          if (detailed && in.kind == display::WindowInputKind::kPointerDown) {
-            const auto pad = input::Snapshot();
-            PerfAccum().pad_mask |= pad.buttons;
-            if (pad.touch) ++PerfAccum().touch_events;
-          }
           break;
         }
         case display::WindowInputKind::kCloseRequested:
@@ -1151,18 +745,15 @@ TInt GpuThread(TAny*) {
           return KErrNone;
         case display::WindowInputKind::kFocusGained:
           audio::VolumeFocus(true);
-          if (detailed) PerfAccum().unfocused = 0;
+          gPerfGauges.unfocused = 0;
           break;
         case display::WindowInputKind::kFocusLost:
           audio::VolumeFocus(false);
           call_held = false;
           controls.Cancel();
           input::ReleaseKeys();
-          if (detailed) {
-            auto& acc = PerfAccum();
-            ++acc.focus_lost_n;
-            acc.unfocused = 1;
-          }
+          gPerfGauges.unfocused = 1;
+          if (PerfEnabled()) ++PerfAccum().focus_lost_n;
           break;
         case display::WindowInputKind::kDisplayChanged:
           call_held = false;
@@ -1202,7 +793,7 @@ void WaitReady() {
 }
 
 void NotifyFlush(uint32_t addr, uint32_t size) {
-  if (!size || !gCacheMode) return;
+  if (!size) return;
   gQueueLock.Wait();
   if (gFlushCount == 64) {
     gFlushCount = 1;
@@ -1222,9 +813,7 @@ void Submit(const uint32_t* command) {
     Fatal("GPU queue full", command[0]);
   }
   const uint32_t slot = (gHead + gCount) % kQueueSlots;
-  if (PerfDetailed() && (command[0] & 0xff) == 1) gSubmitted[slot] = PerfNowUs();
-  std::memcpy(gQueue[slot], command,
-              sizeof(gQueue[0]));
+  std::memcpy(gQueue[slot], command, sizeof(gQueue[0]));
   ++gCount;
   const bool wake = !gWorkPending;
   gWorkPending = true;
@@ -1234,14 +823,13 @@ void Submit(const uint32_t* command) {
   }
 }
 
-void Present(const ScreenSource& top, const ScreenSource& bottom, uint32_t vblank,
-             const FrameOrder& order) {
+void Present(const ScreenSource& top, const ScreenSource& bottom,
+             uint32_t vblank) {
   if (gAborting.load(std::memory_order_relaxed)) {
     return;
   }
   gQueueLock.Wait();
   if (PerfDetailed()) {
-    gOrder = order;
     gPresentVBlank = vblank;
     gPresentTime = PerfNowUs();
     if (gPresent.pending) ++gMerged;
@@ -1255,11 +843,6 @@ void Present(const ScreenSource& top, const ScreenSource& bottom, uint32_t vblan
   if (wake) {
     gWork.Signal();
   }
-}
-
-void EnableListDump(uint32_t draws, uint32_t after) {
-  gDumpDraws = draws;
-  gDumpAfter = after;
 }
 
 }  // namespace oot3d::gpu
