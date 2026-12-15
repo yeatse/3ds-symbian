@@ -920,3 +920,567 @@ SPEC M0 按 D2、D6 修订后的内容：
 
 - 代码提交 c6c0893，包含 0.4.17 后累计的 runtime 和测试，以及移除挂机键退出逻辑。源码保留 0.4.42 版本号，未重打 Downloads 基线包。
 - symbian app build --project .（runtime 目录）和 pytest -q tests 通过，65 passed。SDK Python 执行 tools/phone_heap.py 后核对 128 MiB 和安装 EXE。Mac 桌面 Qt EKA2L1 RM-807 两次发送 0xc5 未触发退出，0xc4 切屏及恢复正常，之后通过控制 API 关闭。证据 $PHONE/full0442/default-keys/{call.png,return.png,desktop.log}，无 panic、access violation、MISSED_RELOC 或 FATAL，存档三项哈希不变。未在手机复测此源码版本。
+
+## 2026-12-13 0.4.43 性能排查诊断构建与桌面验证
+
+- 依 [D85](decisions.md) 实现 253 列性能诊断版本（`runtime/symbian.toml` 升至 `0.4.43`），保持渲染、调度、60 Hz VBlank 与 D84 挂机键行为不变。新增 `tests/perf_test.cpp` 覆盖 `OverlapUs`、`ListTiming::First` 切分与重叠恒等式、`Gap3Bucket`、`LongList2Stats` 与 253 列格式化，`pytest -q tests` **65 passed**（`-Wall -Werror` 零告警）。
+- `scripts/phone_build.sh "$PHONE/full0443"` 构建并签名成功，保留 `Downloads/OoT3D-0.4.42.sisx` 基线未替换，同步交付 `~/Downloads/OoT3D-0.4.43.sisx`（1,039,472 B，SHA-256 `817eb44f6c2a4061a200b070dd9042f9fb33a70d3fc1dd7db2c9f6fc1c2d2849`）与构建件 `cmp` 一致；`oot3d.exe`（1,036,444 B，SHA-256 `77b59030fb939932cb7bc761e4481e14ddbf073d8fd6049c7e704942a6bc6552`）已验证 128 MiB 堆上限，`tools/phone_sis.py --verify-only` 三项目标（Symbian^3、Symbian Belle、Nokia 808 PureView）通过。
+- Mac 桌面 Qt EKA2L1（RM-807、Dynarmic、端口 18767、`perf_log=1`、`show_fps=2`）安装 EXE 并 `cmp` 一致，跑通标题、选档、树屋（`in.png` / `inside.csv` 63 行）、走出树屋对平台（`out.png`）、唤出精灵（`fairy.png`）及平台移动（`move.png` / `move.csv` 262 行、累计 72 程序），随后通过控制 API 干净关闭。$PHONE/full0443/check.py 对 `inside.csv` 与 `move.csv` 的全部 253 列恒等式校验通过；`desktop.log`（390 行）无 panic、access violation、`MISSED_RELOC`、`FATAL`、`GL_ERROR`、`GPU queue full` 或 `perf write error`，存档 `save00.bin` / `save01.bin` / `system.dat` SHA-256 校验全部 `OK`。
+- `$PHONE/full0443/report.py` 与 `split.py` 桌面摘要：树屋 131 窗 2,434 帧 18.04 FPS、普通户外 31 窗 635 帧 19.82 FPS、高绘制量 25 窗 515 帧 20.05 FPS；普通户外 `present=172 µs`（top 16、bot 0、pad 50、hud 88）、`gap3`/`other`（n=190/445）`take` 66/67、`p_draw` 166/176、`p_swap` 18104/21629、`house` 121/127、`poll` 12/12、`wait` 3785/2565 µs、全部重叠落在 `ov_swap`（12659/18664 µs）、`g3_late` 189 / `g3_pend` 1、`relay` 5,671 次平均 6.1/1.6 µs、`wait` 1,659 次 968.4/0.5 µs（慢唤醒 423 次）、`arbiter` 4,847 次 898.9/0.4 µs（慢唤醒 1,357 次）；全部 `dt1` 窗口 `vbo_check_us=515,419` / `attr_us=1,270,902` µs。桌面 `GetCpuTime` 缺测（`swap_cpu_n=0`、`probe_cpu_us=-1`）且受主机调度影响，真机数据待用户安装 `Downloads/OoT3D-0.4.43.sisx` 实采回传。
+
+## 2026-12-13 0.4.43 真机采样（253 列诊断）
+
+- `Downloads/perf (7).csv` 93 窗 253 列，SHA-256 `2faaae8315ca1acdef8dc6116ddbfb6c1825aaa6a59797b1a93926b0e9a0a95f`，与归档 `$PHONE/full0443/phone.csv` `cmp` 一致，`$PHONE/full0443/check.py` 全部恒等式通过。`$PHONE/full0438/history.py` 口径：树屋 3 窗 91 帧 30.01、普通户外 27 窗 731 帧 26.68（`cmd` 19.23 ms、`gap3` 22.2%）、高绘制量 9 窗 217 帧 23.60 FPS。
+- `split.py` 与 `report.py` 关键指标：聚焦普通户外 26 窗 709 帧 26.88 FPS（`dt0` 13 窗 366 帧 27.76 / `dt1` 13 窗 343 帧 25.99，新增逐绘制计时带来约 `0.58 ms/f` GPU CPU 开销；`long_l2_n=0`）；唯一户外 `long_l2` 发生在末窗 `t=109.303 s`（22 帧 21.61 FPS），与 `focus_lost_n=1`（`focus_lost_ms=108396, unfocused=1`）精确重合（`wall=82,125`、`cpu=11,597`、`max=27,875 µs draw`）。`Swap` 线程 CPU 均值仅 0.425 / 0.483 / 0.457 ms（树屋/普通户外/高绘制量），首列表重叠 95%–97% 落在 `ov_swap`；普通户外 `g3_late/pend/done=119/39/4`（`l5_done` 36.16/33.62/33.31 ms）；`wait_`/`arbiter_` 平均 `dispatch` 2,203.6 / 1,216.5 µs（慢唤醒 66.7%/50.9%，峰值 17,000/29,875 µs）；`vbo_check_us` 1.75/1.88 ms 占 `attr_us` 54%–55%。详见 [D86](decisions.md)。本次仅归档数据与更新文档。
+
+## 2026-12-13 0.4.44 构建与桌面验证
+
+- 依 [D87](decisions.md) 清理 `0.4.43` 重埋点至精简 171 列，并在 `pica_cmd.cpp`/`gpu.h` 实现单遍浮常解码与惰性 GS 镜像（`runtime/symbian.toml` 升至 `0.4.44`，保持 60 Hz VBlank、帧缓冲依赖、完成中断、Thumb ABI 与 D84 挂机键不变）。`tests/pica_test.cpp` 新增 `FastUniformsTest()` 逐位核对 `fast=0/1` 9 类场景完全一致，`tests/perf_test.cpp` 覆盖 171 列与 `01101001` 正交切换，全套 `pytest -q tests` **65 passed**（26.82s，`-Wall -Werror` 零告警）。
+- `scripts/phone_build.sh "$PHONE/full0444"` 构建并签名成功；`arm-none-eabi-objdump` 验证 `FastUniformBurst` 体内无任何 `bl` 与 `vldr`/`vstr`/`vmov` 指令。保留 `Downloads/OoT3D-0.4.42.sisx`（1,026,328 B）与 `OoT3D-0.4.43.sisx`（1,039,472 B）未动，交付 `~/Downloads/OoT3D-0.4.44.sisx`（1,032,612 B，SHA-256 `59a8ab316519d3c4fe7d707ae109a6424dba267e2e1e9b172dc8b6e570643d24`）与产物 `cmp` 一致；`oot3d.exe`（1,029,584 B，SHA-256 `dd8711e5845d7b48126fe95388bbe7dc78f9ed5e90a67547ab0065af989021bd`）通过 128 MiB 堆核验，`tools/phone_sis.py --verify-only` 三项目标（Symbian^3、Symbian Belle、Nokia 808 PureView）通过。
+- Mac 桌面 Qt EKA2L1（RM-807、Dynarmic、端口 18767、`perf_log=1`、`show_fps=2`）安装 EXE 并 `cmp` 一致，跑通标题、选档、树屋（`in.png` / `inside.csv` 68 行）、出门触发莎莉亚对话后上树屋平台（`out.png`）、唤出精灵（`fairy.png`）与平台移动（`move.png` / `move.csv` 307 行、累计 73 程序）并干净退出。`$PHONE/full0444/check.py` 对 `inside.csv` 与 `move.csv` 171 列恒等式及 `01101001` 切换校验全部通过；`desktop.log`（419 行）零 `panic`/`access violation`/`MISSED_RELOC`/`FATAL`/`GL_ERROR`/`GPU queue full`/`perf write error`；三份存档 SHA-256 不变（`save00.bin` `f858171c...`、`save01.bin` `05861d2c...`、`system.dat` `50a1e1f8...`）。
+- `$PHONE/full0444/ab.py` 对 `move.csv` 桌面结果：树屋 106 窗 2,024 帧 `18.55 FPS`、`uvec=1,240.4/f`、`mvec=1,240.4/f`（`fast=0/1` 对应 `18.34/18.75 FPS`、`cmd=2.45/2.26 ms`、`dt1 parse+cb=1.37/1.17 ms`）；普通户外 47 窗 948 帧 `19.68 FPS`、`uvec=2,185.2/f`、`mvec=2,185.2/f`（`fast=0/1` 对应 `19.49/19.87 FPS`、`cmd=3.58/3.37 ms`、`dt1 parse+cb=1.85/1.64 ms`）；高绘制量 21 窗 445 帧 `20.68 FPS`、`uvec=2,332.4/f`、`mvec=2,332.4/f`（`fast=0/1` 对应 `20.81/20.54 FPS`、`cmd=3.61/3.44 ms`、`dt1 parse+cb=1.97/1.70 ms`）。真机收益待用户安装 `Downloads/OoT3D-0.4.44.sisx` 实采。
+
+## 2026-12-13 0.4.44 真机采样与村内走动分析
+
+- `Downloads/perf (8).csv` 151 窗 171 列，SHA-256 `2dbd6a8b7679fb4bc369511e4c678ea8f6a5b4825af88af6827473da3ad98b64`，与归档 `$PHONE/full0444/phone.csv` `cmp` 一致，`$PHONE/full0444/check.py` 全部恒等式通过。`$PHONE/full0438/history.py` 口径：树屋 17 窗 516 帧 29.89、普通户外 27 窗 763 帧 27.69（`cmd` 18.78 ms、`gap3` 16.8%、`g4=0`）、高绘制量 10 窗 262 帧 25.51 FPS（`g4=0`）。全程 `gs_draws=0`、浮点常量 100% 镜像，正常聚焦平台 `long_l2_n=0`，仅末窗 `t=168.2 s`（第 150 行）复现 `focus_lost_n=1, unfocused=1`（4 次 `long_l2`，均墙钟 `47.16` / CPU `14.63 ms`）。
+- `$PHONE/full0444/ab.py` 与村内 OLS 对照：`fast_uniforms=1` 在各场景均稳定降 CPU——树屋 `l2_cpu 5.18 → 4.93 ms`（`dt1 parse+cb 3.63 → 3.16 ms`）；普通户外 `l2_cpu 10.41 → 10.08 ms`（`dt1 parse+cb 5.52 → 4.86 ms`，`dt0` 为 `26.70 → 28.88 FPS`、`cmd 18.95 → 17.84 ms`、`gap3 24.5% → 8.1%`）；高绘制量 `23.50 → 26.86 FPS`（`dt0` `23.45 → 27.87 FPS`、`gap3 56.2% → 14.9%`）、`l2_cpu 10.90 → 10.42 ms`；村内 43 净窗按负载与 `dt` 回归（$R^2=0.9920$）净省 `l2_cpu 0.529 ± 0.046 ms/f`、`gpu_cpu 0.573 ± 0.081 ms/f`（合并平台 80 窗 `-0.425` / `-0.520 ms/f`）。
+- 下平台进村走动（`t=114–167 s`，第 97–149 行）首次编译 13 个新程序（`68 → 81`）、18 次纹理上传；第 125 行后无编译。43 净窗（944 帧）均 `110.0 draws/f`、`32,188 verts/f`、21.55 FPS（`list5 36.32 ms`、`g3 74.5%`、`g4=13`）：按绘制量分轻（`<105`，15 窗 24.40 FPS）、中（`105–120`，16 窗 20.21 FPS）、重（`>=120`，12 窗 `129.4 draws/f`、`skin_draws 42.9/f`、`19.79 FPS`、`gpu+guest CPU 28.48 ms/f`）。10 个含 `long_l2` 净窗中 6 窗（`60.8–67.1 KB`）与 VBO 8 帧淘汰重复上传重合，另有约 85% 非 EBO 索引做 `IndexSnapshot` 无效双流全比对、`l2_periodic` 达 `90.7 KB/f` 及重段 `129.4 draws/f` 超过 `gProgramHashes[128]` 容量等问题。详见 [D88](decisions.md)。本次仅归档数据与更新文档。
+
+## 2026-12-14 0.4.45 构建、桌面验证与真机实测
+
+- **构建与单测**：固化 `FastUniformBurst`、实现 `fast_index_check`（`01101001` 正交对照）+ ARMv6 SIMD `MaxIndexFast`/零栈溢出 32 字节 `MatchesFast` + EBO 候选提升，并扩容 VBO/EBO 缓存至 `8 MiB / 2 MiB / 180` 帧（128 MiB 堆内）。`pytest -q tests` 65 项通过（`-Wall -Werror`）；ARM 反汇编确认 `FastUniformBurst` 零 `bl`/VFP、`MatchesFast` 循环零栈溢出。打包输出 `$PHONE/full0445/oot3d.exe`（`1,031,504` B，SHA-256 `b1e17c1078432140f7a8c124344b957c8a710d695d17618f55b78a2e71703b64`）及 `OoT3D-0.4.45.sisx`（`1,034,532` B，SHA-256 `1750728bae7308ec304848f1b51957e0b35f0b4e7d43708c097633d15728d5f3`，同步至 `~/Downloads/`，`phone_sis.py --verify-only` 三目标通过）。
+- **桌面 Qt EKA2L1 验证**：运行 `0xE56EBA06` 覆盖室内与户外平台、唤出娜薇及移动长跑 29,989 窗（归档 `$PHONE/full0445/move.csv`、`desktop.log`、`{in,out,fairy,move}.png`）：日志 0 报错、画面正常、存档三文件 SHA-256 不变（`f858171c...` / `05861d2c...` / `50a1e1f8...`）；`ab.py` 显示 `fast=1` 室内 `icmp 11.3K → 0.0K`、户外 `27.7K → 4.4K` 且 `ebo=4.4K` 一致、`dt1 attr 0.59 → 0.50 ms`；除第 10131 窗（`t=10,445 s`）偶发 1 次旧有 `gap3_l2_uniform_us` 无符号下溢外，其余 29,988 窗与新增列 169–171 恒等式全通。
+- **808 真机实测（`Downloads/perf (9).csv` → `$PHONE/full0445/phone.csv`，160 窗 171 列，SHA-256 `a2b79ba387e88c6e547bd725b3572b1d9438d9bcaf4b9b8512d1661ca817008b`）**：
+  - `$PHONE/full0445/check.py` 160/160 全部恒等式通过。`$PHONE/full0438/history.py` 全场景创纪录：树屋 11 窗 336 帧 **30.01 FPS**（`g3 0.9%`、`g4=0`）、普通户外 34 窗 1,001 帧 **29.00 FPS**（`cmd 17.78 ms`、`l2_cpu 9.90 ms`、`g3 6.9%`、`g4=0`、`ll2=0`）、高绘制量 8 窗 226 帧 **27.85 FPS**（`dt0,fast=1` 达 **29.04 FPS**，`g4=0`、`ll2=0`）。
+  - `$PHONE/full0445/ab.py` 证实 `fast_index_check=1` 全场景降 CPU：户外 `icmp 27.9K → 4.4K`（`-84.2%`，`ebo 4.4K` 一致）、`dt1 attr 2.91 → 2.62 ms`、`l2_cpu 10.04 → 9.77 ms`；村内 `icmp 25.8K → 3.5K`、`g3 54.1% → 48.5%`、满频 `dt1 attr 3.43 → 3.04 ms`。纳入 `probe_cpu_us` 的 OLS 回归显示村内（56 窗，$R^2=0.8338$）净省 `l2_cpu 0.481 ± 0.130 ms/f` / `gpu_cpu 0.533 ± 0.154 ms/f`（合并 99 窗 `-0.314` / `-0.307 ms/f`）。
+  - 村内 56 净窗（`1,362` 帧）VBO 扩容将 `long_l2` 由 `0.4.44` 的 11 次压降至 `3` 次（`g4` `13 → 4`、仅 1 窗 `60.8 KB` 上传）；`probe_cpu_us` 同时标出第 127–135 窗（`t=144.9–153.2 s`）发生 DVFS 降频（`183 → 213–244 µs`，村内帧率由满频 43 窗 **24.81 FPS** 降至 13 窗 **20.38 FPS**）。末窗 `t=178.0 s` 正常切任务管理器退出复现 `focus_lost_n=1`。详见 [D89](decisions.md)。
+
+## 2026-12-14 0.4.46 稳定纹理与顶点复查对照
+
+- 见 [D90](decisions.md)。`pytest -q tests` 65 项通过，覆盖跨窗口缩短周期、页变化、绘制间断、帧回绕与索引参考比对。`scripts/phone_build.sh "$PHONE/full0446"` 输出 EXE（SHA-256 `b02e88218877a994ac2d08ed78ea4303ac62827cd0fc55bcc2714101f9dc4f60`）与 SISX（`84d67c59f95885e64b1ecc570deed29791708532a83b76cda0a6d6117376743e`）。
+- Mac 桌面 Qt EKA2L1，证据在 `$PHONE/full0446/{move.csv,desktop.log,in.png,out.png,fairy.png,move.png}`。树屋出门、平台、唤出娜薇、移动可见，未见 panic、访问异常、遗漏重定位、GL 或队列错误。三份存档哈希不变。`check.py` 通过 95 窗 171 列，`ab.py` 按绘制数与顶点数筛选无编译、无纹理上传且聚焦的窗口。
+- 8→16 帧组，纹理哈希与 VBO 比对合计（KiB/帧）树屋 76.7→36.4（14/15 窗），普通户外 120.1→61.0（7/6 窗），高绘制量 122.1→58.8（4/2 窗）。普通户外连续同模式的第二窗各 2 窗，周期复查 74.7→37.5，总量 111.0→61.2。切换时会补查，分组统计同时看 `steady`。户外全部匹配窗 L2 CPU 2.14→2.01 ms，树屋 1.20→1.20，高绘制量 2.16→2.30。模拟器样本不足以证明稳定提帧，待 808 验证。
+- 第二轮临时 `cache_mode=2`，树屋到户外、移动与唤出娜薇，`full0446/audit/audit.csv` 92 窗通过，`audit/desktop.log` 无缓存复用失配、panic、访问异常、遗漏重定位或 GL 错误。已关闭测试应用，恢复桌面采样配置，核对三份存档未变。SISX 通过 `phone_sis.py --verify-only` 的 Symbian^3、Belle、808 目标检查，已逐字节核对 Downloads 副本。
+
+## 2026-12-14 0.4.46 真机对照
+
+- `Downloads/perf (10).csv` 归档到 `$PHONE/full0446/phone.csv`，SHA-256 `9c9b1395c9bb016b6b076f5398b4561477d925b7388b84721a26d8a1def11c2d`。同目录 `check.py` 通过 134 窗 171 列，按 `ab.py` 标准负载筛选（与 check.py 额外筛选不同），`detail.py` 分层。窗口编号从 0 开始，末窗 133 失焦。
+- 树屋 30.01 FPS，普通户外 28 窗 839 帧 29.46 FPS，8→16 帧组 29.21→29.68，三周期 5.43%→2.21%，均无四周期以上帧。校验总量 118.65→60.03 KiB/帧，L2 CPU 9.73→9.31 ms，两种 draw_timing 下都下降。只看连续同模式第二窗各 4 窗，L2 CPU 9.52→9.12 ms。高绘制量 7 窗 27.03 FPS。第 86 窗两次长 L2 合计墙钟 98.875 ms、线程 CPU 21.82 ms，无编译、上传或文件读取，无法归因于具体等待源。
+- 第 99–132 窗村内候选 20.78 FPS。5 个编译窗合计 10 次编译 699.5 ms，含 9/10 次长 L2。排除编译和纹理上传后 28 窗 617 帧 21.53 FPS，8→16 帧组校验 127.21→62.66 KiB/帧，21.49→21.56 FPS，探针均值分别 216/206 µs，不宜直接推断因果。464 个三周期帧中，435 个从上一呈现请求到第 5 列表完成回调返回超过 33,334 µs（按 gList5Done 更正，原记录误写为提交）。按实际 VBlank 顺序，426 个未在第二次刷新处理前提交第 5 列表，461 个未在此前触发第 5 列表完成通知。三周期与其余帧相比，提交均值 37.27 vs 32.19 ms，前缀中第二列表占 20.36 vs 16.63 ms，首列表启动前 14.50 vs 13.05 ms（其中与 swap 重叠 13.38 vs 11.78 ms）。第 5 列表提交后排队仅 0.70 vs 0.53 ms。优先查第二列表与前帧呈现重叠，冷编译另计。
+
+## 2026-12-14 0.4.46 渲染建议复核
+
+- 再次比对 Downloads 原件与归档，`check.py` 134 窗通过。新增私有分析脚本 `$PHONE/full0446/review.py`，核对第五列表提交、完成及回调时点，已更正前一条记录。分组计数、第二列表分项和后续实验见 [性能回顾](performance-808.md#0446-渲染优化建议复核)。只复核已有样本和实现，未更改 runtime，未产生新真机样本。
+
+## 2026-12-14 0.4.49 第二列表离屏 Benchmark
+
+- 0.4.47 自动阈值在标题触发，58 Draw，五轮完成。0.4.48 手动抓到森林 202 Draw，回放报 trace read mismatch 0x1310。发现 DSP 线程也走 PhysicalPointer，0.4.49 让 DSP 和目标地址只做原始范围转换，不碰 GPU 线程快照。
+- `pytest -q tests` 65 项通过。桌面 Qt EKA2L1 进树屋到科奇里森林，触摸左上，捕获 192 Draw、274 次 Uniform、623 次属性、81 次程序绑定。五组各 8 样本全通，正常退出，无 panic、遗漏重定位、访问异常或 GL 错误，三份存档 SHA-256 未变。证据 `$PHONE/full0449/{desktop.csv,desktop.log,in.png,out.png,check.py}`。回放首尾均为 192 Draw、272 次 Uniform、690 次属性、81 次程序绑定。测量边界与真实列表不同，不推算手机 FPS。
+- `scripts/phone_build.sh` + `phone_sis.py --verify-only` 三目标验证通过。Downloads/OoT3D-Bench-0.4.49/ 含 SISX（SHA-256 `86f28ea8d0ca93a9bee0b36840b314788ead8e495fe946ed16dd17464830094b`）、config.ini、README.txt。真机待验。
+
+## 2026-12-14 0.4.49 首份真机第二列表回放
+
+- 用户附件 gpu_bench.csv 已逐字节比对归档 `$PHONE/full0449/phone.csv`（SHA-256 `907e34f42e19e73b226b8f4acb99839fa9f3167d597cfb569461012a2f0df1f9`），同目录 `check.py`、`summary.py` 通过。采集地点未记录，命令 154352 B、资源 789712 B。真实列表 99 Draw、129 Uniform、62 纹理绑定、310 属性、47 启停、44 程序、104 缓冲绑定，0 FBO 切换和上传。回放属性 332、启停 57、缓冲绑定 111、FBO 和上传各 1。非 parse 各组除预期 Draw 差异外计数一致。
+- 每组 8 次，均值按提交 / glFinish / 总墙钟 / 渲染线程 CPU（ms）列出。full 17.375 / 10.453 / 27.828 / 11.738，repeat 16.297 / 11.000 / 27.297 / 11.642。合并正常基线 16.836 / 10.727 / 27.563 / 11.690。small 17.250 / 9.625 / 26.875 / 11.700，no_draw 11.875 / 1.750 / 13.625 / 7.942，parse 2.500 / 0 / 2.500 / 2.323。
+- 半宽高视口仅差 0.688 ms，接近首尾漂移 0.531 ms。no_draw 省约 3.75 ms 线程 CPU 和 13.94 ms 墙钟，含驱动、异步执行及等待。no_draw 比 parse 多约 5.62 ms 线程 CPU，含状态和资源准备、驱动调用及同步。下一步建议同列表保留 Draw 数缩减顶点量对照，并统计相邻绘制的兼容性，区分顶点与批次固定成本。不从本样本外推全程帧率。
+
+## 2026-12-14 0.4.50 固定绘制次数的离屏对照
+
+- pytest -q tests 通过 65 项，SISX 构建与 verify-only 通过。Downloads/OoT3D-Bench-0.4.50 与构建目录逐文件 cmp 一致。
+- 桌面 EKA2L1 从第一槽进入森林，手动触发后自动退出，未见 panic、access violation、MISSED_RELOC 或 GL 错误。三槽校验未变，配置已恢复。证据在 $PHONE/full0450/ 的 in.png、out.png、desktop.log、desktop.csv、check.py、tests.log、build.log。
+- 13 组各预热 3 次、计时 8 次，CSV 校验通过（106 行、19 列）。full/half/quarter/tiny 均 120 Draw、147 Uniform、421 属性调用，提交顶点数含重复索引依次为 30007/15012/7573/360。相邻同程序 63 对，跟踪状态完全不变 0 对。
+- 两端 no_draw 均为 147/421，no_uniform、no_attrib、neither 分别为 0/421、147/0、0/0。保留 CPU 准备和其他 GLES 调用。仅回放第二列表，无 Swap，等待 808 数据。
+
+## 2026-12-14 0.4.50 真机第二列表
+
+- $PHONE/full0450/phone.csv 经同目录 check.py 校验通过，91 Draw、29956 项、120 Uniform、312 属性，52 对相邻同程序、0 对跟踪状态不变。
+- submit + finish 中位数 ms，full 34.5、repeat 27、half 26.5、quarter 35、tiny 27.5、clip 25、small 25.125。full 最后两轮分别 21+67、180+18，线程 CPU 仅 11.505、12.604。顺序分组存在明显漂移，未能分离驱动阻塞与线程调度。
+- 线程 CPU 中位数 ms，repeat 11.26、tiny 9.35、parse 2.11、no_draw 首尾 7.34/7.42、no_uniform 6.68、no_attrib 7.08、neither 6.26。下轮优先交错完整基线与减 Draw 组，分段记录 CPU 和墙钟，省略 Draw 时保持前置状态提交。离屏结果不能推算游戏 FPS。
+
+## 2026-12-14 0.4.51 交错 GPU Benchmark
+
+- D93。执行 `scripts/phone_build.sh "$PHONE/full0451"`，128 MiB 堆，`tools/phone_sis.py --verify-only` 通过 Symbian^3、Belle、Nokia 808 目标核验。EXE SHA-256 为 51974ccda57d9f1b0595321b4c6c9590a24067f5f8aa00a3b20b0f9383ff88dc，SISX 为 a5500be3f1dcf6abf32d3a52b6337df866d8c75409b59df0a266324946bb86cf。~/Downloads/OoT3D-Bench-0.4.51/ 三文件与构建目录 cmp 一致。配置与 0.4.50 一致。`pytest -q tests` 73 项通过。
+- 使用 Mac 本机源码构建的桌面 Qt EKA2L1（RM-807，18767），第一槽树屋进森林，左上角触发后正常退出。证据在 $PHONE/full0451/ 的 in.png、out.png、desktop.log、desktop.csv、summary.txt。执行 `tools/gpu_bench.py "$PHONE/full0451/desktop.csv"`，158 行 37 列通过。170 个候选、36883 项，保留 127–128、85、42–43、0 次绘制，tiny 为 170 次共 510 项。全部 156 次回放 Uniform/纹理/属性/启停/程序/缓冲/FBO/上传为 225/88/561/94/71/165/1/1，四轮覆盖和计时一致性通过。
+- 第二次临时设 gpu_bench_legacy=1，树屋 27 Draw、13 组 104 次，legacy.csv 经 full0450/check.py 校验通过。两次会话均自动结束，未见 panic、access violation、MISSED_RELOC、运行时 GL 错误或回放失配。首轮 runtime start 前模拟器有一次 Invalid bitmap handle，启动后缺省 C 盘配置及未建第三槽的文件探测报不存在。已恢复桌面原配置，三份存档文件 SHA-256 校验不变，退出本次桌面实例。尚待 808 实测。
+
+## 2026-12-14 0.4.51 真机交错回放
+
+- `~/Downloads/gpu_bench.csv` 与 `$PHONE/full0451/phone.csv` 逐字节一致，SHA-256 为 58e327f10b3d7df42815ca69a7a1f0b9d8b3b8ba3b241c832a86e2bd6bf60ea6。`tools/gpu_bench.py "$PHONE/full0451/phone.csv"` 校验通过，158 行、37 列。结果见同目录 phone-summary.txt 和 drift-summary.txt。第二列表 96 次绘制、29,922 个提交项，54 对相邻同程序，跟踪状态完全相同 0 对。没有可据此直接合批的证据。
+- 84 个 full 中位数为墙钟 30 ms，提交 20 ms，尾部等待 10 ms，渲染线程 CPU 13.581 ms，客体线程 CPU 1.404 ms。两侧基线绝对差中位数 1 ms，最大 7 ms。所有计时样本最长 36 ms，本次未见 0.4.50 的 88/198 ms 尖峰。profile 内 glDraw 墙钟/CPU 中位数为 5.000/3.889 ms，含计时开销。
+- 由相邻 full 均值减测试组，结果逐列取中位数。tiny 同时减少了覆盖和几何工作，no_draw 保留状态提交。各差值不可相加，也不等于实际游戏提速。
+
+| 对照 | Draw 次数 | 墙钟 ms | 节省墙钟 ms | 节省渲染线程 CPU ms | 同时快于两侧 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| draw75 | 72 | 28.0 | 3.25 | 0.794 | 9/12 |
+| draw50 | 48 | 23.5 | 5.75 | 1.877 | 12/12 |
+| draw25 | 24 | 19.0 | 8.75 | 2.945 | 12/12 |
+| tiny | 96 | 24.0 | 6.00 | 2.114 | 12/12 |
+| no_draw | 0 | 14.5 | 14.75 | 4.226 | 12/12 |
+
+- 前四轮与后八轮 full 中位数分别为 26 → 31 ms，提交 16 → 21 ms，尾等 10.5 → 10 ms，线程 CPU 11.414 → 13.779 ms，固定算术探针 183 → 244 µs。与 CPU 变慢一致，不能据此确认频率、温度、特定系统调用或排队原因。两段 draw50 均省约 5.8 ms，tiny 分别省 4.5/6.75 ms。
+
+## 2026-12-14 0.4.52 顶点与索引缓存对照
+
+- D94。证据在 `$PHONE/full0452/`。旧路径临时布局探针 `probe/layout.py` 和 `probe/desktop.log` 统计森林木平台 75 次绘制，纯客户端、混合源、EBO 各为 47/25/3 次，各有 3,242/24,399/2,250 项。`first/` 的 5 位置草案在编号 9+15k 的 8 次停顿均撞上 base，交付版已改用 13 个位置。
+- `pixel/` 为临时桌面验证，第一轮前五个位置对比当前 240×400 RGBA 颜色缓冲，base、packed、base、indexed、base 与首张相差均为 0 像素。每张各有 95,999 个像素与首像素不同。仅代表本次回放，不能证明全场景或 808 图形一致。交付包已撤下探针和 glReadPixels，未分发探针包。
+- `scripts/phone_build.sh "$PHONE/full0452"` 与 `tools/phone_sis.py --verify-only` 通过，128 MiB、Symbian^3/Belle/808。EXE SHA-256 为 eb974096720696142bcf55e9033e53b2d2e876f1e445f166ad0bc62ea22af6b7，SISX 为 399366ec1270e1cfbb16a4bec064b0d816adfb0dce3edb096af002cda7cd0fd3。Downloads/OoT3D-Bench-0.4.52 下 SISX、config.ini、README.txt 与构建目录逐文件 cmp 相同，配置可沿用 0.4.51。`pytest -q tests` 80 项通过。主机额外以 clang++ -O2 ASan/UBSan 测连续 1–1025 字节、四种对齐、逐字节翻转的 MatchesFast，见 check_bounds.cpp、bounds.log。
+- 本机源码构建的 Qt EKA2L1（RM-807、18767）从第一槽进森林，见 in.png、out.png、desktop.log、perf.csv、desktop.csv、summary.txt。相同 EXE 再用 `packed_streams=0`、`gpu_bench_legacy=2` 重跑，见 baseline/。均为 67 Draw、29,775 项的第二列表。末三窗游戏实跑默认 19,020 项 EBO/帧，关闭后为 2,250 项（38,040 / 4,500 B），均无 VBO 重传。各自桌面均约 30 FPS，实际游戏窗口绘制量略不同。
+- `tools/gpu_bench.py` 校验默认 106 行及旧顺序 158 行通过，均 41 列。默认回放 104 次，三组均为 94 Uniform、54 纹理、273 属性、73 启停、38 程序。base/packed/indexed 使用 0/30,108/30,108 字节新增流，EBO 从 5 次 2,634 项增加至 13 次 19,404 项，缓冲绑定 99/101/117，索引比对 5,268/5,268/38,808 B。两变体相对基线配对墙钟中位数多 0.072/0.027 ms，线程 CPU 多 0.055/0.057 ms，基线差中位 0.142 ms，桌面尚无稳定收益。15 次间隔停顿仍见于 base 与 packed。桌面驱动和 808 不同，待真机复测。
+- 均正常退出，未见 panic、access violation、MISSED_RELOC、GL 错误、缓存审计告警或回放失配。模拟器仍有 C 盘配置和第三槽不存在的文件探测及窗口服务告警。三份存档 SHA-256 未变，恢复原桌面配置，已退出本轮桌面实例。
+
+## 2026-12-14 0.4.52 真机第二列表和连续帧
+
+- 最新 Downloads/gpu_bench (1).csv 和 perf (11).csv 分别归档至 `$PHONE/full0452/phone.csv` 和 `phone-perf.csv`。SHA-256 分别为 f77f27df6312f49a281ff22fc85b549c00927eb7099bfbdcc233651cfeed3a42 和 028a91aa9551dc97ee417f6921d354f02e61274e74a92f7e1700c1aaf246dca4。离屏 capture 18,780 个 EBO 项对应末六窗每帧 37,560 B。文件无共同会话 ID，按时间和覆盖推定同次。仓库 `tools/gpu_bench.py` 通过 106 行 41 列校验，同目录 `python3 check.py phone-perf.csv` 通过 111 窗 171 列计数恒等式，分段见 details.py、phone-details.txt。全程 draw_timing=1、long_recheck=0。
+- 86 Draw、30,808 项。104 次计时均为 119 次 Uniform、312 次属性设置、44 次相邻同程序、零次所有已计状态不变。base 中位 28 ms，提交 17、尾部 11，渲染线程 CPU 11.643 ms。packed/indexed 各 27 ms，对两侧均值配对分别节省 0.50/1.00 ms、CPU 0.229/0.412 ms。indexed 墙钟 18/24 胜两侧均值、9/24 同时胜两侧，CPU 23/24，提交 CPU 24/24。对 packed 的增量中位省 0.125 ms、CPU 0.252 ms。基线两侧差中位 2 ms、最大 7 ms，最慢回放 32 ms。EBO 由 4 次 2,121 项升至 13 次 19,164 项，索引核对 4,242 → 38,328 B，顶点和纹理核对中位 81,168 → 111,276 B，缓冲绑定 116 → 136。保留 D94 默认配置。
+- 以数据行为 1 起始。普通户外 375 帧 28.56 FPS，三周期 10.1%。村内候选第 67–111 窗剔除编译、普通纹理上传窗剩 885 帧 24.17 FPS，三周期 47.1%。第 83–92 窗与 106–111 窗均无编译或纹理、顶点、索引上传，程序键哈希命中 100%。两段分属不同视角和负载，不能直接归因于一项改动。
+
+| 指标 | 83–92 | 106–111 |
+|---|---:|---:|
+| 帧数 / FPS | 287 / 28.46 | 122 / 20.01 |
+| Draw / 提交项每帧 | 106 / 31,334 | 95 / 31,752 |
+| 三周期 / 列表五在 33.334 ms 内完成 | 31 / 265 | 122 / 0 |
+| 距上一请求列表五完成 ms | 30.71 | 41.26 |
+| 首列表排队 / 与前次呈现重叠 ms | 10.88 / 10.38 | 15.60 / 14.81 |
+| Swap / 第五列表后等待 ms | 10.33 / 4.31 | 14.77 / 8.57 |
+| 第二列表墙钟 / 线程 CPU ms | 16.59 / 11.50 | 21.82 / 13.19 |
+| 渲染 / 客体线程 CPU ms 每帧（估） | 14.37 / 9.03 | 16.58 / 10.50 |
+| 算术探针中位 µs / 混音墙钟 µs 每块 | 183 / 143 | 244 / 555 |
+| SVC 每秒 | 2,209 | 1,755 |
+
+末段所有帧连列表五提交也错过第二个 VBlank。队列重叠包含前一帧 Swap，不可相加。混音墙钟包括调度。DSP 抽样每 100 个 tick 更新，窗口加权 CPU 约 10.9% → 18.5%。粗按当时每帧 CPU 消耗与每秒音频负载外推，30 FPS 需单核约 81% → 100%，尚未计系统和其他线程，且不代表实际 CPU 占用。离屏阶段 101/104 个探针在 183–184 µs，不能用回放估算末段实跑。日志没有时钟频率、温度或 GPU 硬件计时。
+
+## 2026-12-14 0.4.53 提前提交与覆盖混合的桌面验证
+
+- 方案见 [D95](decisions.md)。`scripts/phone_build.sh "$PHONE/full0453"` 和 `tools/phone_sis.py --verify-only` 通过，128 MiB，Symbian^3/Belle/Nokia 808。EXE SHA-256 为 b4ecb0bc24186e6ca807e8c9049a38dc08ef9a55db350ae4bc59f3bafc00c4f8，SISX 为 9084d39f3f1e1884ba96ef1df08a48e1a75c61d7a0436bff5d8baa2212862cf8。Downloads/OoT3D-Bench-0.4.53 下安装包、README.txt 与 config.ini 逐文件 cmp 通过，可沿用 0.4.52 配置。`pytest -q tests` 100 项通过。用新版工具复验 0.4.51 和 0.4.52 真机回放通过。
+- 本机 Qt EKA2L1（RM-807、18767）用第一槽进森林平台两次。临时桌面探针见 `$PHONE/full0453/pixel/`，首轮前五次回放 240×400 RGBA 缓冲与首张均相差 0 像素，每张有 95,999 像素与首像素不同。已撤下探针及 glReadPixels，重编交付包。只验证这个场景。
+- 交付版同目录 in.png、out.png、desktop.log、perf.csv、desktop.csv、summary.txt、flush.txt。84 窗 177 列，check.py、`tools/flush_bench.py "$PHONE/full0453/perf.csv" --start 61` 通过。最后 24 窗共 732 帧，关 365 帧、合格 363、调用 0，开 367 帧、合格 366、调用 366。各 30.01 FPS，未见三周期帧。4 组满足条件，开减关中位数为 Swap −0.031 ms、首列表排队 −0.057 ms、第五列表完成 −0.171 ms，新增调用每帧 0.008 ms，桌面已达帧率上限。
+- `tools/gpu_bench.py "$PHONE/full0453/desktop.csv"` 校验 106 行 44 列。67 Draw、29,775 项，44 次允许直写，混合设置 40 → 28，启停总数 73 → 78。配对中位省墙钟 0.096 ms、线程 CPU 0.015 ms，31/48 快于两侧均值、13/48 同时胜两侧，基线差中位 0.246 ms。保留两项实验等待 808，不据此启用日常默认。
+- 两次均正常退出，无 panic、access violation、MISSED_RELOC、GL 错误、缓存告警和回放失配。模拟器保留 C 盘配置、第三槽探测及窗口服务等告警。三份存档 SHA-256 未变，已恢复原配置并退出本轮桌面实例。待收 808 本次两份日志。
+
+## 2026-12-14 0.4.53 真机连续帧与回放
+
+- 最新 Downloads 的 perf (12).csv 和 gpu_bench (2).csv 已归档到 `$PHONE/full0453/phone-perf.csv`、`phone.csv`，SHA-256 依次为 f5944d3a7f803b64b4b88726364c7028e7c45fd8c94a0e2e023bf8fb9665739b、40a0af0320f4adbf69a36033c8af1663ec182f3fcdc3f1e83cb6e0a6bb7fb23b。check.py、tools/flush_bench.py、tools/gpu_bench.py 通过，见 phone-details.txt、phone-flush.txt、phone-summary.txt、overview.txt。实跑 144 窗 177 列，回放含表头 106 行 44 列。时间、字段和末段 EBO 用量一致，无唯一会话 ID。
+- 树屋 331 帧 29.49 FPS，普通户外 193 帧 26.99 FPS，未采到标准高绘制量。91–106 窗约 104 Draw，442 帧 27.06 FPS。全程只 93–96 窗满足 D95 严格四窗配对，关到开 26.11 → 27.32 FPS，第五列表 −0.408 ms，Swap +0.319 ms，单组无法确认收益。
+- 122–142 窗 429 帧，127.1 Draw、35,123 项/帧，均为三周期，无编译、纹理或 VBO/EBO 上传。开关分段描述，关 203 帧、开 226 帧均 20.01 FPS。首列表排队 13.24 → 13.07 ms，Swap 12.62 → 12.77 ms，第五列表完成 37.96 → 38.07 ms，glFlush 平均 0.142 ms。整体第五列表 38.02 ms，0/429 赶上 33.334 ms，平均晚 4.69 ms。11.79 ms 等待在错过刷新之后。首列表排队 13.15 ms 中 12.68 ms 与上一帧呈现重叠，不能再加 Swap。第二列表墙钟 21.89 ms、线程 CPU 13.91 ms，属性 4.70、Draw 4.75、常量 3.86 ms。
+- 67–84 窗 255 帧 13.25 FPS，93 帧至少四周期，第二列表均值 34.28/12.36 ms（墙钟/CPU），58 次长列表共 4554.125/818.753 ms。细看 69–74 窗，61 帧 9.07 FPS，无编译、纹理、VBO、EBO 上传和失焦，32 次长列表共 2433.625/433.776 ms。第二列表均值 52.50/13.08 ms，常量阶段 31.19 ms，相近绘制量的 91–106 窗为 3.22 ms。算术探针均为 183 µs，客体 SVC 1064 次/秒，流畅段 2160 次/秒，混音均约 205 块/秒，单块 385 对 142 µs。三条被测线程合计约占 37.4% 对 74.7%，不含系统其余负载。143–144 窗再现 5 次长列表共 376.000/74.616 ms。现有证据无法在驱动等待、线程抢占等原因之间定论。
+- 118 Draw 固定回放 33,852 项、173 次 Uniform、457 次属性、55 次程序绑定。捕获 EBO 19,704 项与末段 39,408 B/帧相符。覆盖直写 35 次，混合设置 64 → 52，启停 75 → 80。各自墙钟中位 32 → 33 ms，两侧配对省 0.000 ms，提交慢 0.500、收尾快 0.500、线程 CPU 慢 0.038 ms，23/48 胜均值、10/48 同时胜两侧。基线差中位 1.812 ms，最大 76.75 ms。两种模式分别有 110.75/132.75 ms 尖峰，最慢的前 16 Draw 片段墙钟 60.50 ms、线程 CPU 4.029 ms。按 [D96](decisions.md) 撤下两项实验。
+
+## 2026-12-14 0.4.54 短顶点流合并与长帧诊断
+
+- `scripts/phone_build.sh "$PHONE/full0454"` 和 `tools/phone_sis.py --verify-only` 通过，Symbian^3/Belle/Nokia 808。EXE SHA-256 为 034a2fe6c5d787409cf47d3aef88404f0fcb5c07137e345729e418ebb11685ef，SISX 为 296941fd41f1a5358c5c54b81110c3043b7f8ce54a06ac3aac6d06f03ba9ff5d。Downloads/OoT3D-Bench-0.4.54 下 SISX、config.ini 和 README.txt 逐文件 cmp 一致。pytest -q tests 113 项通过，另以 clang++ -O1 ASan/UBSan 跑 pica_test.cpp 通过，见 san/。0.4.51–53 真机回放复验通过，0.4.53 两份工具摘要与旧版逐字节一致。
+- 本机 Qt EKA2L1 RM-807 第一槽森林平台三次，临时探针见 `$PHONE/full0454/pixel/` 和 `pixel2/`。两次各五张 240×400 RGBA 与首张相差 0 像素，每张 95,999 像素异于首像素。额外 EBO 解绑削减后合并模式缓冲绑定 166 → 145。已撤下读回探针后重新打包，交付 EXE 无 probe color 字符串。只核对该场景。
+- 交付版见同目录 in.png、out.png、desktop.log、perf.csv、group.txt。check.py 校验 93 窗、182 列，`tools/flush_bench.py "$PHONE/full0454/perf.csv" --start 61` 有 7 组匹配，开减关中位第五列表 +0.134 ms，FPS −0.005。61–93 窗关 521 帧、开 489 帧，均 30.01 FPS，均无三周期及更慢帧。EBO 复用 38,040 → 58,380 B/帧，合并每帧 28 Draw、10,170 项、77,848 B。两侧无 VBO/EBO 上传。
+- `tools/gpu_bench.py "$PHONE/full0454/desktop.csv"` 通过，见 summary.txt。104 次计时，67 Draw、29,775 项不变。合并覆盖 26 Draw、9,402 项、74,852 B。EBO 13 → 39 Draw、19,404 → 28,806 项，属性调用 273 不变，缓冲绑定 117 → 145，VBO 与纹理核对量中位增加 43,634.5 B。配对墙钟慢 0.089 ms，仅 17/48 胜均值，基线差中位 0.186 ms，桌面本次无可用线程 CPU。未据此启用日常默认。
+- 三次均正常退出，无 panic、access violation、MISSED_RELOC、GL 错误、缓存审计或回放失配。模拟器仍有服务结构尺寸告警。三份存档 SHA-256 不变，已恢复配置并退出本轮桌面实例。待 808 两份日志和画面反馈。
+
+## 2026-12-14 引擎级 HLE 方案评估
+
+- 交付[直发 GLES 方案](engine-hle.md)并更新交接、性能回顾和文档索引，见 [D97](decisions.md)。已核对 GSP 提交与呈现边界、第二列表计时、PICA 跨列表状态、GLES 缓存和回放校验。主机 C++20 测得 sizeof(PicaState) 为 65,856 B，118 份为 7,771,008 B，建议共享描述并按变化保存参数。
+- 在仓库根运行方案末尾的复算命令，输出存于 `$PHONE/full0454/engine-check.txt`。0.4.53 第 122–142 窗 429 帧和 429 个有效时序样本，首列表前 13.202 ms、第二列表 21.886 ms，提交前各项合计 37.427 ms，另有排队 0.535 ms、执行到回调返回 0.056 ms。总计 16,309,875 µs，与 list5_elapsed_us 完全一致。假设每帧提前 3、4、4.69、5、6 ms，窗均值在预算内的分别为 0、4、9、15、21 窗。此项为算术试算，无法推断逐帧达标率。
+- 交叉核对 0.4.52 末六窗 122 帧、95 Draw/帧，第五列表平均 41.257 ms。0.4.53 第 91–106 窗 442 帧 27.06 FPS，有效第五列表 440 份，384 份进入 33.334 ms。方案要求逐帧计数及实跑复核。此次仅更新文档，未实现或测试新渲染路径，未打包。
+
+## 2026-12-14 引擎级 HLE 参考实现与科奇里森林资源复核
+
+- GitHub 插件恢复后核对 noclip.website `2cebac2a` 的 ZSI、ZAR、CMB、CMAB 与渲染流程，TriAevum `55e0c408` 的命令提交、几何缓存和 PICA 渲染契约，以及 zeldaret/oot3d `3a4fc4f9` 支持的版本。固定版本链接及对方案的影响见[设计文档](engine-hle.md)和 [D98](decisions.md)。
+- 本机 AQEW 的 `scene` 下有 724 份 ZSI 和 106 份 ZAR。本次只对 `spot04` 做详细检查。复核命令为 `d="$HOME/Developer/oot3d-local/m4-phone-1212/engine-review-1214"` 后执行 `python3 "$d/verify.py" | cmp - "$d/verify.txt"`。本地一次性脚本与输出 SHA-256 前缀为 `eb53837cd552` 和 `d9345c0d6376`。按模型逐项核对图元表、索引范围、位置流边界和纹理数据，索引项按图元计数相加，房间 1 的未引用 2 字节不计入。
+- 三个房间共 41 个网格、33,135 个索引项。初筛 18 个、26,076 项，其中 16 个仅绑定一张纹理。房间 0 的 9 个候选中，网格 3、4、7 共 11,907 项。房间 0 另有 9 个 Alpha 测试网格和 3 个混合且受材质动画影响的网格。没有用这些总数推断运行时 Draw 或耗时。未运行新渲染路径，0.4.55 仍为方案。
+
+## 2026-12-14 引擎钩子与渲染路径侦察（桌面）
+
+- 新增三个默认关闭的诊断开关：`cmd_stats=1` 每 300 张列表打印跳转、字节和寄存器写入统计；`dump_list=N` 把第一张至少 N 个 Draw 的列表连同客体堆、线性内存和镜像写到 `E:\oot3d\dump\`（只留在本机受限目录）；`engine_hle=1` 安装引擎钩子并做影子统计。见 [D99](decisions.md)。
+- 桌面 Qt EKA2L1（18767）标题与树屋：`cmd_stats` 连续 5×300 张列表 `jumps=0`。树屋每 300 张列表 5.04 MB、2,700 Draw；VS 浮点常量数据（0x2C1）和雾 LUT 数据（0x0E8）写入最多。
+- 转储一帧标题列表（77,888 B，3,336 包，45 Draw）到 `~/Developer/oot3d-local/engine-hle/dump1/`：按 48 B 分块，1,476/1,622 块能在堆里找到原样副本。
+- `engine_hle=1` 三钩子安装后标题与树屋无报错、画面正常。累计 20,000 次 `draw_elements` 中 19,732 次来自 `0x004AACA0`（每次调用一次绘制），268 次来自 `0x0013A52C` 的 259 次调用，其他来源 0。出口计时：标题 4,000 次绘制，墙钟 6.77 s 内 `0x004AACA0` 累计 58 ms；树屋 14.53 s 内 63 ms（另有 `0x0013A52C` 2.8 ms）。桌面 JIT 下客体逐绘制构造约 15 µs，不能外推到 808。
+- `pytest -q tests` 113 项通过。未打包，未上真机，平台和村内尚未用钩子版本走到。
+
+## 2026-12-14 0.4.55 引擎身份与绘制备忘（桌面）
+
+- `engine_hle=2`：`0x004AACA0` 入口钩子写标记，GPU 线程按地址贴身份；无标记的绘制用几何寄存器散列。备忘命中时跳过 `GetTarget`、`GetProgram`。`engine_hle=3` 审计。见 [D100](decisions.md)。
+- 路线脚本（标题 → 树屋 → 平台 → 下梯到村子）在 Qt EKA2L1 上跑通。审计模式无中止。`engine_hle=2` 每 3,000 次绘制约 2,690 次命中、55 次未命中、250 次下屏跳过。`engine_hle=0` 树屋正常。截图只留在本机。
+- 树屋的预录命令记录：每条 1,104 B，堆中按 0x470 间隔排列。`0x00322644` 上的影子统计中，没有这种尺寸往线性内存的拷贝，回放函数未找到。
+- 打包 `$PHONE/full0455/OoT3D-0.4.55.sisx`（SHA-256 `88c1ad05…`），连同 README、`config-off.ini`、`config-on.ini` 放在 `~/Downloads/OoT3D-Engine-0.4.55/`。`pytest -q tests` 通过。未上真机。
+
+## 2026-12-14 撤回绘制备忘；命令流来源诊断（桌面）
+
+- **撤回备忘：** 按用户决定暂缓绘制备忘，代码已从 `renderer.cpp` 撤回，`engine_hle=2` 只剩标记。`pytest -q tests` 113 项通过，构建无告警。0.4.55 包仍是撤回前的版本，默认关闭。
+- **GX 拷贝：** `cmd_stats=1` 下，树屋稳定运行时 RequestDma 和 TextureCopy 都是 0。
+- **毒化实验：** `cmd_stats=2` 第一版只按起始地址检查，结果在标题画面撞上未被重写的特征值，报 `FATAL PICA command runs past the list detail=0xd00dfeed`。改为按地址范围检查并还原后，树屋每 300 张列表中，被检查的 1,260,720 个字有 8,400 个未被重写（0.67%），分布在 360 段里，每段都短于 256 B。
+- **探针：** `engine_hle=4` 下，所有提交块都在线性内存。树屋每 3,000 块里，静态网格 1,196 块（平均 634 B），`draw_shape` 704 块（平均 1,202 B）。
+- **逐帧字节相同的比例：** 树屋接近 100%，平台和村子走动时 57–70%，村子站立时 75–84%。静态房间块全程约 99.7–100%，角色块 30–60%。
+- **结论与下一步：** 见 [engine-hle.md 第 8 节](engine-hle.md#8-命令流的真实来源2026-12-14桌面诊断) 和 D101。桌面配置已恢复成 `perf_log=1`、`show_fps=2`，存档与备份一致。
+
+## 2026-12-14 回放函数与块级量化（桌面，`engine_hle=3`）
+
+- **回放函数：** `0x0014E3E0`。静态房间网格每个由两部分组成：材质状态块和一条从堆中预录描述符拷贝的记录，记录里包含绘制触发。详见 [engine-hle.md 第 9 节](engine-hle.md#9-回放函数与块级量化2026-12-14桌面-engine_hle3)。
+- **覆盖率：** 把“结束”提交和 7 个直接写指针的函数都算作块后，村内约 100% 的列表字节和全部绘制都落在块内。
+- **重复度：** 村内走动时，带绘制的块逐字节相同约为 0%，去掉常量数值后结构 100% 相同。相邻静态网格约 58% 共用材质，但几乎每条记录的矩阵常量都不同。
+- **游戏内存档：** 按用户建议在村里存档，但 OoT 在科奇里森林读档会回到林克的家，所以不能用。模拟器即时存档包含运行时代码，换了构建就失效。存档已恢复为备份，逐字节一致。桌面配置已恢复。
+- **测试：** `pytest -q tests` 113 项通过。
+
+## 2026-12-14 方案评估：翻译缓存与绘制合并都放弃
+
+- 用户先选了方案 1（结构级翻译缓存）。按 808 `gpu_bench` 已有数据估算，命中后净省不到 1 ms，所以没有实现，改做方案 2。理由见 D102。
+- 方案 2 先做了可行性诊断：新增 `cmd_stats=3`（`runtime/src/gpu/merge_stats.cpp`，默认关），比较相邻绘制的完整状态。村内走动时，只有约 12% 的相邻对可合并，约 80% 的相邻对纹理不同。即使允许重排，同状态的比例也只有约 28%。合并收益约 1 ms，不实现。详见 [engine-hle.md 第 10 节](engine-hle.md#10-绘制合并的可行性2026-12-14桌面-cmd_stats3)。
+- 第 9 节里“58% 相邻记录共用材质”的统计有误，已更正。
+- 存档与备份逐字节一致，桌面配置已恢复为 `perf_log=1`、`show_fps=2`。`pytest -q tests` 113 项通过。
+
+## 2026-12-14 0.4.56：Uniform 阶段拆解（待真机）
+
+- **起因：** 808 村内 `perf (12).csv`（83 个窗口）每帧 109 次绘制、57 次程序切换。Uniform 阶段墙钟 5.53 ms，上传 1,553 行，平均每次绘制约 14 行。但 0.4.49 离屏回放中，去掉全部 `glUniform` 调用只省 0.7 ms 线程 CPU。第二列表墙钟 9.33 ms，其中线程 CPU 4.76 ms。推测 Uniform 阶段的墙钟主要来自驱动阻塞、抢占，或在程序切换后的首个 `glUniform` 里做的延迟工作。
+- **新增计时：** `perf.csv` 末尾追加 14 列，只在逐绘制计时开启时统计。
+  - `uni_cpu_us`：Uniform 阶段的线程 CPU。
+  - `uni_switch_n/us/cpu_us`：本次绘制切换了程序时的次数、墙钟和 CPU。
+  - `uni_c_*`、`uni_bone_*`、`uni_misc_*`：常量、骨骼和杂项三类 `glUniform` 调用的调用次数、行数和墙钟。
+  - `draw_cpu_us`：Draw 阶段的线程 CPU。`draw_switch_us`：切换了程序的绘制在 Draw 阶段的墙钟。
+- **桌面（只验证列有数，不代表 808）：** 每窗约 1,800 次绘制、930 次切换。`uniform_us` 6.0–7.0 ms，其中切换绘制占 3.7–4.6 ms，常量 `glUniform4fv` 本身 1.5–2.0 ms。
+- **包：** `$PHONE/full0456/OoT3D-0.4.56.sisx`（SHA-256 `43dd33df…52de`），连同 `config.ini`（`perf_log=2`）和 README 放在 `~/Downloads/OoT3D-Uniform-0.4.56/`。`pytest -q tests` 113 项通过。存档与备份一致，桌面配置已恢复。
+
+### 0.4.56 真机结果（`$PHONE/full0456/phone.csv`，用户先跑树屋，再到平台，最后进村内）
+
+各列都是每帧平均值，取各段稳定窗口：
+
+| 场景 | 帧数 | FPS | 绘制 | 程序切换 | Uniform 墙钟 | 其中线程 CPU | 切换绘制占 | 常量 `glUniform4fv` | 骨骼 `glUniform` | Draw 墙钟/CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 树屋（窗 31–54） | 731 | 30.0 | 40.9 | 26.6 | 2.03 ms | 0.77 ms | 1.68 ms | 37.7 次 1.68 ms | 12 次 0.05 ms | 1.85/1.44 ms |
+| 平台（窗 61–96） | 956 | 26.0 | 77.7 | 46.3 | 3.56 ms | 1.38 ms | 2.67 ms | 69.7 次 2.97 ms | 22 次 0.07 ms | 3.37/2.55 ms |
+| 村内（窗 145–167） | 468 | 19.9 | 119.3 | 55.9 | 4.25 ms | 1.94 ms | 3.33 ms | 97.3 次 3.29 ms | 48 次 0.15 ms | 4.11/3.09 ms |
+
+- **时间集中在程序切换后的第一个常量调用：** 村内切换绘制的 Uniform 阶段每次 59.5 µs，其中 CPU 24.5 µs。不切换的每次 14.6 µs，其中 CPU 9.0 µs。按差值算，每次切换多出约 45 µs 墙钟、约 15 µs CPU，每帧合计约 2.5 ms 墙钟、0.9 ms CPU。
+- **耗时与上传量无关：** 骨骼行在同一次绘制里、常量调用之后上传，每次 30 行只要约 3 µs。常量调用平均 15.6 行却要 34 µs。说明驱动在 `glUseProgram` 时只做记录，切换的实际代价落在之后的第一个 `glUniform` 里。
+- **Draw 阶段不受切换影响：** 切换的绘制每次 36 µs，不切换的 33 µs。
+- **村内整帧：** `cmd` 23.6 ms、`swap` 12.4 ms、`wait` 12.9 ms，总 CPU 占用 65%，CPU 没有跑满。Uniform 阶段墙钟里不属于本线程的约 2.3 ms，可能是在等驱动或 GPU 资源。
+- **桌面排序估算（`cmd_stats=4`，村内走动）：** 每帧约 97 次绘制、49 次切换、约 25 个不同程序，约 60% 的绘制是不透明且开启深度写入的。只在同一目标的连续不透明段内按程序稳定排序，切换能从约 49 次降到约 35 次，减少约 28%。按 808 每次约 45 µs 算，只省约 0.7 ms 墙钟。即使把切换降到程序数这个下限，也只省约 1.1 ms。
+
+## 2026-12-15 0.4.57：程序切换基准（待真机）
+
+- 新增 `switch_bench=1`（`runtime/src/gpu/switch_bench.cpp`，默认关）。GPU 线程初始化后，在 64×64 离屏目标上跑合成程序，然后照常进入游戏，结果写入 `E:\oot3d\switch_bench.csv`。
+- 合成程序按 0.4.56 桌面实测的游戏程序规模设计：常量 14–31 行（少数 96 行），顶点着色器源码 2.3–5.6 KB，片元着色器 1–1.5 KB。
+- 共 14 组，每组 200 次绘制，跑 6 轮，每轮轮换各组顺序，记录 `glUseProgram`、`glUniform`、Draw 的墙钟、`glFinish` 和线程 CPU。
+  - 对照：`same`（不切换）、`alt`（两个程序交替）、`alt_nouni`、`alt_1row`。
+  - 常量行数：`alt_rows96`、`alt_rows16`。
+  - 着色器长度：`alt_vs8`、`alt_vs100`、`alt_fs40`。
+  - 程序个数：`cycle25`。
+  - 只切换不画：`alt_nodraw`。
+  - 同一程序下切换混合或顶点格式：`same_blendtoggle`、`same_attrtoggle`。
+  - 交替加混合：`alt_blend`。
+- 桌面上能跑通，跑完正常进入标题画面。包 `$PHONE/full0457/OoT3D-0.4.57.sisx`（SHA-256 `edea2854…ddad`），连同 `config.ini` 和 README 放在 `~/Downloads/OoT3D-Switch-0.4.57/`。`pytest -q tests` 113 项通过。
+
+### 0.4.57 真机结果（`$PHONE/full0457/phone.csv`）
+
+每组 6 轮的中位数，单位是 µs/次绘制。总计 = 提交循环 + `glFinish`。
+
+| 组 | 总计 | Uniform | Draw | `glFinish` | 本线程 CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| same | 142.5 | 10.0 | 7.5 | 123.1 | 12.6 |
+| alt | 160.6 | 10.9 | 5.0 | 140.0 | 13.7 |
+| alt_nouni | 148.1 | 0 | 10.0 | 138.1 | 10.6 |
+| alt_rows96 / alt_rows16 | 152.5 / 155.0 | | | | ~13.5 |
+| alt_vs8 / alt_vs100 | 105.0 / 250.9 | | | 85.6 / 229.7 | ~14 |
+| alt_fs40 | 170.0 | | | 147.5 | 14.0 |
+| cycle25 | 182.5 | | | 159.7 | 14.3 |
+| alt_nodraw | 65.0 | | | 55.0 | 6.6 |
+| same_blendtoggle / same_attrtoggle / alt_blend | 162.5 / 160.0 / 158.1 | | | | ~14 |
+
+- **绘制本身才是大头：** 即使只画一个三角形，每次绘制也要约 140 µs，几乎全部在 `glFinish` 里等后端，本线程 CPU 只有约 14 µs。
+- **程序切换只多约 18 µs：** 轮换 25 个程序多约 40 µs。
+- **基本无关的因素：** 常量行数、混合、顶点格式。
+- **顶点着色器长度影响最大：** 每条乘加每次绘制约 1.5 µs。片元着色器影响很小。
+- **对 0.4.56 结论的修正：** 游戏里切换后首个 `glUniform` 多出的约 45 µs，更可能是后端积压后提交被阻塞，而不是切换本身贵。村内每帧 120 次绘制，按每次 140 µs 以上算，后端至少要 17 ms。
+
+## 2026-12-15 0.4.58：单次绘制开销基准（待真机）
+
+- `switch_bench=2` 新增 12 组测试，目标改为 512×256（8×4 个块），用来区分绘制开销按什么增长：
+  - 顶点数：3 / 300 / 3000；
+  - 顶点着色器：8 / 40 / 100 条乘加，另加 100 条放在永不执行的常量分支里；
+  - 屏幕覆盖：单块小三角形和铺满整个目标；
+  - 是否上传常量、是否切换程序。
+- 另加一个 `EPriorityAbsoluteVeryLow` 的空转线程，开跑前先在空闲时标定每毫秒的进度。之后按 `spin / (spin_per_ms × 墙钟)` 估算等待期间 CPU 空闲的比例，用来区分 GPU 忙和驱动在别的线程里耗 CPU。
+- 包 `$PHONE/full0458/OoT3D-0.4.58.sisx`（SHA-256 `25cfafa0…fe47`），连同 `config.ini` 和 README 放在 `~/Downloads/OoT3D-Draw-0.4.58/`。桌面上能跑通，`pytest -q tests` 113 项通过。
+
+### 0.4.58 真机结果（`$PHONE/full0458/phone.csv`）
+
+每组 6 轮的中位数，单位是 µs/次绘制。
+
+| 组 | 顶点 | 总计 | `glFinish` | 本线程 CPU |
+| --- | ---: | ---: | ---: | ---: |
+| vs8_v3 / vs40_v3 / vs100_v3 | 3 | 95.0 / 140.0 / 230.9 | 85 / 130 / 220 | ~9.5 |
+| dead100_v3 | 3 | 256.2 | 245.0 | 9.6 |
+| vs40_v300 / vs40_v3000 | 300 / 3000 | 232.5 / 875.0 | | ~9.8 |
+| vs8_v3000 / vs100_v3000 | 3000 | 660.0 / 1580.6 | | ~9.5 |
+| vs40_full / vs100_full | 6（铺满 32 块） | 1150.9 / 1400.0 | | 9.5 |
+| vs40_v3_nouni | 3 | 132.5 | 120.9 | 7.4 |
+| alt40_v3 | 3 | 150.0 | 135.0 | 10.6 |
+
+- **耗时在 GPU：** 空转线程在所有组里都接近满速，等待期间 CPU 是空闲的，时间花在 GPU 硬件上，不是驱动在别的线程里耗 CPU。
+- **单次绘制的固定开销：** 3 个顶点、8 条乘加也要约 95 µs，推到零指令约 83 µs。
+- **顶点着色器在每次绘制上有固定成本：** 只画 3 个顶点时，每条乘加每次绘制约多 1.5 µs。100 条放在永不执行的分支里反而更慢（256 µs），QPU 编译器很可能把分支展平成条件执行，所以代码长度就等于执行量。
+- **每个顶点的成本也随着色器长度增长：** 8、40、100 条乘加分别约为 0.19、0.25、0.45 µs/顶点。
+- **屏幕覆盖：** 铺满 32 块比单块多约 1 ms。顶点着色器从 40 条加到 100 条，铺满时多 249 µs，单块时只多 91 µs。说明渲染时按块重跑顶点着色器，覆盖的块越多，顶点着色器的成本越高。
+- **结论：** 808 的 GPU 每次绘制约 85 µs 加上顶点着色器的开销，而顶点着色器的开销还要按覆盖的块数放大。村内每帧 120 次绘制，游戏的顶点着色器又长（导出的 58 个顶点着色器中位数 116 行），这就是瓶颈。
+- **可压缩的方向：** 导出的着色器里，位置先经模型矩阵（3 个 dot4），再经视图矩阵（3 个 dot4），最后经投影矩阵（4 个 dot4）。法线也是两次 3×3 变换加一次归一化。如果在 CPU 上把相邻的常量矩阵预先相乘，并在翻译时折叠成一次变换，位置链能从 10 个 dot4 降到 7 个，只算裁剪坐标的分箱阶段更能降到 4 个。另外还有 `picaMul` 的逐分量零判断。
+
+## 2026-12-15 0.4.59：延后 Swap（待真机）
+
+- **起因：** 拆解村内一帧（0.4.56，每帧 50.1 ms）：
+  - 呈现请求后，渲染线程卡在上一帧的 `eglSwapBuffers` 约 12.4 ms，而游戏在 0.4 ms 时就已经把列表 1 放进队列了。
+  - 列表 1–5 共约 24 ms，第 5 列表在 37.3 ms 完成，错过 33.3 ms 的截止。
+  - 之后空等 12.9 ms 到第三次刷新。
+  - 0.4.53 试过在第 5 列表后提前 `glFlush`，Swap 阻塞没有变化，所以它更可能在等显示或合成器，而不是等 GPU 画完。
+- **做法：** 新增 `defer_swap`。0 关；1 开；2 按 CSV 窗口轮换“关、开、开、关”。开启时，呈现请求到来就先合成画面并推进帧计数，`eglSwapBuffers` 推迟到命令队列空闲 2 ms 后再调。如果下一次呈现请求先到，就先补一次 Swap。合成命令按 GL 的提交顺序先于下一帧的绘制执行，所以不需要复制 FBO。画面会多约一帧延迟。
+- **CSV 新增 4 列：**
+  - `defer_swap`：窗口的开关状态。
+  - `idle_swaps`：空闲时发出的 Swap 次数。
+  - `forced_swaps`：因下一次呈现请求先到而补发的 Swap 次数。
+  - `early_swaps`：空闲 Swap 落在第 5 列表之前的次数。
+  
+  延后模式下，空闲 Swap 的耗时从 `wait_us` 中扣除，单独计入 `swap_us`。
+- **桌面验证：** 村内画面正常，每窗约 18 次空闲 Swap、0–1 次补发、0–3 次早发。桌面的帧率没有参考意义。
+- **包：** `$PHONE/full0459/OoT3D-0.4.59.sisx`（SHA-256 `a7cf0693…88d7`），连同 `config.ini`（`perf_log=1`、`defer_swap=2`）和 README 放在 `~/Downloads/OoT3D-DeferSwap-0.4.59/`。`pytest -q tests` 113 项通过。
+
+### 0.4.59 真机结果（`$PHONE/full0459/phone.csv`，`defer_swap=2` 按窗口轮换）
+
+按场景分组，帧加权平均。各时间列都是每帧 ms。“首列表排队”指列表 1 入队后等了多久才开始处理。
+
+| 场景（窗口） | 组 | FPS | Swap | 首列表排队 | 与 Swap 重叠 | 第 5 列表完成 | 渲染线程空等 | 总 CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 村内（97–127） | 关 | 20.0 | 12.99 | 12.78 | 12.32 | 40.09 | 9.50 | 71.3% |
+| 村内（97–127） | 开 | 20.7 | 1.44 | 11.39 | 1.01 | 38.66 | 17.56 | 72.9% |
+| 平台（61–96） | 关 | 23.8 | 11.00 | 12.54 | 11.94 | 33.87 | 7.76 | 70.1% |
+| 平台（61–96） | 开 | 26.6 | 5.91 | 11.72 | 4.60 | 32.28 | 8.22 | 76.8% |
+| 平台（128–147） | 关 | 27.8 | 10.16 | 10.05 | 9.45 | 31.59 | 4.29 | 77.4% |
+| 平台（128–147） | 开 | 28.1 | 6.72 | 11.43 | 10.12 | 31.08 | 6.50 | 77.2% |
+
+- **Swap 阻塞基本消失：** 村内空闲时再调 Swap，每帧只阻塞约 1.4 ms，下一次呈现请求前已全部换完（每窗约 20 次空闲 Swap，0 次补发）。说明原来那 13 ms 不是在等 GPU，而是在等合成器释放缓冲。
+- **但列表 1 仍要排队约 11.4 ms：** 渲染线程这时并不在 Swap 里，空等时间反而多了 8 ms。也就是说，列表 1 到了，渲染线程却抢不到 CPU。游戏线程在 VBlank 后约有 10 ms 的逻辑要跑；3DS 优先级低于 0x20 的线程映射为 `EPriorityMore`，比渲染线程的 `EPriorityNormal` 高。原来 Swap 阻塞恰好和这段游戏逻辑重叠，所以去掉它也省不出时间。
+- **效果：** 村内 FPS 只从 20.0 到 20.7。平台从 23.8 到 26.6，第二段平台 27.8 到 28.1。
+- **单核 CPU 账：** 村内每帧渲染线程约 18 ms、游戏线程约 10.3 ms，30 FPS 时音频约 5 ms，合计约 33.6 ms，超过 33.3 ms。即使调度完全理想，村内也到不了稳定 30 帧，必须先降渲染线程的 CPU。
+
+## 2026-12-15 0.4.60：CPU 采样剖析（待真机）
+
+- **目的：** 0.4.59 证明村内要先降渲染线程 CPU，盘点见 [cpu-optimization.md](cpu-optimization.md)。现有计时只能分到“驱动”和“其余准备”，需要按函数和 GL 调用点拆开。
+- **新开关 `cpu_profile=N`：** 启动 N 秒后，`profile` 线程（`EPriorityRealTime`）每 1 ms 遍历本进程所有线程：
+  - 用 `GetCpuTime` 取上一毫秒用掉的 CPU 作为权重。
+  - 用 `RThread::Context` 取被打断时的 PC 和 LR。
+  - PC 落在 EXE 外（GL 驱动、euser 内核调用）时，从该线程栈上向上扫 2 KB，找最近 3 个落在 EXE 内的返回地址。
+  - 记录写到 `E:\oot3d\profile.bin`（16 字节一条），并写出 `gl_info.txt`（GL/EGL 厂商、版本、扩展）。
+  - 正常退出时由 `PerfClose` 停止采样并刷盘。
+- **分析工具 `tools/cpu_profile.py`：** 用 ELF 符号表解析 EXE 内的 PC；客体 PC 换回原始地址；DLL 内的 PC 按模块（GLESv2、EGL、euser、libc）命名，并记到栈上找到的 runtime 调用者名下。可以按 perf 的 uptime 截取时段。测试：`tests/test_cpu_profile.py`。
+- **桌面验证：** EKA2L1 没有实现这个 SVC，于是新增诊断补丁 0006（`EKA2L1_THREAD_CONTEXT=1`）。重编时补回了 0004、0005，模拟器以前的构建就含这两个补丁，漏掉会在首绘报 GL 1280。打开 0006 后线程名、PC、模块、调用栈解析全部正确，画面正常，没有 FATAL、panic、access violation 或 `MISSED_`。桌面的时间分布没有参考意义。
+- **包：** `$PHONE/full0460/OoT3D-0.4.60.sisx`（SHA-256 `f3a68500…1f544`），同目录保存了符号解析用的 `oot3d.elf`。`~/Downloads/OoT3D-Profile-0.4.60/` 里有包、`config.ini`（`cpu_profile=10`）和 README。`pytest -q tests` 115 项通过。存档已校验，桌面配置已恢复。
+- **0.4.61：** 真机只能从任务管理器结束进程，`PerfClose` 不会执行。采样线程改为每秒（每次写 tick 记录后）刷盘，被杀时最多丢 1 秒。包 `$PHONE/full0461/OoT3D-0.4.61.sisx`（SHA-256 `80e37147…03c5a`，同目录有 `oot3d.elf`），`~/Downloads/OoT3D-Profile-0.4.61/` 替换了 0.4.60 的测试目录。
+
+### 0.4.61 真机剖析结果（`$PHONE/full0461/`：`profile.bin`、`phone.csv`、`gl_info.txt`）
+
+用户先去平台（uptime 56–103 s），再去村口（104–121 s、141–173 s 两段）。
+
+- **驱动扩展（`gl_info.txt`）：** VideoCore IV HW，OpenGL ES 2.0。**没有** `GL_OES_vertex_array_object`、`GL_OES_mapbuffer`，有 `GL_OES_vertex_half_float`、`GL_OES_compressed_ETC1_RGB8_texture`、`GL_OES_EGL_image`。硬件加速方向里 VAO 和 mapbuffer 两项作废。
+- **线程 CPU（村口 141–173 s，730 帧，每帧 ms）：** gpu 15.1、Main（客体主线程）7.1、dsp-frame 5.1、guest7 1.5、其余约 0.8。合计约 29.6 ms，整机 CPU 约 66%，**单核没有跑满**。平台：gpu 13.5、Main 6.6、dsp-frame 4.7。
+- **采样偏差：** 采样器取的是“上一毫秒用掉的 CPU”配“此刻 PC”。线程若在这一毫秒里干完活已经阻塞，PC 落在 euser 的内核调用桩（808 上 `0x804bf000–0x804c0000`），CPU 被记到等待点上。dsp-frame 的 5.1 ms 里 4.4 ms 就这样记到了 `AfterHighRes`，实际是混音。下表只用 PC 不在桩上的样本，按比例放大到线程总量（gpu 有 25% 样本在桩上）。
+- **渲染线程热点（村口，每帧 ms，放大后）：**
+
+  | 位置 | ms | 说明 |
+  | --- | ---: | --- |
+  | `RunCommandList` | 2.46 | 约一半样本停在读命令字的下一条指令：命令表读缓存未命中 |
+  | `Write` | 1.81 | 样本散在一长串寄存器区间比较上 |
+  | 驱动 ← `Draw` | 1.74 | GL 驱动内部 |
+  | `VertexSnapshot::EqualRange` | 1.66 | 已有 128 字节预取，仍主要停在载入上 |
+  | 驱动 ← `GlStateCache::BindTexture` | 1.65 | 栈扫描归属，可能混入其他 GL 调用 |
+  | `Draw`（自身） | 1.42 | |
+  | `HashBytes` | 0.48 | |
+  | `SetAttributes` + 驱动 | 0.80 | |
+  | `FastUniformBurst` | 0.42 | |
+
+  另有内核调用桩上的原始权重：`Draw` 1.54、`GpuThread` 1.04、Swap 0.70、`PerfNowUs`/`PerfGpuCpuUs` 0.32（计时本身的开销）。
+- **计时开销：** 同一次运行里，`draw_timing=0` 的窗口比 `=1` 的快不少：村口第二段 24.4 对 20.3 FPS，平台 27.2 对 24.7。以前报的“村内 20 FPS”含这部分开销；不开细分计时时村口约 24–25 FPS（这次还开着剖析）。0.4.59 的 defer_swap 两组都是 `draw_timing=1`，对照不受影响。
+
+## 2026-12-15 0.4.62：第一批渲染线程 CPU 优化（待真机）
+
+`cpu_opt` 开关（0 关，1 开，2 按 `00110011` 轮换 CSV 窗口，与 `draw_timing` 的 `10011001` 交叉均衡），CSV 新增末列 `cpu_opt`（200 个逗号）。开启时：
+
+1. **命令表预取：** `RunCommandList` 每条命令前 `PLD` 256 字节之后的位置；跳进子缓冲时先预取开头 256 字节。
+2. **寄存器写入查表：** `WriteFast` 用编译期生成的 768 项分类表代替 `Write` 里一长串区间比较，镜像和光照代数也编进表里。`tests/pica_test.cpp` 新增随机命令表差分测试（200 轮，每轮约 1900 字），两条路径的 `PicaState` 与各代数增量必须一致；人为改坏 `WriteFast` 的 gas 索引能被抓到。
+3. **顶点比对深预取：** `EqualRange` 预取距离 128 → 320 字节，入口先预取前 160 字节。
+
+桌面（EKA2L1，`cpu_opt=1`）：画面正常，没有 FATAL、panic、access violation 或 `MISSED_`，CSV `cpu_opt` 列全为 1。存档与 `save-backup-1214` 一致，桌面配置已恢复。`pytest -q tests` 115 项通过。
+
+- **包：** `$PHONE/full0462/OoT3D-0.4.62.sisx`（SHA-256 `c4cf93cf…7c6680`，同目录有 `oot3d.elf`）。`~/Downloads/OoT3D-CpuOpt-0.4.62/` 里有包、`config.ini`（`perf_log=1`、`show_fps=2`、`cpu_opt=2`）和 README。
+- **判读：** 只比 `draw_timing=0` 的窗口里 `cpu_opt` 开和关的 FPS、`gpu_cpu`、`wait`；`draw_timing=1` 的窗口看 `cmd_us` 等分项。
+
+### 0.4.62 真机结果（`$PHONE/full0462/phone.csv`，172 窗）
+
+用户先平台（53–112 s）后村口（113–188 s）。按 4 窗一组配对：`draw_timing=0` 时比相邻的第 1、2 窗，`=1` 时比第 0、3 窗；去掉 FPS < 15 和加载窗。差值为开减关，± 为标准误。
+
+| 场景 | 计时 | 对数 | FPS | 渲染线程 CPU（ms/帧） | 命令执行墙钟（ms/帧） |
+| --- | --- | ---: | --- | --- | --- |
+| 平台 | 关 | 14 | 29.55 对 29.38（+0.17±0.20） | 12.62 对 12.94（−0.32±0.08） | −0.54±0.17 |
+| 平台 | 开 | 15 | +0.79±0.69 | −0.36±0.23 | −0.57±0.39 |
+| 村口 | 关 | 19 | 24.30 对 24.06（+0.24±0.38） | 14.24 对 14.73（−0.50±0.10） | −0.22±0.58 |
+| 村口 | 开 | 17 | +0.55±0.80 | −0.42±0.35 | −0.47±0.66 |
+
+- 渲染线程 CPU 稳定少 0.3–0.5 ms/帧（约 3%），FPS 变化在误差内。用户没有报告画面异常。
+- 村口在 20 和 25–30 FPS 之间随视角跳动。不开计时的窗口里，每帧渲染线程 CPU 14.2 + Swap 阻塞 11.1 + 等列表 8.4 ≈ 33.7 ms，刚好卡在 30 FPS 的 33.3 ms 线上。
+- 处理：`cpu_opt` 默认改为 1，保留 0 作回退（D106）。
+
+### 0.4.62 + `defer_swap=2` 真机结果（`$PHONE/full0462/phone_defer.csv`，157 窗）
+
+配置 `perf_log=2`（全程计时）、`cpu_opt=1`、`defer_swap=2`。按 4 窗一组配对（第 1 对第 0 窗、第 2 对第 3 窗），去掉 FPS < 12 的窗口。差值为开减关。
+
+| 场景 | 对数 | FPS | Swap 阻塞 | 渲染线程空等 | 第一张表排队 | 第五张表完成 |
+| --- | ---: | --- | --- | --- | --- | --- |
+| 平台 | 23 | 26.20 → 27.46（+1.26±0.46） | 9.80 → 4.28 | 5.65 → 8.76 | 11.63 → 9.54 | 32.5 → 31.5 |
+| 村口 | 37 | 21.41 → 22.18（+0.78±0.45） | 11.23 → 3.88 | 9.57 → 14.00 | 12.76 → 11.84 | 37.6 → 37.0 |
+
+- 平台收益显著，村口偏正。Swap 省下的时间大半变成空等，说明之后卡的是命令表来得晚。`defer_swap` 默认改为 1（D107）。
+- **30 FPS 的 CPU 预算（按 0.4.61 剖析的各线程每帧耗时换算到 30 帧/秒，系统其他进程按用户 perfmon 观察约 +10%）：** 村口约 950 ms/s，几乎占满单核；平台约 850–880 ms/s。所以村口先是总 CPU 不够，平台则主要是线程之间互相等出来的空档。
+
+## 2026-12-15 0.4.63：清理开关、渲染线程优先级对照、GL 驱动函数解析（待真机）
+
+- **清理（D108）：** `cpu_opt` 和 `defer_swap` 两个开关连同旧路径一起删除。`Write` 只保留查表分派，命令表和顶点比对的预取固定开启（`kComparePrefetch=320`、`kCompareWarm=160`），交换缓冲区固定延后到空闲时。CSV 删去 `defer_swap`、`cpu_opt` 两列，末尾换成 `gpu_priority`（199 个逗号）。旧 `config.ini` 里的这两行会被忽略。`pica_test` 里新旧路径的差分测试随旧路径一起删除。
+- **`gpu_priority`：** 0 为 `EPriorityNormal`（与游戏主线程相同），1 为 `EPriorityMore`（高于游戏主线程，与优先级 < 0x20 的客体线程和音频输出线程相同，低于 dsp-frame），2 按 `AbForWindow`（`00110011`）轮换。渲染线程在每轮等待前比较并调用 `RThread().SetPriority`。
+- **剖析器记录函数地址：**
+  - 新增 `kExport`（GLESv2、EGL、euser、libc 的全部导出序号与地址，连续 256 个空位停止）。
+  - 新增 `kImport`（`_GLOBAL_OFFSET_TABLE_` 之前 4 KB 内落在 EXE 代码段里的每个字，即 `.got.plt` 的运行时值）。
+  - `tools/cpu_profile.py` 用 ELF 的 `R_ARM_JUMP_SLOT` 重定位给导入槽命名，这部分是精确的。导出序号用 SDK `proxies/*.dso` 命名，但 SDK 与固件的序号会错位：桌面上 GLESv2、EGL 整体差 1，euser 分段错位。所以用导入地址校准，校准出的名字前面带 `~`。留一法核对 290 个导入，265 个命名正确。驱动内部的 PC 按最近的导出入口记为“名字+偏移”，偏移上限 64 KB。
+- **桌面：** 剖析记录齐全，407 个导入槽全部命名，`gpu_priority` 列按 `1100` 轮换。从存档选择进入树屋，画面正常，没有 FATAL、panic、access violation 或 `MISSED_`。存档一致，配置已恢复。`pytest -q tests` 118 项通过。
+- **包：** `$PHONE/full0463/OoT3D-0.4.63.sisx`（SHA-256 `1c276ce0…747726`，同目录有 `oot3d.elf`）。`~/Downloads/OoT3D-Priority-0.4.63/` 里有包、`config.ini`（`perf_log=1`、`show_fps=2`、`gpu_priority=2`、`cpu_profile=10`）和 README。
+- **判读：** 优先级比 `draw_timing=0` 窗口里 `gpu_priority` 开关的 FPS、第一张表排队、第五张表完成时刻，同时留意 `dsp` 跳帧和音频补齐计数。驱动部分用 `tools/cpu_profile.py --elf $PHONE/full0463/oot3d.elf` 看 `[gl…]` 和 `[~…]` 条目。
+
+### 0.4.63 真机结果（`$PHONE/full0463/`：`phone.csv` 175 窗，`profile.bin`）
+
+`gpu_priority=2`（第 0、1 窗提到 `EPriorityMore`），配对比较第 1 对第 2 窗（不计时）和第 0 对第 3 窗（计时）。
+
+| 场景 | 计时 | 对数 | FPS（提高/普通） | 整进程 CPU% | 渲染线程空等 ms/帧 | 第五张表完成 ms |
+| --- | --- | ---: | --- | --- | --- | --- |
+| 平台 | 关 | 12 | 20.8 / 27.1 | 58.7 / 70.8 | 27.8 / 11.5 | 29.1 / 30.6 |
+| 平台 | 开 | 12 | 20.9 / 25.6 | 59.7 / 70.5 | 26.7 / 10.5 | 30.5 / 33.4 |
+| 村口 | 关 | 17 | 20.1 / 22.1 | 61.4 / 64.8 | 28.3 / 15.2 | 30.5 / 36.6 |
+| 村口 | 开 | 17 | 20.3 / 20.8 | 62.6 / 65.9 | 25.8 / 16.7 | 28.6 / 37.8 |
+
+- 提高渲染线程优先级后，渲染确实做完得更早（第五张表早 1.5–7 ms），但帧率掉到 20 左右，CPU 反而更闲、渲染线程空等翻倍。游戏逻辑被渲染线程抢占后赶不上 VBlank 节拍，整帧落到 3 个周期，也就是说**关键路径在游戏逻辑交出命令表这一侧**（D109）。
+- **剖析：** `libGLESv2.dll` 的导出都是相隔 8 字节的转发跳板（`0x7e968268` 起），`gl*` 入口本身几乎不占时间。驱动的真正代码在另一个没有导出的模块里（`0x7eec0000–0x7eee0000`），所以这一版还叫不出驱动内部的名字。euser 内核调用桩附近的样本被就近命名成 `~E32Loader…`、`~UserSvr::ExecuteInSupervisorMode` 一类，实际是线程阻塞或进内核。
+
+## 2026-12-15 0.4.64：渲染线程降优先级对照、跟随 GL 转发跳板（待真机）
+
+- **`gpu_priority`：** 改为 1 = `EPriorityLess`（低于游戏主线程），2 = 在普通和降低之间轮换。提高一档的选项已删除。
+- **剖析器：** 对属于 GLESv2/EGL 导出的导入地址，记下跳板前 4 个字（`kStub` 0、1），并解引用其中 ARM `ldr rX, [pc, #imm]` 的字面量（`kStub` 2）。只读已知导出，避免把 `.got.plt` 附近的非地址字当指针读。`tools/cpu_profile.py` 的 `stub_targets` 跟随 ARM `b` 和字面量，把真正的实现入口记为 `名字@impl`。桌面模拟器的 GL 是 HLE（跳板为 `svc`），只能验证不崩。
+- **桌面：** 进入树屋正常，零报错，`gpu_priority` 列 `1100` 轮换，存档一致，配置已恢复。`pytest -q tests` 119 项通过。
+- **包：** `$PHONE/full0464/OoT3D-0.4.64.sisx`（SHA-256 `83599ad6…d4076a`，同目录 `oot3d.elf`），`~/Downloads/OoT3D-Priority-0.4.64/`（`perf_log=1`、`show_fps=2`、`gpu_priority=2`、`cpu_profile=10`）。
+
+### 0.4.64 真机结果（`$PHONE/full0464/`：`phone.csv` 187 窗，`profile.bin`，`gl_info.txt` 与 0.4.61 相同）
+
+`gpu_priority=2`（第 0、1 窗降到 `EPriorityLess`），配对比较。
+
+| 场景 | 计时 | 对数 | FPS 差（降低 − 普通） | 渲染线程空等 ms/帧（降低/普通） |
+| --- | --- | ---: | --- | --- |
+| 平台 | 关 | 13 | −1.34±0.82（26.5 / 27.8） | 14.7 / 11.3 |
+| 平台 | 开 | 12 | +0.50±1.02 | 13.0 / 9.8 |
+| 村口 | 关 | 19 | −1.08±0.46（24.3 / 25.3） | 17.1 / 10.6 |
+| 村口 | 开 | 19 | −0.53±0.78 | 19.3 / 14.7 |
+
+- 降低也略差：渲染线程和游戏主线程同为 `EPriorityNormal`、轮流用核最好（D110）。
+- **GL 跳板：** 808 的 `libGLESv2.dll` 每个入口是 `ldr ip, [pc, #a]; ldr pc, [ip, #b]`，`ip` 指向 `0x7e96c004` 的函数表，真正入口要再读一次表。
+- **DSP 线程：** 村口每秒约 130 ms CPU。其中 83% 的样本停在 `AfterHighRes` 的内核桩上，有阻塞偏差。CSV 里 `dsp_mix_us` 约 50 ms/秒，所以混音本身约占 5%，其余是每秒约 200 次唤醒的开销或采样偏差，有待确认。
+
+## 2026-12-15 0.4.65：删除 gpu_priority，剖析器跟随 GL 函数表（未上真机，被 0.4.66 取代）
+
+- 删除 `gpu_priority` 开关和 CSV 列（198 个逗号）。`AbForWindow` 保留给以后的同包对照。
+- 剖析器在 `ldr rX, [pc, #a]` 后紧跟 `ldr pc, [rX, #b]` 时，再读一次表项，记为 `kStub` 第 3 部分。`stub_targets` 优先用表项，真正的驱动入口记为 `名字@impl`。
+- 桌面：进树屋正常，零报错，存档一致，配置已恢复。`pytest -q tests` 119 项通过。
+- 包：`$PHONE/full0465/OoT3D-0.4.65.sisx`（同目录 `oot3d.elf`），`~/Downloads/OoT3D-Profile-0.4.65/`（`perf_log=1`、`show_fps=2`、`cpu_profile=10`）。
+
+## 2026-12-15 0.4.66：音频混音核心重写与半速混音对照
+
+用户决定不再追 GL 驱动，转向音频。0.4.65 没有上真机；0.4.64/0.4.65 为追踪 GL 跳板加的 `kStub` 记录和 `stub_targets` 已删除，DLL 导出、导入命名保留。
+
+**OoT3D 的实际音频负载**（桌面临时统计，2000 帧一组，统计代码已删）：
+
+- 每帧约 11–14 个活跃声部，全部是单声道 ADPCM，全部用四抽头多相插值，三组系数表都用到。
+- 速率约一半低于 1，约 45% 在 1–2，5–8% 高于 2，没有正好等于 1 的。
+- 没有滤波器，没有环绕。
+- 增益只在主总线和第一条辅助总线的前置左右声道；第二条辅助总线交给游戏自己处理（`aux_bus_enable`）。
+- 第一条辅助总线开着效果；`rear_ratio` 为 0x8000，立体声输出，软削波。
+- 旧实现约 12% 的声部帧走逐样本慢路径，原因是跨缓冲区或速率高于 2。
+
+**改动**（`runtime/src/audio/dsp_core.cpp`）：
+
+- 混音缓冲改成按声道分平面，和共享内存里中间混音的布局一致，存取直接 `memcpy`，不再转置。
+- 声部的帧缓冲和解码窗口挪到所有声部共用的暂存区：原来 24 个声部各带约 1.3 KB，现在只有一份约 2 KB，减少每 4.9 ms 一次的缓存污染。
+- 块解码覆盖所有情况：立体声、跨缓冲区（按 `Next()` 的语义逐段衔接）和速率 4 以内，只有速率高于 4 才走逐样本路径。
+- ARMv6 DSP 指令：
+  - ADPCM 预测用 `smlad` 加 `ssat`，按字节一次解两个样本。
+  - 多相插值用打包成 16 位的系数表做两次 `smlad`。
+  - 混音用 `smlawb`/`smlawt`，按字对齐读取，4 路展开。
+  - 主机测试用的是等价的 C 实现。
+- 只清零上一帧写过的混音平面；后置声道没有被写过时跳过；所有增益为零的声部只推进窗口和相位，不做插值。
+- **半速混音**（`audio_lite`，0 关、1 开、2 按 CSV 窗口交替，模式 `00110011`）：
+  - 声部以两倍步长产生 80 个输出，固定用最柔和的第 0 组系数。效果和总混音也只处理 80 个样本。
+  - 给游戏的中间混音每个样本写两遍，游戏送回的取偶数位。
+  - 最后用四抽头半带插值 `(-a + 9b + 9c - d) / 16` 还原到 32728 Hz。
+  - 缓冲位置和声部状态与原速率逐位一致。
+- 混音计时改用 `User::FastCounter`（按 HAL 频率累计换算，桌面是 32768 Hz），DSP 线程 CPU 时间改为每 20 帧读一次。CSV 末尾加 `audio_lite` 列（200 列）。
+
+**验证：**
+
+- **黄金哈希：** `tests/dsp_fuzz.h` 是随机应用流量生成器，覆盖率 98%，6 个种子各 700 帧。生成器只用整数构造浮点数，因为主机 clang 会把 `a + b * c` 融合成 FMA，而 VFPv2 不会。
+  - 旧实现（只把 ADPCM 预测的 32 位回绕写成显式，ARM 上行为不变）的哈希写进 `dsp_core_test.cpp`，新实现在主机上逐位一致。
+  - UBSan/ASan 无报告。
+- **ARMv6：** `tests/dsp_arm_run.py` 用 runtime 自己的编译参数把混音核心编成 ARMv6，在 Unicorn 的 ARM1176 上跑同样的随机流量。
+  - 结果和主机的黄金哈希一致。
+  - 半速模式的声部状态哈希与原速率一致。
+  - 已接入 `tests/test_dsp_core.py`；需要 Unicorn 和 pyelftools，缺了就跳过。
+- **指令数**（Unicorn 计数，按 OoT3D 配置每帧 12 个声部，`memcpy` 用按字实现）：
+
+  | 版本 | 每帧指令数 | 相对旧版 |
+  | --- | ---: | ---: |
+  | 旧版 | 220,503 | — |
+  | 新版 | 138,216 | −37% |
+  | 半速 | 102,320 | −54% |
+
+  - -O3 让旧版少 8%，对新版没有变化。
+  - 808 上全部 runtime CPU 中 Thumb 代码只占 1.4%，而且都是 SDK 库函数（`memcmp`、`__muldi3`），全 ARM 没有收益。
+- **桌面：**
+  - 两种模式各录 145 秒最终混音（`dump_audio`，存在 `~/Developer/oot3d-local/audio-lite-test/`）。2 kHz 以下各频段电平差在 0.3 dB 以内。
+  - 线性上采样会让 12–16 kHz 多出约 15 dB 镜像。用完整速率数据模拟，四抽头半带插值后这个频段比原速率还低 3 dB。
+  - `audio_lite=2` 时列按 `1100` 交替，半速窗口每次混音时间少 29%（桌面是 JIT，只看方向）。
+  - 进树屋画面正常，零报错，存档一致，配置已恢复。
+  - `pytest -q tests` 119 项通过。
+- **包：** `$PHONE/full0466/OoT3D-0.4.66.sisx`（同目录 `oot3d.elf`，SHA-256 `6c18d96e…7fd603`），`~/Downloads/OoT3D-Audio-0.4.66/`（`perf_log=1`、`show_fps=2`、`audio_lite=2`）。
+
+0.4.64 村口的基线：dsp-frame 每秒约 130 ms CPU。真机要看的：
+
+- 原速率窗口的 `dsp_cpu_pct`、`dsp_mix_us`，与 0.4.64 比。
+- 半速和原速率的配对 FPS。
+- 用户对半速音质的听感。
+
+### 0.4.66 真机结果（`$PHONE/full0466/phone.csv`，163 窗）
+
+- **听感：** 用户听不出半速和原速率的差别。
+- **半速对照**（配对，FPS 都在 20 以上的窗口）：
+
+  | 计时 | 对数 | FPS（半速 / 原速） | 每次混音（µs） | DSP 线程 CPU |
+  | --- | ---: | --- | --- | --- |
+  | 关 | 36 | 28.8 / 28.6（+0.25±0.23） | 315 / 387 | 7.1% / 8.4% |
+  | 开 | 31 | 28.3 / 27.8（+0.41±0.38） | 319 / 394 | 7.3% / 8.6% |
+
+  混音时间只少 19%，而指令数少 26%。每帧约 10 万条指令要 315 µs，相当于每条指令约 4 个周期，说明访存是主要开销。
+- **与 0.4.64 按场景比**（按每帧绘制数分场景：平台约 78，村口约 102）：
+
+  | 场景 | 版本 | FPS | DSP 线程 CPU |
+  | --- | --- | --- | --- |
+  | 平台 | 0.4.64 | 25–28 | 11–13% |
+  | 平台 | 0.4.66 | 约 28.7 | 7.4–8.1% |
+  | 村口 | 0.4.64 | 20–25 | 11–15% |
+  | 村口 | 0.4.66 | 26.8–29.0 | 7.4–9% |
+
+  - DSP 线程每秒省下约 40–50 ms CPU。
+  - FPS 的对比有混杂因素：0.4.64 开着 `cpu_profile=10`，而且一半窗口降了渲染线程优先级；只看同级窗口，0.4.64 平台 27.8、村口 25.3。
+  - 0.4.64 的 `dsp_mix_us` 用的是 `UniversalTime`，偏低，不能和 FastCounter 的值比。
+
+## 2026-12-15 0.4.67：半速混音设为默认，删除 audio_lite 开关
+
+- 按 D112，DSP 服务构造时固定 `SetLite(true)`。`audio_lite` 配置键、对照逻辑和 CSV 列都删了（CSV 回到 199 列）。
+- `Core::SetLite` 保留：原速率路径和半速共用同一份代码，黄金哈希测试靠原速率逐位锁定这份代码。
+- 桌面：进树屋正常，零报错，存档一致。
+  - 这次 FPS 只有约 20。同时段 0.4.66 的半速和原速率也都在 20 左右，Mac 负载 2–3.6，属于环境因素。
+  - `pytest -q tests` 119 项通过。
+- 包：`$PHONE/full0467/OoT3D-0.4.67.sisx`（SHA-256 `b32da975…f008bd`），`~/Downloads/OoT3D-0.4.67/`（不带 config）。
