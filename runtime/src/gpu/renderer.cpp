@@ -1583,7 +1583,9 @@ void Draw(const PicaState& state, bool indexed) {
   RecordProgramInfo(p);
   gGl.UseProgram(p.id);
   const uint64_t t_uni0 = detailed ? PerfNowUs() : 0;
+  const int64_t c_uni0 = detailed ? ThreadCpuUs() : -1;
   SetUniforms(p, state);
+  const int64_t c_uni1 = detailed ? ThreadCpuUs() : -1;
   const uint64_t t_tex0 = detailed ? PerfNowUs() : 0;
   for (uint32_t unit = 0; unit < 3; ++unit) {
     if (p.tex[unit] >= 0 && (regs[kRegTexUnitConfig] & (1u << unit))) {
@@ -1604,6 +1606,7 @@ void Draw(const PicaState& state, bool indexed) {
   if (detailed) {
     auto& acc = PerfAccum();
     acc.prog_us += t_uni0 - t_prog0;
+    if (c_uni0 >= 0 && c_uni1 >= c_uni0) acc.uniform_cpu_us += c_uni1 - c_uni0;
     acc.uniform_us += t_tex0 - t_uni0;
     acc.tex_us += t_state0 - t_tex0;
     acc.lut_us += t_state0 - t_lut0;
@@ -1626,10 +1629,17 @@ void Draw(const PicaState& state, bool indexed) {
   }
   auto submit = [&](auto call) {
     const uint64_t start = detailed ? PerfNowUs() : 0;
+    const int64_t c0 = detailed ? ThreadCpuUs() : -1;
     call();
     if (detailed) {
-      PerfAccum().attr_us += start - t_attr0;
-      PerfAccum().draw_us += PerfNowUs() - start;
+      const int64_t c1 = ThreadCpuUs();
+      auto& acc = PerfAccum();
+      acc.attr_us += start - t_attr0;
+      acc.draw_us += PerfNowUs() - start;
+      if (c0 >= 0 && c1 >= c0) {
+        acc.draw_cpu_us += c1 - c0;
+        acc.draw_cpu_zero += c1 == c0;
+      }
     }
     if (!p.tested) {
       CheckGl("first_draw_post");

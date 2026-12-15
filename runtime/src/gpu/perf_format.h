@@ -16,7 +16,9 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
 
 // Counted by the GPU thread and summed per window, in CSV order. *_us are wall
 // time; tex_us includes lut_us and hash_us. The second line of times and
-// everything after it need per-draw timing.
+// everything after it need per-draw timing. *_cpu_us are the render thread's
+// CPU time over the same calls; draw_cpu_zero counts draw calls whose CPU time
+// did not advance, which flags a coarse clock.
 #define OOT3D_PERF_COUNTERS(X)                                               \
   X(cmd_lists) X(cmd_bytes) X(draws) X(skipped_bottom) X(gs_draws) X(verts)  \
   X(vbuf_bytes) X(skin_draws) X(skin_verts) X(fog_draws) X(blend_draws)      \
@@ -31,7 +33,7 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
   X(cmd_us) X(other_gsp_us) X(present_us) X(present_queue_us) X(swap_us)     \
   X(wait_us) X(poll_us) X(csv_write_us) X(compile_us)                        \
   X(prog_us) X(uniform_us) X(tex_us) X(lut_us) X(hash_us) X(state_us)        \
-  X(attr_us) X(draw_us)
+  X(attr_us) X(draw_us) X(draw_cpu_us) X(draw_cpu_zero) X(uniform_cpu_us)
 
 // Counted by other threads.
 #define OOT3D_PERF_SHARED(X)                                                 \
