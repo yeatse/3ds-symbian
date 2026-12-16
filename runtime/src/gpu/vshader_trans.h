@@ -57,7 +57,7 @@ struct VertexConstants {
 std::size_t CountDynamicReads(const std::string& source);
 
 // Inputs: attribute vec4 v<n> for every set bit of input_mask. Uniforms:
-// vec4 c[] (or cb[]/cn[]/cs[] when split_skin is set), vec2 u_depth (scale,
+// vec4 c[] (or cb[]/cs[] when split_skin is set; cb[] holds bone rows twice), vec2 u_depth (scale,
 // offset). Varyings: see kVaryings in the fragment generator. Fatal on
 // unsupported instructions.
 std::string TranslateVertexShader(const VertexShaderKey& key,

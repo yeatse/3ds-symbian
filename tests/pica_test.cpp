@@ -329,7 +329,7 @@ static void BoneRows() {
   assert(two_bone.find("cn[") == std::string::npos);
   assert(two_bone.find("uniform vec4 c[96];") != std::string::npos);
 
-  // 2. Three bones (18 reads, no MAD): splits to cb[30], cn[30], cs[], zero bone0.
+  // 2. Three bones (18 reads, no MAD): splits to cb[60], cs[], zero bone0.
   pc = emit_bone(0, 0, false);
   pc = emit_bone(pc, 0, false);
   pc = emit_bone(pc, 0, false);
@@ -339,11 +339,11 @@ static void BoneRows() {
   assert(constants.bone_base == 20 && constants.bone_rows == 30);
   assert(constants.count == 2 && constants.source[0] == 93 &&
          constants.source[1] == 94);
-  assert(three_bone.find("uniform vec4 cb[30];") != std::string::npos);
-  assert(three_bone.find("uniform vec3 cn[30];") != std::string::npos);
+  assert(three_bone.find("uniform vec4 cb[60];") != std::string::npos);
+  assert(three_bone.find("cn[") == std::string::npos);
   assert(three_bone.find("uniform vec4 cs[2];") != std::string::npos);
-  assert(CountStr(three_bone, "cb[") == 10);  // 1 decl + 9 reads
-  assert(CountStr(three_bone, "cn[") == 10);  // 1 decl + 9 reads
+  assert(CountStr(three_bone, "cb[") == 19);  // 1 decl + 9 position + 9 normal reads
+  assert(CountStr(three_bone, "cb[a0.y + 30") == 9);
   assert(three_bone.find("bone0") == std::string::npos);
   assert(three_bone.find(" + a0.y]") == std::string::npos);
   assert(three_bone.find("c[") == std::string::npos);
@@ -363,7 +363,7 @@ static void BoneRows() {
   const auto three_acc = translate();
   assert(constants.split_skin);
   assert(three_acc.find("r8.x += r1.w * dot(cb[a0.x], r15);") != std::string::npos);
-  assert(three_acc.find("r11.x += r1.w * dot(cn[a0.y], r14.xyz);") != std::string::npos);
+  assert(three_acc.find("r11.x += r1.w * dot(cb[a0.y + 30].xyz, r14.xyz);") != std::string::npos);
   assert(three_acc.find("r0.w = inversesqrt((r0.xxxx).x);") != std::string::npos);
   assert(three_acc.find("r11.xyzw = (picaMul((r11.xyzw), (r0.wwww))).xyzw;") !=
          std::string::npos);
@@ -374,7 +374,7 @@ static void BoneRows() {
   assert(three_acc.find("attribute vec4 v0;") != std::string::npos);
   std::ofstream("bone_acc.vert") << three_acc;
 
-  // 4. Four bones with MAD accumulation -> 12 cb[] reads + 3 cn[] dominant-bone normal.
+  // 4. Four bones with MAD accumulation -> 12 position + 3 dominant-bone normal reads of cb[].
   // Use unique swizzle 5 for v7.yyyy, wait: swiz[5] is already row 2! So put
   // distinct lanes on bones 0..2 as x and bone 3 as w cleanly using swiz[15] for v7.wwww
   // and swiz[9] for v6.wwww.
@@ -387,8 +387,8 @@ static void BoneRows() {
   const auto four_bone = translate();
   assert(constants.split_skin);
   assert(constants.bone_rows == 30);
-  assert(CountStr(four_bone, "cb[") == 13);  // 1 decl + 12 reads
-  assert(CountStr(four_bone, "cn[") == 4);   // 1 decl + 3 reads
+  assert(CountStr(four_bone, "cb[") == 16);  // 1 decl + 12 + 3 reads
+  assert(CountStr(four_bone, "cb[a0.y + 30") == 3);
   assert(four_bone.find("step(bw, v7.y)") != std::string::npos);
   assert(four_bone.find("mix(bi, v6.w, bsel)") != std::string::npos);
   assert(four_bone.find("a0.y = int(cs[") != std::string::npos);

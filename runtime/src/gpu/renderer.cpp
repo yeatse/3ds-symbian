@@ -83,12 +83,11 @@ struct Program {
   bool bone_valid = false;
   uint32_t bone_versions[kSkinBoneRows] = {};
   GLint cb_rows[kSkinBoneRows] = {};  // Encoded as location + 2.
-  GLint cn_rows[kSkinBoneRows] = {};
   bool misc_valid = false;
   GLuint id = 0;
-  GLint c = -1, cb = -1, cn = -1, depth = -1, constant = -1, buffer_color = -1,
+  GLint c = -1, cb = -1, depth = -1, constant = -1, buffer_color = -1,
         alpha_ref = -1, border = -1, fog_sampler = -1;
-  GLint c_count = 96, cb_count = 0, cn_count = 0, constant_count = 6,
+  GLint c_count = 96, cb_count = 0, constant_count = 6,
         border_count = 3;
   GLint tex[3] = {-1, -1, -1};
   GLint fog_color = -1, lights = -1, gas = -1;
@@ -285,7 +284,7 @@ GLint gMaxAttribs = 8;
 
 size_t CountAnyDynReads(const std::string& src) {
   size_t n = CountDynamicReads(src);
-  for (const char* pat : {"cb[a0.", "cn[a0."}) {
+  for (const char* pat : {"cb[a0."}) {
     for (size_t pos = 0; (pos = src.find(pat, pos)) != std::string::npos;
          pos += 6) {
       ++n;
@@ -309,7 +308,6 @@ void RecordProgramInfo(const Program& p) {
   gLastInfo.split_skin = p.constants.split_skin;
   gLastInfo.c_count = p.c_count > 0 ? static_cast<uint32_t>(p.c_count) : 0;
   gLastInfo.cb_count = p.cb_count > 0 ? static_cast<uint32_t>(p.cb_count) : 0;
-  gLastInfo.cn_count = p.cn_count > 0 ? static_cast<uint32_t>(p.cn_count) : 0;
   if (gLastCompiledKey == p.key) {
     gLastInfo.vs_source = gLastCompiledVs.empty() ? nullptr : gLastCompiledVs.c_str();
     gLastInfo.fs_source = gLastCompiledFs.empty() ? nullptr : gLastCompiledFs.c_str();
@@ -552,8 +550,7 @@ const Program& GetProgram(const PicaState& state) {
   const std::string vs_source =
       TranslateVertexShader(vs, &p.constants, path, skin);
   p.c_count = static_cast<GLint>(p.constants.count);
-  p.cb_count = p.constants.split_skin ? static_cast<GLint>(p.constants.bone_rows) : 0;
-  p.cn_count = p.constants.split_skin ? static_cast<GLint>(p.constants.bone_rows) : 0;
+  p.cb_count = p.constants.split_skin ? static_cast<GLint>(2 * p.constants.bone_rows) : 0;
   const std::string fs_source = GenerateFragmentShader(fs);
   p.number = static_cast<uint32_t>(gPrograms.size());
   p.key = key;
@@ -626,16 +623,11 @@ const Program& GetProgram(const PicaState& state) {
       } else if (!std::strcmp(name, "u_border") && size < p.border_count) {
         p.border_count = size;
       }
-    } else if (type == GL_FLOAT_VEC3) {
-      if (!std::strcmp(name, "cn") && size < p.cn_count) {
-        p.cn_count = size;
-      }
     }
   }
   p.c = glGetUniformLocation(p.id, p.constants.split_skin ? "cs" : "c");
   if (p.constants.split_skin) {
     p.cb = glGetUniformLocation(p.id, "cb");
-    p.cn = glGetUniformLocation(p.id, "cn");
   }
   p.cs_uses_bones = !p.constants.split_skin && p.vs_dyn_reads > 0;
   for (int i = 0; !p.cs_uses_bones && i < p.c_count; ++i) {
@@ -761,27 +753,27 @@ void SetUniforms(Program& p, const PicaState& state) {
       if (lo > i) lo = i;
       hi = i + 1;
     }
-    if (p.cb >= 0 && std::min(hi, p.cb_count) > lo) {
-      GLint start = lo;
-      const GLint end = std::min(hi, p.cb_count);
+    // Positions changed in rows [lo, hi) and normals in [30 + lo, 30 + hi):
+    // send the one span that covers both.
+    const GLint rows = static_cast<GLint>(kSkinBoneRows);
+    GLint start = lo;
+    const GLint end = std::min(rows + hi, p.cb_count);
+    if (p.cb >= 0 && hi > lo && end > start) {
       const GLint loc = RowLocation(p.id, p.cb, "cb", &start, p.cb_rows[lo]);
-      glUniform4fv(loc, end - start, &state.uniforms[base + start][0]);
-      NoteUniform(16 * (end - start));
-      if (PerfEnabled()) PerfAccum().bone_rows += end - start;
-    }
-    if (p.cn >= 0 && std::min(hi, p.cn_count) > lo) {
-      GLint start = lo;
-      const GLint end = std::min(hi, p.cn_count);
-      const GLint loc = RowLocation(p.id, p.cn, "cn", &start, p.cn_rows[lo]);
-      GLfloat norms[kSkinBoneRows][3];
+      GLfloat packed[2 * kSkinBoneRows][4];
       for (GLint i = start; i < end; ++i) {
-        const auto* row = state.uniforms[base + i];
-        norms[i][0] = row[0];
-        norms[i][1] = row[1];
-        norms[i][2] = row[2];
+        const auto* row = state.uniforms[base + (i < rows ? i : i - rows)];
+        packed[i][0] = row[0];
+        packed[i][1] = row[1];
+        packed[i][2] = row[2];
+        packed[i][3] = i < rows ? row[3] : 0.f;
       }
-      glUniform3fv(loc, end - start, &norms[start][0]);
-      NoteUniform(12 * (end - start));
+      glUniform4fv(loc, end - start, &packed[start][0]);
+      NoteUniform(16 * (end - start));
+      if (PerfEnabled()) {
+        PerfAccum().bone_rows += end - start;
+        ++PerfAccum().bone_calls;
+      }
     }
   }
   const bool first = !p.misc_valid;

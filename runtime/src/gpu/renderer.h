@@ -60,7 +60,6 @@ struct GlFailureInfo {
   std::uint32_t output_mask = 0;
   std::uint32_t c_count = 0;
   std::uint32_t cb_count = 0;
-  std::uint32_t cn_count = 0;
   bool split_skin = false;
   bool indexed = false;
   bool expanded_gs = false;

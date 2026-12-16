@@ -30,6 +30,7 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
   X(vb_gap1) X(vb_gap2) X(vb_gap3) X(vb_gap4plus) X(merged_presents)         \
   X(presents_with_backlog) X(idle_swaps) X(forced_swaps) X(focus_lost_n)     \
   X(swap_long) X(cmd_cpu_us) X(uniform_calls) X(uniform_bytes) X(bone_rows)   \
+  X(bone_calls)                                                              \
   X(cmd_us) X(other_gsp_us) X(present_us) X(present_queue_us) X(swap_us)     \
   X(wait_us) X(poll_us) X(csv_write_us) X(compile_us)                        \
   X(prog_us) X(uniform_us) X(tex_us) X(lut_us) X(hash_us) X(state_us)        \
