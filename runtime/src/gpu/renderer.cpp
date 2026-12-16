@@ -224,10 +224,12 @@ struct GlStateCache {
     }
   }
 
+  // Switches the active unit only when a bind is actually issued: callers that
+  // upload or set parameters afterwards must call ActiveTexture themselves.
   void BindTexture(uint32_t unit, bool cube, GLuint texture) {
-    ActiveTexture(unit);
     if (cube) {
       if (!texcube0_valid || texcube0 != texture) {
+        ActiveTexture(unit);
         glBindTexture(GL_TEXTURE_CUBE_MAP, texture);
         texcube0 = texture;
         texcube0_valid = true;
@@ -236,11 +238,13 @@ struct GlStateCache {
     }
     if (unit < 5) {
       if (!tex2d_valid[unit] || tex2d[unit] != texture) {
+        ActiveTexture(unit);
         glBindTexture(GL_TEXTURE_2D, texture);
         tex2d[unit] = texture;
         tex2d_valid[unit] = true;
       }
     } else {
+      ActiveTexture(unit);
       glBindTexture(GL_TEXTURE_2D, texture);
     }
   }
@@ -894,6 +898,7 @@ void BindLights(const PicaState& state) {
   if (!texture) {
     glGenTextures(1, &texture);
     gGl.BindTexture(4, false, texture);
+    gGl.ActiveTexture(4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -911,6 +916,7 @@ void BindLights(const PicaState& state) {
       for (int x = 0; x < 256; ++x) {
         PackLightLut(row + 4 * x, state.lighting_lut[j][x]);
       }
+      gGl.ActiveTexture(4);
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, j, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE,
                       row);
     }
@@ -935,6 +941,7 @@ void BindLights(const PicaState& state) {
       PackVector(data + 28, Float24(r[10] << 4), Float24(r[11] << 4), 0);
     }
     if (first || std::memcmp(row, last, sizeof(row))) {
+      gGl.ActiveTexture(4);
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 24, 256, 1, GL_RGBA,
                       GL_UNSIGNED_BYTE, row);
       std::memcpy(last, row, sizeof(row));
@@ -953,6 +960,7 @@ void BindFog(const PicaState& state) {
   if (!texture) {
     glGenTextures(1, &texture);
     gGl.BindTexture(kFogUnit, false, texture);
+    gGl.ActiveTexture(kFogUnit);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -969,6 +977,7 @@ void BindFog(const PicaState& state) {
     for (int i = 0; i < 256; ++i) {
       GasColor(table + 4 * i, state.gas_lut, i);
     }
+    gGl.ActiveTexture(kFogUnit);
     if (alloc_fmt == GL_RGBA) {
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA,
                       GL_UNSIGNED_BYTE, table);
@@ -1012,6 +1021,7 @@ void BindFog(const PicaState& state) {
     f = f < 0 ? 0 : (f > 1 ? 1 : f);
     factors[i] = static_cast<uint8_t>(f * 255.0f + 0.5f);
   }
+  gGl.ActiveTexture(kFogUnit);
   if (alloc_fmt == GL_LUMINANCE) {
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kFogTexels, 1, GL_LUMINANCE,
                     GL_UNSIGNED_BYTE, factors);
@@ -1518,6 +1528,8 @@ void InvalidateGlState() { gGl.Invalidate(); }
 void BindCachedTexture(uint32_t unit, bool cube, GLuint texture) {
   gGl.BindTexture(unit, cube, texture);
 }
+
+void SelectTextureUnit(uint32_t unit) { gGl.ActiveTexture(unit); }
 
 void InvalidateBoundTexture(GLuint texture) {
   if (gGl.texcube0_valid && gGl.texcube0 == texture) {

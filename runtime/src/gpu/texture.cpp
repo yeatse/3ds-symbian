@@ -481,6 +481,7 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
       check.Record(version, gFrame, same, bytes);
       if (!same) {
         entry.hash[face] = hash;
+        SelectTextureUnit(unit);
         Upload(entry, face, target);
       }
     }
@@ -491,6 +492,7 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
   }
   entry.sampler = sampler;
   const bool pot = !(width & (width - 1)) && !(height & (height - 1));
+  SelectTextureUnit(unit);
   glTexParameteri(target, GL_TEXTURE_MAG_FILTER,
                   param & 2 ? GL_LINEAR : GL_NEAREST);
   glTexParameteri(target, GL_TEXTURE_MIN_FILTER,

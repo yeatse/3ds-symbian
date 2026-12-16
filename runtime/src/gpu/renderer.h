@@ -18,6 +18,8 @@ void SetBottomVisible(bool visible);
 void PrepareClientArrays();
 void InvalidateGlState();
 void BindCachedTexture(std::uint32_t unit, bool cube, GLuint texture);
+// Makes `unit` active before uploading to or configuring its bound texture.
+void SelectTextureUnit(std::uint32_t unit);
 void InvalidateBoundTexture(GLuint texture);
 
 void Draw(const PicaState& state, bool indexed);
