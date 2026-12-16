@@ -48,6 +48,7 @@ inline constexpr std::uint32_t kCompareWarm = 160;
 struct VertexSnapshot {
   std::vector<std::uint8_t> bytes;
   std::uint32_t frame = 0;
+  bool matched = false;  // result of the last Observe
 
   enum class Use { Client, Upload, Reuse };
 
@@ -136,7 +137,8 @@ struct VertexSnapshot {
                   std::uint32_t now, bool uploaded) {
     const bool next_frame = frame != now;
     frame = now;
-    if (Matches(data, size)) {
+    matched = Matches(data, size);
+    if (matched) {
       if (uploaded) return Use::Reuse;
       return next_frame ? Use::Upload : Use::Client;
     }

@@ -18,7 +18,8 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
 // time; tex_us includes lut_us and hash_us. The second line of times and
 // everything after it need per-draw timing. *_cpu_us are the render thread's
 // CPU time over the same calls; draw_cpu_zero counts draw calls whose CPU time
-// did not advance, which flags a coarse clock.
+// did not advance, which flags a coarse clock. quiet_* count re-reads of
+// cached data whose pages saw no flush or DMA, and those that found a change.
 #define OOT3D_PERF_COUNTERS(X)                                               \
   X(cmd_lists) X(cmd_bytes) X(draws) X(skipped_bottom) X(gs_draws) X(verts)  \
   X(vbuf_bytes) X(skin_draws) X(skin_verts) X(fog_draws) X(blend_draws)      \
@@ -30,6 +31,7 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
   X(vb_gap1) X(vb_gap2) X(vb_gap3) X(vb_gap4plus) X(merged_presents)         \
   X(presents_with_backlog) X(idle_swaps) X(forced_swaps) X(focus_lost_n)     \
   X(swap_long) X(cmd_cpu_us) X(uniform_calls) X(uniform_bytes) X(bone_rows)   \
+  X(quiet_bytes) X(quiet_tex) X(quiet_vbo) X(quiet_idx)                      \
   X(cmd_us) X(other_gsp_us) X(present_us) X(present_queue_us) X(swap_us)     \
   X(wait_us) X(poll_us) X(csv_write_us) X(compile_us)                        \
   X(prog_us) X(uniform_us) X(tex_us) X(lut_us) X(hash_us) X(state_us)        \
