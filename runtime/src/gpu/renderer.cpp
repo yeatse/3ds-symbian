@@ -81,6 +81,9 @@ struct Program {
   GLint row_locations[kFloatUniforms] = {};  // Encoded as location + 2.
   GLfloat packed[kFloatUniforms][4] = {};
   bool bone_valid = false;
+  uint32_t bone_versions[kSkinBoneRows] = {};
+  GLint cb_rows[kSkinBoneRows] = {};  // Encoded as location + 2.
+  GLint cn_rows[kSkinBoneRows] = {};
   bool misc_valid = false;
   GLuint id = 0;
   GLint c = -1, cb = -1, cn = -1, depth = -1, constant = -1, buffer_color = -1,
@@ -678,6 +681,26 @@ void Rgba(uint32_t v, GLfloat* out) {
   }
 }
 
+// Location of name[*row]; falls back to row zero when the lookup fails.
+GLint RowLocation(GLuint program, GLint base, const char* name, GLint* row,
+                  GLint& encoded) {
+  if (*row == 0) return base;
+  if (!encoded) {
+    const std::string text = std::string(name) + "[" + std::to_string(*row) + "]";
+    encoded = glGetUniformLocation(program, text.c_str()) + 2;
+  }
+  if (encoded > 1) return encoded - 2;
+  *row = 0;
+  return base;
+}
+
+void NoteUniform(uint32_t bytes) {
+  if (!PerfEnabled()) return;
+  auto& acc = PerfAccum();
+  ++acc.uniform_calls;
+  acc.uniform_bytes += bytes;
+}
+
 void SetUniforms(Program& p, const PicaState& state) {
   const uint32_t* regs = state.regs;
   const uint32_t c_gen = p.cs_uses_bones ? state.uniform_generation
@@ -713,6 +736,7 @@ void SetUniforms(Program& p, const PicaState& state) {
           first = 0;
         }
         glUniform4fv(location, upload_rows - first, &p.packed[first][0]);
+        NoteUniform(16 * (upload_rows - first));
         if (PerfEnabled()) {
           auto& acc = PerfAccum();
           acc.uniform_rows += upload_rows - first;
@@ -723,23 +747,41 @@ void SetUniforms(Program& p, const PicaState& state) {
   }
   if (p.constants.split_skin &&
       (!p.bone_valid || p.bone_generation != state.bone_generation)) {
+    const bool first_bones = !p.bone_valid;
     p.bone_valid = true;
     p.bone_generation = state.bone_generation;
-    if (p.cb >= 0 && p.cb_count > 0) {
-      glUniform4fv(p.cb, p.cb_count, &state.uniforms[p.constants.bone_base][0]);
+    // Upload only the span of bone rows that changed since this program's last
+    // upload; models rewrite a few bones at a time.
+    const uint32_t base = p.constants.bone_base;
+    GLint lo = kSkinBoneRows, hi = 0;
+    for (GLint i = 0; i < static_cast<GLint>(kSkinBoneRows); ++i) {
+      const uint32_t v = state.uniform_versions[base + i];
+      if (!first_bones && p.bone_versions[i] == v) continue;
+      p.bone_versions[i] = v;
+      if (lo > i) lo = i;
+      hi = i + 1;
     }
-    if (p.cn >= 0 && p.cn_count > 0) {
+    if (p.cb >= 0 && std::min(hi, p.cb_count) > lo) {
+      GLint start = lo;
+      const GLint end = std::min(hi, p.cb_count);
+      const GLint loc = RowLocation(p.id, p.cb, "cb", &start, p.cb_rows[lo]);
+      glUniform4fv(loc, end - start, &state.uniforms[base + start][0]);
+      NoteUniform(16 * (end - start));
+      if (PerfEnabled()) PerfAccum().bone_rows += end - start;
+    }
+    if (p.cn >= 0 && std::min(hi, p.cn_count) > lo) {
+      GLint start = lo;
+      const GLint end = std::min(hi, p.cn_count);
+      const GLint loc = RowLocation(p.id, p.cn, "cn", &start, p.cn_rows[lo]);
       GLfloat norms[kSkinBoneRows][3];
-      const GLint rows = p.cn_count > static_cast<GLint>(kSkinBoneRows)
-                             ? static_cast<GLint>(kSkinBoneRows)
-                             : p.cn_count;
-      for (int i = 0; i < rows; ++i) {
-        const auto* row = state.uniforms[p.constants.bone_base + i];
+      for (GLint i = start; i < end; ++i) {
+        const auto* row = state.uniforms[base + i];
         norms[i][0] = row[0];
         norms[i][1] = row[1];
         norms[i][2] = row[2];
       }
-      glUniform3fv(p.cn, rows, &norms[0][0]);
+      glUniform3fv(loc, end - start, &norms[start][0]);
+      NoteUniform(12 * (end - start));
     }
   }
   const bool first = !p.misc_valid;
@@ -755,8 +797,10 @@ void SetUniforms(Program& p, const PicaState& state) {
       p.cached_depth_regs[2] = doff;
       if (dt) {
         glUniform2f(p.depth, Float24(ds), Float24(doff));
+        NoteUniform(8);
       } else {
         glUniform2f(p.depth, -1, 0);
+        NoteUniform(8);
       }
     }
   }
@@ -776,6 +820,7 @@ void SetUniforms(Program& p, const PicaState& state) {
         Rgba(p.cached_const_regs[i], constants[i]);
       }
       glUniform4fv(p.constant, p.constant_count, &constants[0][0]);
+      NoteUniform(16 * p.constant_count);
     }
   }
   if (p.buffer_color >= 0) {
@@ -785,6 +830,7 @@ void SetUniforms(Program& p, const PicaState& state) {
       GLfloat buffer[4];
       Rgba(buf, buffer);
       glUniform4fv(p.buffer_color, 1, buffer);
+      NoteUniform(16);
     }
   }
   if (p.alpha_ref >= 0) {
@@ -792,6 +838,7 @@ void SetUniforms(Program& p, const PicaState& state) {
     if (first || p.cached_alpha_ref_val != aref) {
       p.cached_alpha_ref_val = aref;
       glUniform1f(p.alpha_ref, static_cast<GLfloat>(aref));
+      NoteUniform(4);
     }
   }
   if (p.border >= 0 && p.border_count > 0) {
@@ -809,6 +856,7 @@ void SetUniforms(Program& p, const PicaState& state) {
         Rgba(p.cached_border_regs[i], border[i]);
       }
       glUniform4fv(p.border, p.border_count, &border[0][0]);
+      NoteUniform(16 * p.border_count);
     }
   }
   if (p.fog_color >= 0) {
@@ -818,6 +866,7 @@ void SetUniforms(Program& p, const PicaState& state) {
       GLfloat fog[4];
       Rgba(fcol, fog);
       glUniform3fv(p.fog_color, 1, fog);
+      NoteUniform(12);
     }
   }
   if (p.gas >= 0) {
@@ -829,6 +878,7 @@ void SetUniforms(Program& p, const PicaState& state) {
       p.cached_gas_regs[1] = gatt;
       const float peak = Half(gmax);
       glUniform2f(p.gas, (peak > 0 ? 1.f / peak : 1.f), Half(gatt));
+      NoteUniform(8);
     }
   }
   p.misc_valid = true;
