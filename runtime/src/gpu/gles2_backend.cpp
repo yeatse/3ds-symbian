@@ -89,7 +89,7 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
 
   RDebug::Printf(
       "OOT3D FATAL gl %s err=%u (0x%04x) frame=%u draws=%u progs=%u cur=%u "
-      "key=%08x%08x split=%d c=%u cb=%u cnt=%u max=%u",
+      "key=%08x%08x split=%d c=%u cb=%u cn=%u cnt=%u max=%u",
       stage ? stage : "", static_cast<unsigned>(error),
       static_cast<unsigned>(error), static_cast<unsigned>(gFrames),
       static_cast<unsigned>(info.draws), static_cast<unsigned>(info.programs),
@@ -97,7 +97,7 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
       static_cast<unsigned>(info.program_key >> 32),
       static_cast<unsigned>(info.program_key), info.split_skin ? 1 : 0,
       static_cast<unsigned>(info.c_count), static_cast<unsigned>(info.cb_count),
-      static_cast<unsigned>(info.count),
+      static_cast<unsigned>(info.cn_count), static_cast<unsigned>(info.count),
       static_cast<unsigned>(info.max_index));
 
   char report[2048];
@@ -106,7 +106,7 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
       "OOT3D GL_ERROR stage=%s err=%u (0x%04x)\n"
       "uptime_us=%lld frames=%u draws=%u programs=%u targets=%u\n"
       "program=%u key=%08x%08x split=%d path=%u skin=0x%x in=0x%x out=0x%x\n"
-      "vs_bytes=%u fs_bytes=%u vs_dyn_reads=%u uniforms c=%u cb=%u\n"
+      "vs_bytes=%u fs_bytes=%u vs_dyn_reads=%u uniforms c=%u cb=%u cn=%u\n"
       "draw indexed=%d expanded_gs=%d topo=%u count=%u max_index=%u\n"
       "target=%ux%u color_fmt=%u depth_fmt=%u\n"
       "heap size=%d max=%d avail=%d largest=%d\n",
@@ -125,7 +125,7 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
       static_cast<unsigned>(info.fs_bytes),
       static_cast<unsigned>(info.vs_dyn_reads),
       static_cast<unsigned>(info.c_count), static_cast<unsigned>(info.cb_count),
-      info.indexed ? 1 : 0,
+      static_cast<unsigned>(info.cn_count), info.indexed ? 1 : 0,
       info.expanded_gs ? 1 : 0, static_cast<unsigned>(info.topology),
       static_cast<unsigned>(info.count), static_cast<unsigned>(info.max_index),
       static_cast<unsigned>(info.target_w),

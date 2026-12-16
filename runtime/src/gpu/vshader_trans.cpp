@@ -358,7 +358,7 @@ class Translator {
     }
     bool inline_main = false;
     bool cleaned = false;
-    // Split 3/4-bone skinning across cb/cs; CleanBody handles the rest.
+    // Split 3/4-bone skinning across cb/cn/cs; CleanBody handles the rest.
     if (skin_.bits && constants && CountDynamicReads(body_) >= 16) {
       SplitSkin(constants, &inline_main);
     } else if (skin_.bits) {
@@ -372,7 +372,8 @@ class Translator {
     string out;
     out.reserve(body_.size() + outputs.size() + 2048);
     if (split) {
-      out += Format("uniform vec4 cb[%u];\n", 2 * constants->bone_rows);
+      out += Format("uniform vec4 cb[%u];\nuniform vec3 cn[%u];\n",
+                    constants->bone_rows, constants->bone_rows);
       if (constants->count) {
         out += Format("uniform vec4 cs[%u];\n", constants->count);
       }
@@ -470,9 +471,7 @@ vec4 picaMul(vec4 a, vec4 b) {
   };
 
   // BCM2763 fails QPU draw allocation if dynamic vec4 loads are reused across
-  // vertex/normal consumers, so normals read their own copy of the rows in the
-  // second half of cb[]. One array keeps the bone upload to one call per draw;
-  // each multi-row glUniform*v blocks the 808 driver for 20-35 us.
+  // vertex/normal consumers. Split into vec4 cb[] + vec3 cn[] with zero reuse.
   bool SplitSkin(VertexConstants* constants, bool* inline_main) {
     if (body_.find(" + aL") != string::npos) {
       return false;
@@ -583,11 +582,11 @@ vec4 picaMul(vec4 a, vec4 b) {
         for (int k = 0; k < 3; ++k) {
           const string idx = k ? Format(" + %d", k) : string();
           if (b.has_acc) {
-            repl += b.indent + Format("r11.%c += r1.w * dot(cb[a0.y + %u%s].xyz, r14.xyz);\n",
-                                      "xyz"[k], kSkinBoneRows, idx.c_str());
+            repl += b.indent + Format("r11.%c += r1.w * dot(cn[a0.y%s], r14.xyz);\n",
+                                      "xyz"[k], idx.c_str());
           } else {
-            repl += b.indent + Format("r4.%c = dot(cb[a0.y + %u%s].xyz, r14.xyz);\n",
-                                      "xyz"[k], kSkinBoneRows, idx.c_str());
+            repl += b.indent + Format("r4.%c = dot(cn[a0.y%s], r14.xyz);\n",
+                                      "xyz"[k], idx.c_str());
           }
         }
         body_.replace(b.dots_start, b.block_end - b.dots_start, repl);
@@ -609,8 +608,8 @@ vec4 picaMul(vec4 a, vec4 b) {
           repl += b.indent + "a0.y = int(c[93].w * bi);\n";
           for (int k = 0; k < 3; ++k) {
             const string idx = k ? Format(" + %d", k) : string();
-            repl += b.indent + Format("%s.%c = dot(cb[a0.y + %u%s].xyz, r14.xyz);\n",
-                                      norm, "xyz"[k], kSkinBoneRows, idx.c_str());
+            repl += b.indent + Format("%s.%c = dot(cn[a0.y%s], r14.xyz);\n",
+                                      norm, "xyz"[k], idx.c_str());
           }
         }
         body_.replace(b.a0y_start, b.block_end - b.a0y_start, repl);
