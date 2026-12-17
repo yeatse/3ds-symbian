@@ -35,9 +35,7 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
   X(wait_us) X(poll_us) X(csv_write_us) X(compile_us)                        \
   X(prog_us) X(uniform_us) X(tex_us) X(lut_us) X(hash_us) X(state_us)        \
   X(attr_us) X(draw_us) X(draw_cpu_us) X(draw_cpu_zero) X(uniform_cpu_us)    \
-  X(culled_outside) X(culled_small) X(cull_untested) X(cull_timer_us)        \
-  X(cull_array_us) X(cull_bounds_us) X(cull_eval_us) X(cull_rescans)        \
-  X(cull_rescan_verts) X(cull_terms) X(cull_nonlinear)
+  X(culled_outside) X(culled_small) X(cull_untested) X(cull_cpu_us)
 
 // Counted by other threads.
 #define OOT3D_PERF_SHARED(X)                                                 \
