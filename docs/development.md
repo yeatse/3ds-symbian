@@ -87,7 +87,7 @@ CPU 后端用 dyncom（只有它的陷阱 PC 精确），并带上 `OOT3D_TRAP_E
 | --- | --- |
 | `show_fps` | 1 显示帧率和帧时间，2 再加一行分项 |
 | `perf_log` | 写 `E:\oot3d\perf.csv`。1 按窗口 1001 交替逐绘制计时，2 始终计时 |
-| `cpu_profile` | 从第 N 秒起以 1 ms 采样各线程的 PC，写 `profile.bin` |
+| `cpu_profile` | 从第 N 秒起以 1 ms 采样各线程的 PC，写 `profile.bin`。0.4.84 真机上开始采样几秒后崩溃（0.4.79 正常），原因未查 |
 | `cull_px` | 降画质：除了总会跳过的视口外绘制，再跳过投影后不到 N 个上屏像素（按 400×240 计）的绘制。默认 0；真机上 16 约 +0.5 FPS，远处小物件会消失 |
 | `dummy_pad_mb` | 镜像前垫 N MB，用于重定位回归 |
 | `trace_svc` | 打印前 N 个 SVC |
