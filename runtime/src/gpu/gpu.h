@@ -33,6 +33,9 @@ void WaitReady();
 
 void SetCompletion(CompleteFn complete);
 
+// config.ini cull_px and cull_ab; see CullPixels in renderer.cpp.
+void ConfigureCull(int pixels, int cycle);
+
 // Queues one 8-word GSP command. Called with the kernel lock held.
 void NotifyFlush(uint32_t addr, uint32_t size);
 void Submit(const uint32_t* command);

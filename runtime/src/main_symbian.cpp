@@ -29,6 +29,7 @@ int main() {
   TInt err = ReadConfig(&config);
   if (err == KErrNone) {
     gpu::ConfigurePerf(config.show_fps, config.perf_log);
+    gpu::ConfigureCull(config.cull_px, config.cull_ab);
     profile::Start(config.cpu_profile);
     err = InitSlots(kSlotCount);
   }

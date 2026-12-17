@@ -1,0 +1,459 @@
+#include "gpu/position_bound.h"
+
+#include <cmath>
+#include <cstring>
+
+namespace oot3d::gpu {
+namespace {
+
+using std::uint32_t;
+using std::uint8_t;
+
+// Register file slots: inputs, temporaries, outputs, then float uniforms.
+constexpr uint8_t kTemp = 16, kOutput = 32, kUniform = 48, kSlots = kUniform + 96;
+
+enum : uint32_t {
+  kAdd = 0x00, kDp3 = 0x01, kDp4 = 0x02, kDph = 0x03, kDst = 0x04, kEx2 = 0x05,
+  kLg2 = 0x06, kMul = 0x08, kSge = 0x09, kSlt = 0x0A, kFlr = 0x0B, kMax = 0x0C,
+  kMin = 0x0D, kRcp = 0x0E, kRsq = 0x0F, kMova = 0x12, kMov = 0x13, kDphi = 0x18,
+  kDsti = 0x19, kSgei = 0x1A, kSlti = 0x1B, kBreak = 0x20, kNop = 0x21, kEnd = 0x22,
+  kBreakc = 0x23, kCall = 0x24, kCallc = 0x25, kCallu = 0x26, kIfu = 0x27,
+  kIfc = 0x28, kLoop = 0x29, kJmpc = 0x2C, kJmpu = 0x2D, kCmp = 0x2E, kMadi = 0x30,
+  kMad = 0x38, kMadOp = 0x40,  // MAD/MADI after decoding
+};
+
+uint32_t Bits(uint32_t v, uint32_t pos, uint32_t len) {
+  return (v >> pos) & ((1u << len) - 1);
+}
+
+struct Traced {
+  PositionSlice::Op op;
+  bool dynamic;  // may not run, or may run more than once
+  bool bad;      // relative addressing or an unsupported operation
+};
+
+class Walker {
+ public:
+  Walker(const VertexShaderKey& key, VertexPath path) : key_(key), path_(path) {}
+
+  bool Run() {
+    Walk(key_.entry, kShaderCodeWords, false, 0);
+    return ok_;
+  }
+  std::vector<Traced> trace;
+
+ private:
+  uint8_t Slot(uint32_t reg, uint32_t address, bool* bad) const {
+    if (reg < 0x10) return static_cast<uint8_t>(reg);
+    if (reg < 0x20) return static_cast<uint8_t>(kTemp + reg - 0x10);
+    if (address) *bad = true;
+    return static_cast<uint8_t>(kUniform + reg - 0x20);
+  }
+
+  void Source(PositionSlice::Op& op, int n, uint32_t reg, uint32_t address,
+              uint32_t pattern, bool* bad) {
+    static const uint32_t kNegate[] = {4, 13, 22};
+    static const uint32_t kSelector[] = {5, 14, 23};
+    op.src[n] = Slot(reg, address, bad);
+    op.negate[n] = (pattern >> kNegate[n]) & 1;
+    const uint32_t selector = Bits(pattern, kSelector[n], 8);
+    for (int i = 0; i < 4; ++i) op.lane[n][i] = (selector >> (6 - 2 * i)) & 3;
+  }
+
+  void Dest(PositionSlice::Op& op, uint32_t dest, uint32_t pattern, bool* bad) {
+    if (dest < 0x10) {
+      op.dest = static_cast<uint8_t>(kOutput + dest);
+    } else if (dest < 0x20) {
+      op.dest = static_cast<uint8_t>(kTemp + dest - 0x10);
+    } else {
+      *bad = true;
+    }
+    op.mask = pattern & 15;
+  }
+
+  void Arithmetic(uint32_t word, uint32_t op, bool dynamic) {
+    if (op == kMova) return;  // only feeds relative reads, which are rejected
+    const uint32_t pattern = key_.swizzle[Bits(word, 0, 7)];
+    const bool inverted = op >= kDphi && op <= kSlti;
+    const uint32_t address = Bits(word, 19, 2);
+    Traced t{{}, dynamic, false};
+    t.op.op = static_cast<uint8_t>(op);
+    t.op.sources = 2;
+    if (inverted) {
+      Source(t.op, 0, Bits(word, 14, 5), 0, pattern, &t.bad);
+      Source(t.op, 1, Bits(word, 7, 7), address, pattern, &t.bad);
+    } else {
+      Source(t.op, 0, Bits(word, 12, 7), address, pattern, &t.bad);
+      Source(t.op, 1, Bits(word, 7, 5), 0, pattern, &t.bad);
+    }
+    Dest(t.op, Bits(word, 21, 5), pattern, &t.bad);
+    trace.push_back(t);
+  }
+
+  void MultiplyAdd(uint32_t word, bool inverted, bool dynamic) {
+    const uint32_t pattern = key_.swizzle[Bits(word, 0, 5)];
+    const uint32_t address = Bits(word, 22, 2);
+    Traced t{{}, dynamic, false};
+    t.op.op = kMadOp;
+    t.op.sources = 3;
+    Source(t.op, 0, Bits(word, 17, 5), 0, pattern, &t.bad);
+    if (inverted) {
+      Source(t.op, 1, Bits(word, 12, 5), 0, pattern, &t.bad);
+      Source(t.op, 2, Bits(word, 5, 7), address, pattern, &t.bad);
+    } else {
+      Source(t.op, 1, Bits(word, 10, 7), address, pattern, &t.bad);
+      Source(t.op, 2, Bits(word, 5, 5), 0, pattern, &t.bad);
+    }
+    Dest(t.op, Bits(word, 24, 5), pattern, &t.bad);
+    trace.push_back(t);
+  }
+
+  bool BoolUniform(uint32_t word) const { return key_.bools & (1u << Bits(word, 22, 4)); }
+
+  // Returns false after a top-level END.
+  bool Walk(uint32_t pc, uint32_t end, bool dynamic, int depth) {
+    if (depth > 24 || trace.size() > 4096) {
+      ok_ = false;
+      return false;
+    }
+    while (pc < end && pc < kShaderCodeWords && ok_) {
+      const uint32_t word = key_.code[pc];
+      const uint32_t op = word >> 26;
+      const uint32_t dest = Bits(word, 10, 12);
+      const uint32_t num = Bits(word, 0, 8);
+      const bool live = dynamic || ended_;
+      if (op >= kMad) {
+        MultiplyAdd(word, false, live);
+      } else if (op >= kMadi) {
+        MultiplyAdd(word, true, live);
+      } else if (op < kBreak) {
+        Arithmetic(word, op, live);
+      } else {
+        switch (op) {
+          case kNop:
+          case kCmp:
+          case kCmp + 1:
+            break;
+          case kEnd:
+            if (!live) return false;
+            ended_ = true;  // later code runs only on some vertices
+            break;
+          case kBreak:
+          case kBreakc:
+            break;  // only inside loops, which are dynamic
+          case kCall:
+            if (!Walk(dest, dest + num, dynamic, depth + 1)) return false;
+            break;
+          case kCallu:
+            if (BoolUniform(word) && !Walk(dest, dest + num, dynamic, depth + 1)) return false;
+            break;
+          case kCallc:
+            Walk(dest, dest + num, true, depth + 1);
+            break;
+          case kIfu:
+            if (!(BoolUniform(word) ? Walk(pc + 1, dest, dynamic, depth + 1)
+                                    : Walk(dest, dest + num, dynamic, depth + 1)))
+              return false;
+            pc = dest + num;
+            continue;
+          case kIfc:
+            // The selector's leading IFs are resolved as in the translator.
+            if (path_ != VertexPath::Dynamic) {
+              const bool take = path_ == (inner_ ? VertexPath::Second : VertexPath::First);
+              if (take || inner_) path_ = VertexPath::Dynamic;
+              inner_ = true;
+              if (!(take ? Walk(pc + 1, dest, dynamic, depth + 1)
+                         : Walk(dest, dest + num, dynamic, depth + 1)))
+                return false;
+              pc = dest + num;
+              continue;
+            }
+            Walk(pc + 1, dest, true, depth + 1);
+            if (num) Walk(dest, dest + num, true, depth + 1);
+            pc = dest + num;
+            continue;
+          case kLoop:
+            Walk(pc + 1, dest + 1, true, depth + 1);
+            pc = dest + 1;
+            continue;
+          case kJmpu:
+            if (dest <= pc || dest > end) {
+              ok_ = false;
+              return false;
+            }
+            if (BoolUniform(word) == !(num & 1)) {
+              pc = dest;
+              continue;
+            }
+            break;
+          case kJmpc:
+            if (dest <= pc || dest > end) {
+              ok_ = false;
+              return false;
+            }
+            Walk(pc + 1, dest, true, depth + 1);
+            pc = dest;
+            continue;
+          default:
+            ok_ = false;
+            return false;
+        }
+      }
+      ++pc;
+    }
+    return true;
+  }
+
+  const VertexShaderKey& key_;
+  VertexPath path_;
+  bool inner_ = false;
+  bool ok_ = true;
+  bool ended_ = false;
+};
+
+bool Componentwise(uint8_t op) {
+  switch (op) {
+    case kAdd: case kMul: case kSge: case kSlt: case kFlr: case kMax: case kMin:
+    case kMov: case kSgei: case kSlti: case kMadOp:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Source lanes that destination lane l reads, as a 4-bit mask per source.
+void ReadLanes(const PositionSlice::Op& op, int l, uint8_t lanes[3]) {
+  lanes[0] = lanes[1] = lanes[2] = 0;
+  auto sel = [&](int s, int i) { return uint8_t(1u << op.lane[s][i]); };
+  if (Componentwise(op.op)) {
+    for (int s = 0; s < op.sources; ++s) lanes[s] = sel(s, l);
+    return;
+  }
+  switch (op.op) {
+    case kDp3:
+      for (int i = 0; i < 3; ++i) lanes[0] |= sel(0, i), lanes[1] |= sel(1, i);
+      return;
+    case kDp4:
+      for (int i = 0; i < 4; ++i) lanes[0] |= sel(0, i), lanes[1] |= sel(1, i);
+      return;
+    case kDph:
+    case kDphi:
+      for (int i = 0; i < 3; ++i) lanes[0] |= sel(0, i);
+      for (int i = 0; i < 4; ++i) lanes[1] |= sel(1, i);
+      return;
+    case kDst:
+    case kDsti:
+      if (l == 1) lanes[0] = sel(0, 1), lanes[1] = sel(1, 1);
+      if (l == 2) lanes[0] = sel(0, 2);
+      if (l == 3) lanes[1] = sel(1, 3);
+      return;
+    default:  // EX2, LG2, RCP, RSQ
+      lanes[0] = sel(0, 0);
+      return;
+  }
+}
+
+// Keeps the slice affine in the input: no product of two input-dependent
+// values and no nonlinear function of one.
+bool AffineStep(const PositionSlice::Op& op, const uint8_t taint[kSlots], uint8_t* result) {
+  *result = 0;
+  for (int l = 0; l < 4; ++l) {
+    if (!(op.mask & (8u >> l))) continue;
+    uint8_t lanes[3];
+    ReadLanes(op, l, lanes);
+    bool t[3];
+    for (int s = 0; s < 3; ++s) t[s] = taint[op.src[s]] & lanes[s];
+    bool out;
+    switch (op.op) {
+      case kAdd: case kMov:
+        out = t[0] || t[1];
+        break;
+      case kMul: case kDp3: case kDp4: case kDph: case kDphi:
+        if (t[0] && t[1]) return false;
+        out = t[0] || t[1];
+        break;
+      case kMadOp:
+        if (t[0] && t[1]) return false;
+        out = t[0] || t[1] || t[2];
+        break;
+      default:
+        if (t[0] || t[1] || t[2]) return false;
+        out = false;
+    }
+    if (out) *result |= 1u << l;
+  }
+  return true;
+}
+
+using Vec = float[4];
+
+float PicaMul(float a, float b) { return a == 0 || b == 0 ? 0 : a * b; }
+
+void Execute(const PositionSlice::Op& op, Vec* r, const float (*uniforms)[4]) {
+  Vec src[3];
+  for (int s = 0; s < op.sources; ++s) {
+    const float* row = op.src[s] >= kUniform ? uniforms[op.src[s] - kUniform] : r[op.src[s]];
+    for (int i = 0; i < 4; ++i) {
+      const float x = row[op.lane[s][i]];
+      src[s][i] = op.negate[s] ? -x : x;
+    }
+  }
+  Vec v{};
+  const auto& a = src[0];
+  const auto& b = src[1];
+  switch (op.op) {
+    case kAdd: for (int i = 0; i < 4; ++i) v[i] = a[i] + b[i]; break;
+    case kMul: for (int i = 0; i < 4; ++i) v[i] = PicaMul(a[i], b[i]); break;
+    case kMadOp: for (int i = 0; i < 4; ++i) v[i] = PicaMul(a[i], b[i]) + src[2][i]; break;
+    case kMov: for (int i = 0; i < 4; ++i) v[i] = a[i]; break;
+    case kMax: for (int i = 0; i < 4; ++i) v[i] = a[i] > b[i] ? a[i] : b[i]; break;
+    case kMin: for (int i = 0; i < 4; ++i) v[i] = a[i] < b[i] ? a[i] : b[i]; break;
+    case kFlr: for (int i = 0; i < 4; ++i) v[i] = std::floor(a[i]); break;
+    case kSge: case kSgei: for (int i = 0; i < 4; ++i) v[i] = a[i] >= b[i]; break;
+    case kSlt: case kSlti: for (int i = 0; i < 4; ++i) v[i] = a[i] < b[i]; break;
+    case kDp3: case kDp4: case kDph: case kDphi: {
+      const float aw = op.op == kDph || op.op == kDphi ? 1.f : a[3];
+      float d = PicaMul(a[0], b[0]) + PicaMul(a[1], b[1]) + PicaMul(a[2], b[2]);
+      if (op.op != kDp3) d += PicaMul(aw, b[3]);
+      for (int i = 0; i < 4; ++i) v[i] = d;
+      break;
+    }
+    case kDst: case kDsti: v[0] = 1; v[1] = a[1] * b[1]; v[2] = a[2]; v[3] = b[3]; break;
+    case kRcp: for (int i = 0; i < 4; ++i) v[i] = 1.f / a[0]; break;
+    case kRsq: for (int i = 0; i < 4; ++i) v[i] = 1.f / std::sqrt(a[0]); break;
+    case kEx2: for (int i = 0; i < 4; ++i) v[i] = std::exp2(a[0]); break;
+    case kLg2: for (int i = 0; i < 4; ++i) v[i] = std::log2(a[0]); break;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (op.mask & (8u >> i)) r[op.dest][i] = v[i];
+  }
+}
+
+}  // namespace
+
+PositionSlice ExtractPositionSlice(const VertexShaderKey& key, VertexPath path) {
+  PositionSlice slice;
+  // Clip-space position lanes, from the outmap of each written output.
+  bool found[4]{};
+  for (uint32_t reg = 0, k = 0; reg < 16 && k < 7; ++reg) {
+    if (!(key.output_mask & (1u << reg))) continue;
+    for (int c = 0; c < 4; ++c) {
+      const uint32_t semantic = (key.outmap[k] >> (8 * c)) & 0x1F;
+      if (semantic < 4 && !found[semantic]) {
+        found[semantic] = true;
+        slice.out[semantic] = static_cast<uint8_t>(kOutput + reg);
+        slice.out_lane[semantic] = static_cast<uint8_t>(c);
+      }
+    }
+    ++k;
+  }
+  if (!found[0] || !found[1] || !found[2] || !found[3]) return slice;
+
+  Walker walker(key, path);
+  if (!walker.Run()) return slice;
+  const auto& trace = walker.trace;
+  uint8_t needed[kSlots]{};
+  for (int s = 0; s < 4; ++s) needed[slice.out[s]] |= 1u << slice.out_lane[s];
+  std::vector<bool> keep(trace.size());
+  for (size_t n = trace.size(); n-- > 0;) {
+    const auto& t = trace[n];
+    uint8_t written = 0;
+    for (int l = 0; l < 4; ++l) {
+      if ((t.op.mask & (8u >> l)) && (needed[t.op.dest] & (1u << l))) written |= 1u << l;
+    }
+    if (!written) continue;
+    if (t.dynamic || t.bad) return slice;
+    keep[n] = true;
+    needed[t.op.dest] &= ~written;
+    for (int l = 0; l < 4; ++l) {
+      if (!(written & (1u << l))) continue;
+      uint8_t lanes[3];
+      ReadLanes(t.op, l, lanes);
+      for (int s = 0; s < t.op.sources; ++s) needed[t.op.src[s]] |= lanes[s];
+    }
+  }
+  // Unwritten temporaries and outputs read as zero; one input may remain.
+  int inputs = 0;
+  for (uint8_t i = 0; i < kTemp; ++i) {
+    if (needed[i]) {
+      if (!(key.input_mask & (1u << i))) return slice;
+      slice.input = i;
+      ++inputs;
+    }
+  }
+  if (inputs != 1) return slice;
+  uint8_t taint[kSlots]{};
+  taint[slice.input] = 15;
+  for (size_t n = 0; n < trace.size(); ++n) {
+    if (!keep[n]) continue;
+    uint8_t result;
+    if (!AffineStep(trace[n].op, taint, &result)) return slice;
+    taint[trace[n].op.dest] = static_cast<uint8_t>(
+        (taint[trace[n].op.dest] & ~trace[n].op.mask) | result);
+    slice.code.push_back(trace[n].op);
+  }
+  bool touched[kUniform]{};
+  for (int s = 0; s < 4; ++s) touched[slice.out[s]] = true;
+  for (const auto& op : slice.code) {
+    touched[op.dest] = true;
+    for (int s = 0; s < op.sources; ++s) {
+      if (op.src[s] >= kTemp && op.src[s] < kUniform) touched[op.src[s]] = true;
+    }
+  }
+  for (uint8_t i = kTemp; i < kUniform; ++i) {
+    if (touched[i]) slice.scratch.push_back(i);
+  }
+  slice.valid = true;
+  return slice;
+}
+
+Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
+                     const float lo[3], const float hi[3], std::uint32_t small_px) {
+  Vec r[kUniform];
+  // The slice is affine in the input: four points give all eight corners.
+  Vec base{}, axis[3]{};
+  for (int p = 0; p < 4; ++p) {
+    for (uint8_t s : slice.scratch) std::memset(r[s], 0, sizeof(Vec));
+    for (int i = 0; i < 3; ++i) r[slice.input][i] = lo[i];
+    r[slice.input][3] = 1;
+    if (p) r[slice.input][p - 1] = hi[p - 1];
+    for (const auto& op : slice.code) Execute(op, r, uniforms);
+    Vec& out = p ? axis[p - 1] : base;
+    for (int s = 0; s < 4; ++s) out[s] = r[slice.out[s]][slice.out_lane[s]];
+  }
+  for (auto& a : axis) {
+    for (int s = 0; s < 4; ++s) a[s] -= base[s];
+  }
+  uint32_t left = 0, right = 0, below = 0, above = 0, behind = 0;
+  float minx = 1, maxx = -1, miny = 1, maxy = -1;
+  for (int c = 0; c < 8; ++c) {
+    Vec v;
+    for (int s = 0; s < 4; ++s) {
+      v[s] = base[s];
+      for (int i = 0; i < 3; ++i) {
+        if (c & (1 << i)) v[s] += axis[i][s];
+      }
+      if (!std::isfinite(v[s])) return Coverage::Visible;
+    }
+    left += v[0] < -v[3];
+    right += v[0] > v[3];
+    below += v[1] < -v[3];
+    above += v[1] > v[3];
+    behind += v[3] <= 0;
+    if (v[3] > 1e-6f) {
+      const float x = v[0] / v[3], y = v[1] / v[3];
+      minx = std::fmin(minx, x), maxx = std::fmax(maxx, x);
+      miny = std::fmin(miny, y), maxy = std::fmax(maxy, y);
+    }
+  }
+  if (left == 8 || right == 8 || below == 8 || above == 8 || behind == 8) {
+    return Coverage::Outside;
+  }
+  if (!small_px || behind) return Coverage::Visible;
+  const float w = std::fmin(maxx, 1.f) - std::fmax(minx, -1.f);
+  const float h = std::fmin(maxy, 1.f) - std::fmax(miny, -1.f);
+  const float area = w > 0 && h > 0 ? w * h * (400.f * 240.f / 4.f) : 0.f;
+  return area < static_cast<float>(small_px) ? Coverage::Small : Coverage::Visible;
+}
+
+}  // namespace oot3d::gpu

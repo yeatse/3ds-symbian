@@ -88,6 +88,8 @@ CPU 后端用 dyncom（只有它的陷阱 PC 精确），并带上 `OOT3D_TRAP_E
 | `show_fps` | 1 显示帧率和帧时间，2 再加一行分项 |
 | `perf_log` | 写 `E:\oot3d\perf.csv`。1 按窗口 1001 交替逐绘制计时，2 始终计时 |
 | `cpu_profile` | 从第 N 秒起以 1 ms 采样各线程的 PC，写 `profile.bin` |
+| `cull_px` | 绘制剔除：1 跳过包围盒完全在视口外的绘制，N>1 再跳过投影后不到 N 个上屏像素（按 400×240 计）的绘制 |
+| `cull_ab` | 实验用：按 CSV 窗口以 0123 2301 的顺序轮换关闭、视口外、16、64 像素四档，`cull_mode` 列记录当档。每档在 `perf_log=1` 的计时和不计时窗口里各出现一次 |
 | `dummy_pad_mb` | 镜像前垫 N MB，用于重定位回归 |
 | `trace_svc` | 打印前 N 个 SVC |
 | `dump_shaders` | 导出生成的 GLSL 到 `E:\oot3d\shaders` |
@@ -95,6 +97,7 @@ CPU 后端用 dyncom（只有它的陷阱 PC 精确），并带上 `OOT3D_TRAP_E
 
 `perf.csv` 每行约一秒，列由 `runtime/src/gpu/perf_format.h` 里的一张表生成。`*_us` 是墙钟时间，含调度和等待；
 `tex_us` 包含 `lut_us` 和 `hash_us`。`cmd_cpu_us` 是处理命令列表时渲染线程实际用掉的 CPU，`swap_long` 是 Swap 阻塞超过 5 ms 的次数。`draw_cpu_us`、`uniform_cpu_us` 是 GL 绘制调用和常量上传期间渲染线程的 CPU 时间，和 `draw_us`、`uniform_us` 的墙钟对比，差值是卡在驱动或被抢占的时间；`uniform_calls`、`uniform_bytes` 是每个窗口的 `glUniform*` 调用次数和字节数（不含采样器绑定），`bone_rows` 是上传的骨骼位置矩阵行数。`draw_cpu_zero` 统计 CPU 时间没前进的绘制调用，数值很大说明时钟精度不够。`draw_timing=0` 的行里 `prog_us` 到 `draw_us` 没有测量，不能计入均值。
+`culled_outside`、`culled_small` 是跳过的绘制次数，`cull_untested` 是剔除开着但无法判断（位置不是单一输入的仿射链、蒙皮等）的次数，`cull_us` 是判断本身的墙钟。`draws` 只计真正提交的绘制。
 `vb_gap3` 是跨了三个 VBlank 的帧数。`probe_cpu_us` 是一段固定运算的 CPU 时间，变大说明 CPU 变慢。
 0.4.67 及以前的 CSV 是 199 列的旧格式，分析脚本和各自版本一起归档在 `$PHONE/full04NN/`。
 

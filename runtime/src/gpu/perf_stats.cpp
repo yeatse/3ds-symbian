@@ -132,6 +132,8 @@ void ConfigurePerf(int show_fps, int perf_log) {
 
 int64_t PerfStartUs() { return gStartUs; }
 
+uint32_t PerfWindowIndex() { return gTimingWindow; }
+
 int64_t ThreadCpuUs() {
   TTimeIntervalMicroSeconds cpu;
   return RThread().GetCpuTime(cpu) == KErrNone ? cpu.Int64() : -1;

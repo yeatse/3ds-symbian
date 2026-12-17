@@ -28,6 +28,7 @@ def test_generated_programs_and_geometry(tmp_path):
             root / "tests/pica_test.cpp",
             src / "gpu/pica_cmd.cpp",
             src / "gpu/geometry.cpp",
+            src / "gpu/position_bound.cpp",
             src / "gpu/lighting.cpp",
             src / "gpu/tev_shader_gen.cpp",
             src / "gpu/vshader_trans.cpp",

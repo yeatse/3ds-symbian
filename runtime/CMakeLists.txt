@@ -20,6 +20,7 @@ symbian_add_executable(oot3d
   src/gpu/perf_hud.cpp
   src/gpu/perf_stats.cpp
   src/gpu/pica_cmd.cpp
+  src/gpu/position_bound.cpp
   src/gpu/renderer.cpp
   src/gpu/shader_dump.cpp
   src/gpu/tev_shader_gen.cpp
@@ -51,7 +52,7 @@ target_compile_options(oot3d PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2>)
 # Keep main_symbian.cpp and gles2_backend.cpp Thumb for SDK graphics ABI.
 if(SYMBIAN_TARGET_FPU STREQUAL "vfpv2")
   set_property(SOURCE src/audio/dsp_core.cpp src/audio/audio_out.cpp
-    src/gpu/renderer.cpp src/gpu/vshader_trans.cpp src/gpu/geometry.cpp
+    src/gpu/renderer.cpp src/gpu/vshader_trans.cpp src/gpu/geometry.cpp src/gpu/position_bound.cpp
     src/gpu/texture.cpp src/gpu/transfer.cpp src/gpu/pica_cmd.cpp
     src/gpu/perf_stats.cpp src/gpu/lighting.cpp src/gpu/tev_shader_gen.cpp src/controls.cpp
     src/hle/memory.cpp src/hle/kernel.cpp src/hle/svc_dispatch.cpp

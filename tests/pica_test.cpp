@@ -10,6 +10,7 @@
 #include "gpu/geometry.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
+#include "gpu/position_bound.h"
 #include "gpu/program_hash.h"
 #include "gpu/tev_shader_gen.h"
 #include "gpu/texture_hash.h"
@@ -1102,7 +1103,64 @@ static void TestProgramHash() {
   assert(!slot.Matches(0, vs, fs));
 }
 
+static void TestPositionSlice() {
+  // DP4 o0.{x,y,z,w} = c{0..3} . v0, then END.
+  constexpr std::uint32_t kIdentity = (0x1Bu << 5) | (0x1Bu << 14) | (0x1Bu << 23);
+  std::uint32_t swizzle[kSwizzleWords]{};
+  for (int i = 0; i < 4; ++i) swizzle[i] = kIdentity | (8u >> i);
+  swizzle[4] = kIdentity | 15;
+  std::uint32_t code[kShaderCodeWords]{};
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    code[i] = (2u << 26) | ((0x20 + i) << 12) | i;
+  }
+  code[4] = 0x88000000;
+  VertexShaderKey key{};
+  key.code = code;
+  key.swizzle = swizzle;
+  key.output_mask = 1;
+  key.outmap[0] = 0x03020100;
+  key.input_mask = 1;
+  const PositionSlice slice = ExtractPositionSlice(key);
+  assert(slice.valid && slice.input == 0 && slice.code.size() == 4);
+
+  float c[96][4]{};
+  for (int i = 0; i < 4; ++i) c[i][i] = 1;
+  const float in_lo[3] = {-0.5f, -0.5f, 0}, in_hi[3] = {0.5f, 0.5f, 0};
+  assert(ClassifyBox(slice, c, in_lo, in_hi, 16) == Coverage::Visible);
+  const float right_lo[3] = {1.5f, -0.5f, 0}, right_hi[3] = {3, 0.5f, 0};
+  assert(ClassifyBox(slice, c, right_lo, right_hi, 0) == Coverage::Outside);
+  // Straddling the right edge stays visible.
+  const float edge_lo[3] = {0.5f, -0.5f, 0}, edge_hi[3] = {3, 0.5f, 0};
+  assert(ClassifyBox(slice, c, edge_lo, edge_hi, 0) == Coverage::Visible);
+  // 0.01 x 0.01 of NDC is about 2.4 top-screen pixels.
+  const float dot_lo[3] = {0, 0, 0}, dot_hi[3] = {0.01f, 0.01f, 0};
+  assert(ClassifyBox(slice, c, dot_lo, dot_hi, 16) == Coverage::Small);
+  assert(ClassifyBox(slice, c, dot_lo, dot_hi, 2) == Coverage::Visible);
+  assert(ClassifyBox(slice, c, dot_lo, dot_hi, 0) == Coverage::Visible);
+  // Behind the eye: w = -1 everywhere.
+  c[3][3] = -1;
+  assert(ClassifyBox(slice, c, in_lo, in_hi, 0) == Coverage::Outside);
+
+  // MUL r0 = v0 * v0 feeding the position is not affine.
+  std::uint32_t square[kShaderCodeWords]{};
+  square[0] = (8u << 26) | (0x10u << 21) | 4;
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    square[1 + i] = (2u << 26) | ((0x20 + i) << 12) | (0x10u << 7) | i;
+  }
+  square[5] = 0x88000000;
+  key.code = square;
+  assert(!ExtractPositionSlice(key).valid);
+  // A conditional call around the position write is not static either.
+  std::uint32_t branchy[kShaderCodeWords]{};
+  branchy[0] = (0x25u << 26) | (10u << 10) | 4;  // CALLC 10, 4
+  branchy[1] = 0x88000000;
+  for (std::uint32_t i = 0; i < 4; ++i) branchy[10 + i] = code[i];
+  key.code = branchy;
+  assert(!ExtractPositionSlice(key).valid);
+}
+
 int main() {
+  TestPositionSlice();
   {
     AttribBinding binding;
     float row[4] = {};

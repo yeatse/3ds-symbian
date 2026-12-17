@@ -34,7 +34,8 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
   X(cmd_us) X(other_gsp_us) X(present_us) X(present_queue_us) X(swap_us)     \
   X(wait_us) X(poll_us) X(csv_write_us) X(compile_us)                        \
   X(prog_us) X(uniform_us) X(tex_us) X(lut_us) X(hash_us) X(state_us)        \
-  X(attr_us) X(draw_us) X(draw_cpu_us) X(draw_cpu_zero) X(uniform_cpu_us)
+  X(attr_us) X(draw_us) X(draw_cpu_us) X(draw_cpu_zero) X(uniform_cpu_us)    \
+  X(culled_outside) X(culled_small) X(cull_untested) X(cull_us)
 
 // Counted by other threads.
 #define OOT3D_PERF_SHARED(X)                                                 \
@@ -43,7 +44,7 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
 
 // Current values rather than sums.
 #define OOT3D_PERF_GAUGES(X)                                                 \
-  X(total_programs) X(tex_count) X(tex_vram_bytes) X(unfocused)
+  X(total_programs) X(tex_count) X(tex_vram_bytes) X(unfocused) X(cull_mode)
 
 struct PerfCounters {
 #define X(name) std::uint32_t name = 0;

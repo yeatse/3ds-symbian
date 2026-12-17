@@ -18,6 +18,7 @@
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
+#include "gpu/position_bound.h"
 #include "gpu/shader_dump.h"
 #include "gpu/tev_shader_gen.h"
 #include "gpu/vertex_cache.h"
@@ -70,6 +71,7 @@ constexpr uint32_t kFogTexels = 256;
 
 struct Program {
   VertexConstants constants;
+  PositionSlice position;
   uint32_t number = 0;
   uint64_t key = 0;
   uint32_t vs_bytes = 0, fs_bytes = 0, vs_dyn_reads = 0;
@@ -568,6 +570,7 @@ const Program& GetProgram(const PicaState& state) {
   p.vs_path = static_cast<uint32_t>(path);
   p.input_mask = vs.input_mask;
   p.output_mask = vs.output_mask;
+  if (!expanded) p.position = ExtractPositionSlice(vs, path);
   gLastCompiledKey = key;
   gLastCompiledVs = vs_source;
   gLastCompiledFs = fs_source;
@@ -1410,6 +1413,73 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes) {
   return entry.id;
 }
 
+// Position bounds per attribute range, revalidated like the vertex buffers.
+struct Bounds {
+  Validation validation;
+  uint32_t layout = 0;
+  float lo[3]{}, hi[3]{};
+};
+constexpr uint32_t kBoundsMaxEntries = 4096;
+std::unordered_map<uint64_t, Bounds> gBounds;
+
+int gCullPx = 0;
+bool gCullCycle = false;
+
+// Returns false when the attribute has no array or carries its own w.
+bool AttributeBounds(const Attribute& a, uint32_t vertices, float lo[3], float hi[3]) {
+  if (!a.stride || a.size > 3 || !vertices || vertices > 0xFFFF) return false;
+  const auto addr = reinterpret_cast<uintptr_t>(a.data);
+  const uint32_t bytes = (vertices - 1) * a.stride + a.size * AttribBytes(a.type);
+  const uint32_t layout = a.type | a.size << 2 | a.stride << 4;
+  if (gBounds.size() >= kBoundsMaxEntries) gBounds.clear();
+  Bounds& b = gBounds[uint64_t{addr} << 32 | vertices];
+  const uint32_t version = gDirtyPages.Version(addr, bytes);
+  if (b.layout != layout) {
+    b = {};
+    b.layout = layout;
+  } else if (b.validation.Clean(version, gVertexFrame, gDrawFrame)) {
+    std::memcpy(lo, b.lo, sizeof(b.lo));
+    std::memcpy(hi, b.hi, sizeof(b.hi));
+    return true;
+  }
+  float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};
+  for (uint32_t v = 0; v < vertices; ++v) {
+    const uint8_t* ptr = a.data + v * a.stride;
+    for (uint32_t i = 0; i < a.size; ++i) {
+      float x;
+      if (a.type == 0) {
+        x = static_cast<int8_t>(ptr[i]);
+      } else if (a.type == 1) {
+        x = ptr[i];
+      } else if (a.type == 2) {
+        int16_t n;
+        std::memcpy(&n, ptr + 2 * i, 2);
+        x = n;
+      } else {
+        std::memcpy(&x, ptr + 4 * i, 4);
+      }
+      if (!v || x < mn[i]) mn[i] = x;
+      if (!v || x > mx[i]) mx[i] = x;
+    }
+  }
+  const bool same = !std::memcmp(mn, b.lo, sizeof(mn)) && !std::memcmp(mx, b.hi, sizeof(mx));
+  std::memcpy(b.lo, mn, sizeof(mn));
+  std::memcpy(b.hi, mx, sizeof(mx));
+  b.validation.Record(version, gVertexFrame, same, bytes);
+  std::memcpy(lo, mn, sizeof(mn));
+  std::memcpy(hi, mx, sizeof(mx));
+  return true;
+}
+
+// cull_px: 0 off, 1 outside the viewport, N also below N pixels. cull_ab
+// cycles off, outside, 16 and 64 pixels over perf windows as 0123 2301, so
+// each lands once on a timed and once on an untimed window of perf_log=1.
+int CullPixels() {
+  if (!gCullCycle) return gCullPx;
+  static constexpr int kModes[] = {0, 1, 16, 64, 16, 64, 0, 1};
+  return kModes[PerfWindowIndex() & 7];
+}
+
 // Binds every vertex attribute for vertices [0, vertex_end), or fills `inputs`
 // for the geometry stage. True when every array comes from a vertex buffer.
 bool SetAttributes(const PicaState& state, const Program& p,
@@ -1557,6 +1627,7 @@ void InvalidateBoundTexture(GLuint texture) {
 
 void EndFrame() {
   gGl.BindElements(0);
+  gPerfGauges.cull_mode = static_cast<uint32_t>(CullPixels());
   if (gProgramOrdinal) ++gDrawFrame;
   gProgramOrdinal = 0;
   for (Target& t : gTargets) {
@@ -1618,6 +1689,11 @@ void InitRenderer() {
   }
 }
 
+void ConfigureCull(int pixels, int cycle) {
+  gCullPx = pixels > 0 ? pixels : 0;
+  gCullCycle = cycle > 0;
+}
+
 void Draw(const PicaState& state, bool indexed) {
   const uint32_t* regs = state.regs;
   Target& target = GetTarget(regs);
@@ -1651,9 +1727,51 @@ void Draw(const PicaState& state, bool indexed) {
   gLastInfo.target_color_fmt = target.color_format;
   gLastInfo.target_depth_fmt = target.depth_format;
 
+  // Index range first: culling needs the vertex count before any GL state.
+  const uint8_t* indices = nullptr;
+  bool shorts = false;
+  ElementBuffer* stable = nullptr;
+  ElementBuffer* tracked = nullptr;
+  uint32_t max = 0;
+  if (indexed && count) {
+    const uint32_t base = (regs[kRegAttribBufferBase] & 0x1FFFFFFE) << 3;
+    const uint32_t index_reg = regs[kRegIndexBuffer];
+    shorts = index_reg >> 31;
+    indices = PhysicalPointer(base + Bits(index_reg, 0, 28), count * (shorts ? 2 : 1));
+    max = expanded ? MaxIndex(indices, count, shorts)
+                   : IndexLimit(indices, count, shorts, &stable, &tracked);
+  }
+
   const uint64_t t_prog0 = detailed ? PerfNowUs() : 0;
   Program& p = const_cast<Program&>(GetProgram(state));
   RecordProgramInfo(p);
+  if (const int pixels = CullPixels(); pixels && count && !expanded) {
+    const uint64_t t_cull0 = detailed ? PerfNowUs() : 0;
+    auto& acc = PerfAccum();
+    Coverage coverage = Coverage::Visible;
+    bool tested = false;
+    if (p.position.valid) {
+      const uint32_t first = indexed ? 0 : regs[kRegVertexOffset];
+      const uint32_t end = indexed ? max + 1 : first + count;
+      Attribute attrs[16]{};
+      SetAttributes(state, p, end, attrs);
+      Attribute a = attrs[p.position.input];
+      a.data += a.stride * first;
+      float lo[3], hi[3];
+      if (AttributeBounds(a, end - first, lo, hi)) {
+        tested = true;
+        coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
+                               pixels > 1 ? static_cast<uint32_t>(pixels) : 0);
+      }
+    }
+    if (perf) {
+      acc.cull_untested += !tested;
+      acc.culled_outside += coverage == Coverage::Outside;
+      acc.culled_small += coverage == Coverage::Small;
+      if (detailed) acc.cull_us += PerfNowUs() - t_cull0;
+    }
+    if (coverage != Coverage::Visible) return;
+  }
   gGl.UseProgram(p.id);
   const uint64_t t_uni0 = detailed ? PerfNowUs() : 0;
   const int64_t c_uni0 = detailed ? ThreadCpuUs() : -1;
@@ -1745,19 +1863,9 @@ void Draw(const PicaState& state, bool indexed) {
     submit([&] { glDrawArrays(GL_TRIANGLES, 0, triangles.size()); });
   };
   if (indexed) {
-    const uint32_t base = (regs[kRegAttribBufferBase] & 0x1FFFFFFE) << 3;
-    const uint32_t index_reg = regs[kRegIndexBuffer];
-    const bool shorts = index_reg >> 31;
-    const uint8_t* indices =
-        PhysicalPointer(base + Bits(index_reg, 0, 28), count * (shorts ? 2 : 1));
     if (perf) {
       PerfAccum().vbuf_bytes += count * (shorts ? 2u : 1u);
     }
-    ElementBuffer* stable = nullptr;
-    ElementBuffer* tracked = nullptr;
-    const uint32_t max = expanded
-                             ? MaxIndex(indices, count, shorts)
-                             : IndexLimit(indices, count, shorts, &stable, &tracked);
     gLastInfo.max_index = max;
     if (expanded) {
       return geometry(max + 1, indices, shorts, 0);
