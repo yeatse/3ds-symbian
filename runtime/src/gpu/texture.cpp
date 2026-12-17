@@ -468,7 +468,6 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
       auto& check = entry.validation[face];
       const auto addr = reinterpret_cast<uintptr_t>(key.addr[face]);
       const auto version = gDirtyPages.Version(addr, bytes);
-      const bool quiet = check.stable && check.version == version;
       if (check.Clean(version, gFrame, gDrawFrame)) continue;
       if (perf) {
         auto& acc = PerfAccum();
@@ -480,10 +479,6 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
       if (PerfDrawTiming()) PerfAccum().hash_us += PerfNowUs() - start;
       const bool same = hash == entry.hash[face];
       check.Record(version, gFrame, same, bytes);
-      if (perf && quiet) {
-        PerfAccum().quiet_bytes += bytes;
-        PerfAccum().quiet_tex += !same;
-      }
       if (!same) {
         entry.hash[face] = hash;
         SelectTextureUnit(unit);

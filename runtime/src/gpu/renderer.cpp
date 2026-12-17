@@ -1335,7 +1335,6 @@ uint32_t IndexLimit(const uint8_t* data, uint32_t count, bool shorts,
   const bool next_frame = entry.snapshot.frame != gVertexFrame;
   const uint32_t version = gDirtyPages.Version(addr, size);
   auto& check = entry.validation;
-  const bool quiet = check.stable && check.version == version;
   bool same;
   if (check.Clean(version, gVertexFrame, gDrawFrame)) {
     entry.snapshot.frame = gVertexFrame;
@@ -1344,10 +1343,6 @@ uint32_t IndexLimit(const uint8_t* data, uint32_t count, bool shorts,
     if (perf) PerfAccum().index_cmp_bytes += size;
     same = entry.Update(data, count, shorts, gVertexFrame);
     check.Record(version, gVertexFrame, same, size);
-    if (perf && quiet) {
-      PerfAccum().quiet_bytes += size;
-      PerfAccum().quiet_idx += !same;
-    }
   }
   if (same) {
     if (perf) PerfAccum().index_reuse += count;
@@ -1392,13 +1387,7 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes) {
     entry.snapshot.frame = gVertexFrame;
     use = VertexSnapshot::Use::Reuse;
   } else {
-    const bool quiet =
-        entry.validation.stable && entry.validation.version == version;
     use = entry.snapshot.Observe(data, bytes, gVertexFrame, entry.id != 0);
-    if (quiet && PerfEnabled()) {
-      PerfAccum().quiet_bytes += bytes;
-      PerfAccum().quiet_vbo += !entry.snapshot.matched;
-    }
     entry.validation.Record(version, gVertexFrame,
                             use != VertexSnapshot::Use::Client, bytes);
     if (PerfEnabled()) PerfAccum().vbo_check_bytes += bytes;
