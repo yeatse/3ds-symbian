@@ -5,6 +5,7 @@
 #include "gpu/renderer.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -1438,8 +1439,7 @@ bool AttributeBounds(const Attribute& a, uint32_t vertices, float lo[3], float h
     b = {};
     b.layout = layout;
   } else if (b.validation.Clean(version, gVertexFrame, gDrawFrame)) {
-    std::memcpy(lo, b.lo, sizeof(b.lo));
-    std::memcpy(hi, b.hi, sizeof(b.hi));
+    for (int i = 0; i < 3; ++i) lo[i] = b.lo[i], hi[i] = b.hi[i];
     return true;
   }
   float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};
@@ -1452,22 +1452,25 @@ bool AttributeBounds(const Attribute& a, uint32_t vertices, float lo[3], float h
       } else if (a.type == 1) {
         x = ptr[i];
       } else if (a.type == 2) {
-        int16_t n;
-        std::memcpy(&n, ptr + 2 * i, 2);
-        x = n;
+        const uint8_t* q = ptr + 2 * i;
+        x = static_cast<int16_t>(q[0] | q[1] << 8);
       } else {
-        std::memcpy(&x, ptr + 4 * i, 4);
+        const uint8_t* q = ptr + 4 * i;
+        x = std::bit_cast<float>(uint32_t{q[0]} | uint32_t{q[1]} << 8 | uint32_t{q[2]} << 16 |
+                                 uint32_t{q[3]} << 24);
       }
       if (!v || x < mn[i]) mn[i] = x;
       if (!v || x > mx[i]) mx[i] = x;
     }
   }
-  const bool same = !std::memcmp(mn, b.lo, sizeof(mn)) && !std::memcmp(mx, b.hi, sizeof(mx));
-  std::memcpy(b.lo, mn, sizeof(mn));
-  std::memcpy(b.hi, mx, sizeof(mx));
+  bool same = true;
+  for (int i = 0; i < 3; ++i) {
+    same = same && std::bit_cast<uint32_t>(mn[i]) == std::bit_cast<uint32_t>(b.lo[i]) &&
+           std::bit_cast<uint32_t>(mx[i]) == std::bit_cast<uint32_t>(b.hi[i]);
+    b.lo[i] = lo[i] = mn[i];
+    b.hi[i] = hi[i] = mx[i];
+  }
   b.validation.Record(version, gVertexFrame, same, bytes);
-  std::memcpy(lo, mn, sizeof(mn));
-  std::memcpy(hi, mx, sizeof(mx));
   return true;
 }
 

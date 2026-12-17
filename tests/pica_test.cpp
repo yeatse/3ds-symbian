@@ -1157,6 +1157,40 @@ static void TestPositionSlice() {
   for (std::uint32_t i = 0; i < 4; ++i) branchy[10 + i] = code[i];
   key.code = branchy;
   assert(!ExtractPositionSlice(key).valid);
+
+  // r0 = c4 * v0; r0 = c5 + r0; o0 = c{0..3} . r0.
+  std::uint32_t affine[kShaderCodeWords]{};
+  affine[0] = (8u << 26) | (0x10u << 21) | (0x24u << 12) | 4;
+  affine[1] = (0x10u << 21) | (0x25u << 12) | (0x10u << 7) | 4;
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    affine[2 + i] = (2u << 26) | ((0x20 + i) << 12) | (0x10u << 7) | i;
+  }
+  affine[6] = 0x88000000;
+  key.code = affine;
+  const PositionSlice scaled = ExtractPositionSlice(key);
+  assert(scaled.valid);
+  c[3][3] = 1;
+  c[4][0] = c[4][1] = c[4][2] = 2;
+  c[4][3] = 1;
+  c[5][0] = 0.9f;
+  // x spans 1.02..1.3 only with the scale applied.
+  const float far_lo[3] = {0.06f, -0.1f, 0}, far_hi[3] = {0.2f, 0.1f, 0};
+  assert(ClassifyBox(scaled, c, far_lo, far_hi, 0) == Coverage::Outside);
+  c[5][0] = 0.5f;
+  assert(ClassifyBox(scaled, c, far_lo, far_hi, 0) == Coverage::Visible);
+
+  // r0 = v0; r0.x = c4.x; r1 = r0.w * r0.y: writing x must not untaint w.
+  swizzle[5] = (0xFFu << 5) | (0x55u << 14) | (0x1Bu << 23) | 15;
+  std::uint32_t partial[kShaderCodeWords]{};
+  partial[0] = (0x13u << 26) | (0x10u << 21) | 4;
+  partial[1] = (0x13u << 26) | (0x10u << 21) | (0x24u << 12);
+  partial[2] = (8u << 26) | (0x11u << 21) | (0x10u << 12) | (0x10u << 7) | 5;
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    partial[3 + i] = (2u << 26) | ((0x20 + i) << 12) | (0x11u << 7) | i;
+  }
+  partial[7] = 0x88000000;
+  key.code = partial;
+  assert(!ExtractPositionSlice(key).valid);
 }
 
 int main() {

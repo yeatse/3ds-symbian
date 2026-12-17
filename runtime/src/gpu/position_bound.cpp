@@ -11,6 +11,7 @@ using std::uint8_t;
 
 // Register file slots: inputs, temporaries, outputs, then float uniforms.
 constexpr uint8_t kTemp = 16, kOutput = 32, kUniform = 48, kSlots = kUniform + 96;
+constexpr uint8_t kOne = 0xFF;  // the constant 1 in a flattened term
 
 enum : uint32_t {
   kAdd = 0x00, kDp3 = 0x01, kDp4 = 0x02, kDph = 0x03, kDst = 0x04, kEx2 = 0x05,
@@ -285,47 +286,80 @@ bool AffineStep(const PositionSlice::Op& op, const uint8_t taint[kSlots], uint8_
   return true;
 }
 
-using Vec = float[4];
+bool Tainted(const uint8_t taint[kSlots], uint8_t slot, uint8_t lane) {
+  return slot != kOne && (taint[slot] >> lane & 1);
+}
+
+// Appends the steps of one op. Products put the input-dependent factor, if
+// any, in x; AffineStep has ensured the other factor is constant.
+void Flatten(const PositionSlice::Op& op, uint8_t index, const uint8_t taint[kSlots],
+             PositionSlice* slice) {
+  auto sign = [&](int s) { return op.negate[s] ? -1.f : 1.f; };
+  auto product = [&](int a, int ia, int b, int ib) {
+    PositionSlice::Term t;
+    const uint8_t la = op.lane[a][ia], lb = op.lane[b][ib];
+    if (Tainted(taint, op.src[b], lb)) {
+      t = {op.src[b], lb, op.src[a], la, sign(a) * sign(b)};
+    } else {
+      t = {op.src[a], la, op.src[b], lb, sign(a) * sign(b)};
+    }
+    slice->terms.push_back(t);
+  };
+  auto single = [&](int a, int ia) {
+    slice->terms.push_back({op.src[a], op.lane[a][ia], kOne, 0, sign(a)});
+  };
+  size_t last = slice->steps.size();
+  for (int l = 0; l < 4; ++l) {
+    if (!(op.mask & (8u >> l))) continue;
+    PositionSlice::Step step;
+    step.dest = op.dest;
+    step.lane = static_cast<uint8_t>(l);
+    step.op = index;
+    step.first = static_cast<uint16_t>(slice->terms.size());
+    switch (op.op) {
+      case kAdd: single(0, l), single(1, l); break;
+      case kMov: single(0, l); break;
+      case kMul: product(0, l, 1, l); break;
+      case kMadOp: product(0, l, 1, l), single(2, l); break;
+      case kDp3: for (int i = 0; i < 3; ++i) product(0, i, 1, i); break;
+      case kDp4: for (int i = 0; i < 4; ++i) product(0, i, 1, i); break;
+      case kDph: case kDphi:
+        for (int i = 0; i < 3; ++i) product(0, i, 1, i);
+        single(1, 3);
+        break;
+      default: step.nonlinear = true;
+    }
+    step.terms = static_cast<uint8_t>(slice->terms.size() - step.first);
+    last = slice->steps.size();
+    slice->steps.push_back(step);
+  }
+  slice->steps[last].last = true;
+}
 
 float PicaMul(float a, float b) { return a == 0 || b == 0 ? 0 : a * b; }
 
-void Execute(const PositionSlice::Op& op, Vec* r, const float (*uniforms)[4]) {
-  Vec src[3];
-  for (int s = 0; s < op.sources; ++s) {
-    const float* row = op.src[s] >= kUniform ? uniforms[op.src[s] - kUniform] : r[op.src[s]];
-    for (int i = 0; i < 4; ++i) {
-      const float x = row[op.lane[s][i]];
-      src[s][i] = op.negate[s] ? -x : x;
-    }
-  }
-  Vec v{};
-  const auto& a = src[0];
-  const auto& b = src[1];
+// The constant result of a nonlinear op for one lane. Its sources are
+// constant, so each register lane's value is its first coefficient.
+float Nonlinear(const PositionSlice::Op& op, int l, const float (*r)[4][4],
+                const float (*uniforms)[4]) {
+  auto get = [&](int s, int i) {
+    const uint8_t src = op.src[s], lane = op.lane[s][i];
+    const float x = src >= kUniform ? uniforms[src - kUniform][lane] : r[src][lane][0];
+    return op.negate[s] ? -x : x;
+  };
   switch (op.op) {
-    case kAdd: for (int i = 0; i < 4; ++i) v[i] = a[i] + b[i]; break;
-    case kMul: for (int i = 0; i < 4; ++i) v[i] = PicaMul(a[i], b[i]); break;
-    case kMadOp: for (int i = 0; i < 4; ++i) v[i] = PicaMul(a[i], b[i]) + src[2][i]; break;
-    case kMov: for (int i = 0; i < 4; ++i) v[i] = a[i]; break;
-    case kMax: for (int i = 0; i < 4; ++i) v[i] = a[i] > b[i] ? a[i] : b[i]; break;
-    case kMin: for (int i = 0; i < 4; ++i) v[i] = a[i] < b[i] ? a[i] : b[i]; break;
-    case kFlr: for (int i = 0; i < 4; ++i) v[i] = std::floor(a[i]); break;
-    case kSge: case kSgei: for (int i = 0; i < 4; ++i) v[i] = a[i] >= b[i]; break;
-    case kSlt: case kSlti: for (int i = 0; i < 4; ++i) v[i] = a[i] < b[i]; break;
-    case kDp3: case kDp4: case kDph: case kDphi: {
-      const float aw = op.op == kDph || op.op == kDphi ? 1.f : a[3];
-      float d = PicaMul(a[0], b[0]) + PicaMul(a[1], b[1]) + PicaMul(a[2], b[2]);
-      if (op.op != kDp3) d += PicaMul(aw, b[3]);
-      for (int i = 0; i < 4; ++i) v[i] = d;
-      break;
-    }
-    case kDst: case kDsti: v[0] = 1; v[1] = a[1] * b[1]; v[2] = a[2]; v[3] = b[3]; break;
-    case kRcp: for (int i = 0; i < 4; ++i) v[i] = 1.f / a[0]; break;
-    case kRsq: for (int i = 0; i < 4; ++i) v[i] = 1.f / std::sqrt(a[0]); break;
-    case kEx2: for (int i = 0; i < 4; ++i) v[i] = std::exp2(a[0]); break;
-    case kLg2: for (int i = 0; i < 4; ++i) v[i] = std::log2(a[0]); break;
-  }
-  for (int i = 0; i < 4; ++i) {
-    if (op.mask & (8u >> i)) r[op.dest][i] = v[i];
+    case kMax: return get(0, l) > get(1, l) ? get(0, l) : get(1, l);
+    case kMin: return get(0, l) < get(1, l) ? get(0, l) : get(1, l);
+    case kFlr: return std::floor(get(0, l));
+    case kSge: case kSgei: return get(0, l) >= get(1, l) ? 1.f : 0.f;
+    case kSlt: case kSlti: return get(0, l) < get(1, l) ? 1.f : 0.f;
+    case kDst: case kDsti:
+      return l == 0 ? 1.f : l == 1 ? PicaMul(get(0, 1), get(1, 1)) : l == 2 ? get(0, 2) : get(1, 3);
+    case kRcp: return 1.f / get(0, 0);
+    case kRsq: return 1.f / std::sqrt(get(0, 0));
+    case kEx2: return std::exp2(get(0, 0));
+    case kLg2: return std::log2(get(0, 0));
+    default: return 0.f;
   }
 }
 
@@ -386,11 +420,17 @@ PositionSlice ExtractPositionSlice(const VertexShaderKey& key, VertexPath path) 
   taint[slice.input] = 15;
   for (size_t n = 0; n < trace.size(); ++n) {
     if (!keep[n]) continue;
+    const auto& op = trace[n].op;
     uint8_t result;
-    if (!AffineStep(trace[n].op, taint, &result)) return slice;
-    taint[trace[n].op.dest] = static_cast<uint8_t>(
-        (taint[trace[n].op.dest] & ~trace[n].op.mask) | result);
-    slice.code.push_back(trace[n].op);
+    if (!AffineStep(op, taint, &result)) return slice;
+    if (slice.code.size() > 0xFF) return slice;
+    Flatten(op, static_cast<uint8_t>(slice.code.size()), taint, &slice);
+    uint8_t written = 0;
+    for (int l = 0; l < 4; ++l) {
+      if (op.mask & (8u >> l)) written |= 1u << l;
+    }
+    taint[op.dest] = static_cast<uint8_t>((taint[op.dest] & ~written) | result);
+    slice.code.push_back(op);
   }
   bool touched[kUniform]{};
   for (int s = 0; s < 4; ++s) touched[slice.out[s]] = true;
@@ -409,49 +449,94 @@ PositionSlice ExtractPositionSlice(const VertexShaderKey& key, VertexPath path) 
 
 Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
                      const float lo[3], const float hi[3], std::uint32_t small_px) {
-  Vec r[kUniform];
-  // The slice is affine in the input: four points give all eight corners.
-  Vec base{}, axis[3]{};
-  for (int p = 0; p < 4; ++p) {
-    for (uint8_t s : slice.scratch) std::memset(r[s], 0, sizeof(Vec));
-    for (int i = 0; i < 3; ++i) r[slice.input][i] = lo[i];
-    r[slice.input][3] = 1;
-    if (p) r[slice.input][p - 1] = hi[p - 1];
-    for (const auto& op : slice.code) Execute(op, r, uniforms);
-    Vec& out = p ? axis[p - 1] : base;
-    for (int s = 0; s < 4; ++s) out[s] = r[slice.out[s]][slice.out_lane[s]];
+  // Each register lane is affine in the box: c + x*u + y*v + z*w for corner
+  // coordinates u, v, w in {0, 1}, stored as {c, x, y, z}.
+  using Affine = float[4];
+  Affine r[kUniform][4];
+  // -fno-builtin turns small memset and memcpy into calls: assign instead.
+  for (uint8_t s : slice.scratch) {
+    for (auto& lane : r[s]) lane[0] = lane[1] = lane[2] = lane[3] = 0;
   }
-  for (auto& a : axis) {
-    for (int s = 0; s < 4; ++s) a[s] -= base[s];
+  Affine* in = r[slice.input];
+  for (int i = 0; i < 4; ++i) in[i][0] = in[i][1] = in[i][2] = in[i][3] = 0;
+  for (int i = 0; i < 3; ++i) {
+    in[i][0] = lo[i];
+    in[i][1 + i] = hi[i] - lo[i];
+  }
+  in[3][0] = 1;
+  const PositionSlice::Term* terms = slice.terms.data();
+  Affine pending[4];
+  uint8_t lanes[4];
+  int count = 0;
+  for (const auto& step : slice.steps) {
+    float* v = pending[count];
+    lanes[count++] = step.lane;
+    v[0] = v[1] = v[2] = v[3] = 0;
+    if (step.nonlinear) {
+      v[0] = Nonlinear(slice.code[step.op], step.lane, r, uniforms);
+    } else {
+      for (const auto* t = terms + step.first, *end = t + step.terms; t != end; ++t) {
+        float k = t->sign;
+        if (t->k == kOne) {
+        } else if (t->k >= kUniform) {
+          k *= uniforms[t->k - kUniform][t->k_lane];
+        } else {
+          k *= r[t->k][t->k_lane][0];
+        }
+        if (t->x >= kUniform) {
+          v[0] += t->x == kOne ? k : uniforms[t->x - kUniform][t->x_lane] * k;
+        } else {
+          const float* x = r[t->x][t->x_lane];
+          v[0] += x[0] * k, v[1] += x[1] * k, v[2] += x[2] * k, v[3] += x[3] * k;
+        }
+      }
+    }
+    if (step.last) {
+      for (int j = 0; j < count; ++j) {
+        float* d = r[step.dest][lanes[j]];
+        d[0] = pending[j][0], d[1] = pending[j][1], d[2] = pending[j][2], d[3] = pending[j][3];
+      }
+      count = 0;
+    }
+  }
+  Affine clip[4];
+  for (int s = 0; s < 4; ++s) {
+    const float* o = r[slice.out[s]][slice.out_lane[s]];
+    for (int c = 0; c < 4; ++c) {
+      // Rejects NaN and infinity.
+      if (!(o[c] - o[c] == 0)) return Coverage::Visible;
+      clip[s][c] = o[c];
+    }
   }
   uint32_t left = 0, right = 0, below = 0, above = 0, behind = 0;
   float minx = 1, maxx = -1, miny = 1, maxy = -1;
-  for (int c = 0; c < 8; ++c) {
-    Vec v;
+  for (int corner = 0; corner < 8; ++corner) {
+    float v[4];
     for (int s = 0; s < 4; ++s) {
-      v[s] = base[s];
-      for (int i = 0; i < 3; ++i) {
-        if (c & (1 << i)) v[s] += axis[i][s];
-      }
-      if (!std::isfinite(v[s])) return Coverage::Visible;
+      v[s] = clip[s][0];
+      if (corner & 1) v[s] += clip[s][1];
+      if (corner & 2) v[s] += clip[s][2];
+      if (corner & 4) v[s] += clip[s][3];
     }
     left += v[0] < -v[3];
     right += v[0] > v[3];
     below += v[1] < -v[3];
     above += v[1] > v[3];
     behind += v[3] <= 0;
-    if (v[3] > 1e-6f) {
+    if (small_px && v[3] > 1e-6f) {
       const float x = v[0] / v[3], y = v[1] / v[3];
-      minx = std::fmin(minx, x), maxx = std::fmax(maxx, x);
-      miny = std::fmin(miny, y), maxy = std::fmax(maxy, y);
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+      if (y < miny) miny = y;
+      if (y > maxy) maxy = y;
     }
   }
   if (left == 8 || right == 8 || below == 8 || above == 8 || behind == 8) {
     return Coverage::Outside;
   }
   if (!small_px || behind) return Coverage::Visible;
-  const float w = std::fmin(maxx, 1.f) - std::fmax(minx, -1.f);
-  const float h = std::fmin(maxy, 1.f) - std::fmax(miny, -1.f);
+  const float w = (maxx < 1.f ? maxx : 1.f) - (minx > -1.f ? minx : -1.f);
+  const float h = (maxy < 1.f ? maxy : 1.f) - (miny > -1.f ? miny : -1.f);
   const float area = w > 0 && h > 0 ? w * h * (400.f * 240.f / 4.f) : 0.f;
   return area < static_cast<float>(small_px) ? Coverage::Small : Coverage::Visible;
 }

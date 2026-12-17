@@ -17,7 +17,21 @@ struct PositionSlice {
     std::uint8_t op = 0, dest = 0, mask = 0, sources = 0;
     std::uint8_t src[3]{}, negate[3]{}, lane[3][4]{};
   };
+  // The code flattened per destination lane into sums of products, each an
+  // input-dependent value times a constant (a uniform, a constant temporary
+  // or 1). Nonlinear steps act on constants only and run code[op].
+  struct Term {
+    std::uint8_t x = 0, x_lane = 0, k = 0, k_lane = 0;
+    float sign = 1;
+  };
+  struct Step {
+    std::uint8_t dest = 0, lane = 0, terms = 0, op = 0;
+    std::uint16_t first = 0;
+    bool nonlinear = false, last = false;  // last: the op's results are stored
+  };
   std::vector<Op> code;
+  std::vector<Term> terms;
+  std::vector<Step> steps;
   std::vector<std::uint8_t> scratch;  // temporaries and outputs the code touches
   std::uint8_t input = 0;  // input register holding the position attribute
   std::uint8_t out[4]{};   // register file slot of clip x, y, z, w
