@@ -1148,11 +1148,12 @@ class Mixer {
       std::memcpy(shared, samples, sizeof(Quad));
       return;
     }
+    // Word stores: the region is 4-byte aligned, and byte stores that miss
+    // the cache each take a write buffer slot.
     for (int c = 0; c < 4; ++c) {
-      auto* plane = shared + c * kFrameSamples * 4;
+      auto* plane = reinterpret_cast<Word*>(shared) + c * kFrameSamples;
       for (uint32_t i = 0; i < n; ++i) {
-        __builtin_memcpy(plane + 8 * i, &samples[c][i], 4);
-        __builtin_memcpy(plane + 8 * i + 4, &samples[c][i], 4);
+        plane[2 * i] = plane[2 * i + 1] = static_cast<uint32_t>(samples[c][i]);
       }
     }
   }
