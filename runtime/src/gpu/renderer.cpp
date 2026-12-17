@@ -327,6 +327,8 @@ void RecordProgramInfo(const Program& p) {
   gLastInfo.info_log = nullptr;
 }
 
+uint32_t gCleanCheckDraw = 0;
+
 void CheckGl(const char* stage) {
   if (const GLenum err = glGetError()) {
     if (gAbortHandler) {
@@ -334,6 +336,7 @@ void CheckGl(const char* stage) {
     }
     Fatal(stage, err);
   }
+  gCleanCheckDraw = gTotalDraws;
 }
 
 uint64_t Fnv(const void* data, size_t size, uint64_t h = 1469598103934665603ull) {
@@ -1713,6 +1716,8 @@ void PrepareClientArrays() {
 
 void InvalidateGlState() { gGl.Invalidate(); }
 
+void NoteGlClean() { gCleanCheckDraw = gTotalDraws; }
+
 void BindCachedTexture(uint32_t unit, bool cube, GLuint texture) {
   gGl.BindTexture(unit, cube, texture);
 }
@@ -1744,6 +1749,8 @@ void EndFrame() {
     }
   }
   EndTextureFrame();
+  gPerfGauges.vbo_bytes = gVertexBytes;
+  gPerfGauges.ebo_bytes = gIndexBytes;
   ++gVertexFrame;
   if ((gVertexFrame & 7u) == 0 || gIndexBytes > (kIndexBudget * 3) / 4 ||
       gVertexBytes > (kVertexBudget * 3) / 4) {
@@ -1778,7 +1785,15 @@ int MaxVertexAttribs() { return gMaxAttribs; }
 
 void SetGlAbortHandler(GlAbortFn handler) { gAbortHandler = handler; }
 
-GlFailureInfo LastGlFailureInfo() { return gLastInfo; }
+GlFailureInfo LastGlFailureInfo() {
+  GlFailureInfo info = gLastInfo;
+  info.vertex_bytes = gVertexBytes;
+  info.vertex_buffers = static_cast<uint32_t>(gVertexBuffers.size());
+  info.index_bytes = gIndexBytes;
+  info.texture_bytes = gPerfGauges.tex_vram_bytes;
+  info.clean_check_draw = gCleanCheckDraw;
+  return info;
+}
 
 void InitRenderer() {
   gGl.Invalidate();

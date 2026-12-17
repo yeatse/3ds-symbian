@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <e32debug.h>
 #include <e32keys.h>
@@ -75,6 +77,46 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
   file.Close();
 }
 
+// Graphics memory from EGL_NOK_resource_profiling2, in bytes; -1 if absent.
+struct GpuMemory {
+  long long total = -1, used = -1, mine_private = -1, mine_shared = -1;
+};
+
+GpuMemory QueryGpuMemory() {
+  GpuMemory m;
+  const auto query = reinterpret_cast<PFNEGLQUERYPROFILINGDATANOKPROC>(
+      eglGetProcAddress("eglQueryProfilingDataNOK"));
+  const EGLDisplay display = eglGetCurrentDisplay();
+  if (!query || display == EGL_NO_DISPLAY) return m;
+  EGLint data[128];
+  EGLint count = 0;
+  if (!query(display, EGL_PROF_QUERY_GLOBAL_BIT_NOK | EGL_PROF_QUERY_MEMORY_USAGE_BIT_NOK,
+             data, 128, &count)) {
+    return m;
+  }
+  // Attribute/value pairs; per-process entries follow their process id
+  // (two words), and only this process's are kept.
+  const TUint64 self = RProcess().Id().Id();
+  bool mine = false;
+  for (EGLint i = 0; i + 1 < count && i + 1 < 128;) {
+    const EGLint key = data[i];
+    if (key == EGL_PROF_PROCESS_ID_NOK && i + 2 < count) {
+      const TUint64 id = static_cast<TUint32>(data[i + 1]) |
+                         (static_cast<TUint64>(static_cast<TUint32>(data[i + 2])) << 32);
+      mine = id == self;
+      i += 3;
+      continue;
+    }
+    const long long value = data[i + 1];
+    if (key == EGL_PROF_TOTAL_MEMORY_NOK) m.total = value;
+    if (key == EGL_PROF_USED_MEMORY_NOK) m.used = value;
+    if (mine && key == EGL_PROF_PROCESS_USED_PRIVATE_MEMORY_NOK) m.mine_private = value;
+    if (mine && key == EGL_PROF_PROCESS_USED_SHARED_MEMORY_NOK) m.mine_shared = value;
+    i += 2;
+  }
+  return m;
+}
+
 [[noreturn]] void AbortOnGlError(const char* stage, uint32_t error) {
   gAborting.store(true, std::memory_order_relaxed);
   const GlFailureInfo info = LastGlFailureInfo();
@@ -86,6 +128,7 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
   const TInt heap_avail = heap.Available(heap_largest);
   const TInt heap_size = heap.Size();
   const TInt heap_max = heap.MaxLength();
+  const GpuMemory gpu_mem = QueryGpuMemory();
 
   RDebug::Printf(
       "OOT3D FATAL gl %s err=%u (0x%04x) frame=%u draws=%u progs=%u cur=%u "
@@ -109,7 +152,10 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
       "vs_bytes=%u fs_bytes=%u vs_dyn_reads=%u uniforms c=%u cb=%u cn=%u\n"
       "draw indexed=%d expanded_gs=%d topo=%u count=%u max_index=%u\n"
       "target=%ux%u color_fmt=%u depth_fmt=%u\n"
-      "heap size=%d max=%d avail=%d largest=%d\n",
+      "heap size=%d max=%d avail=%d largest=%d\n"
+      "gpu_mem total=%lld used=%lld mine_private=%lld mine_shared=%lld\n"
+      "caches vbo=%u (%u buffers) ebo=%u tex=%u\n"
+      "last clean check at draw %u\n",
       stage ? stage : "", static_cast<unsigned>(error),
       static_cast<unsigned>(error), static_cast<long long>(uptime_us),
       static_cast<unsigned>(gFrames), static_cast<unsigned>(info.draws),
@@ -133,7 +179,13 @@ void WriteTextFile(RFs& fs, const TDesC& path, const char* data, size_t len) {
       static_cast<unsigned>(info.target_color_fmt),
       static_cast<unsigned>(info.target_depth_fmt),
       static_cast<int>(heap_size), static_cast<int>(heap_max),
-      static_cast<int>(heap_avail), static_cast<int>(heap_largest));
+      static_cast<int>(heap_avail), static_cast<int>(heap_largest),
+      gpu_mem.total, gpu_mem.used, gpu_mem.mine_private, gpu_mem.mine_shared,
+      static_cast<unsigned>(info.vertex_bytes),
+      static_cast<unsigned>(info.vertex_buffers),
+      static_cast<unsigned>(info.index_bytes),
+      static_cast<unsigned>(info.texture_bytes),
+      static_cast<unsigned>(info.clean_check_draw));
   if (n < 0) {
     n = 0;
   }
@@ -193,6 +245,7 @@ void CheckFrame(const char* stage) {
   if (const GLenum error = glGetError()) {
     AbortOnGlError(stage, error);
   }
+  NoteGlClean();
 }
 
 void RunCommand(const uint32_t* command) {
@@ -693,6 +746,13 @@ TInt GpuThread(TAny*) {
         CheckFrame("present draw");
       }
       EndFrame();
+      if (PerfEnabled() && (gFrames & 31u) == 0) {
+        const GpuMemory mem = QueryGpuMemory();
+        gPerfGauges.gpu_used_kb = mem.used < 0 ? 0 : static_cast<uint32_t>(mem.used >> 10);
+        const long long mine = (mem.mine_private > 0 ? mem.mine_private : 0) +
+                               (mem.mine_shared > 0 ? mem.mine_shared : 0);
+        gPerfGauges.gpu_mine_kb = static_cast<uint32_t>(mine >> 10);
+      }
       if (PerfEnabled()) {
         PerfOnFrameEnd(hud_line1, sizeof(hud_line1), hud_line2,
                        sizeof(hud_line2));

@@ -47,6 +47,9 @@ void EndTextureFrame();
 using GlAbortFn = void (*)(const char* stage, std::uint32_t error);
 void SetGlAbortHandler(GlAbortFn handler);
 
+// Records a glGetError that came back clean outside the renderer.
+void NoteGlClean();
+
 struct GlFailureInfo {
   std::uint32_t draws = 0;
   std::uint32_t programs = 0;
@@ -73,6 +76,11 @@ struct GlFailureInfo {
   std::uint32_t target_h = 0;
   std::uint32_t target_color_fmt = 0;
   std::uint32_t target_depth_fmt = 0;
+  std::uint32_t vertex_bytes = 0;  // cached buffer objects and textures
+  std::uint32_t vertex_buffers = 0;
+  std::uint32_t index_bytes = 0;
+  std::uint32_t texture_bytes = 0;
+  std::uint32_t clean_check_draw = 0;  // draw count at the last clean glGetError
   const char* vs_source = nullptr;
   const char* fs_source = nullptr;
   const char* info_log = nullptr;
