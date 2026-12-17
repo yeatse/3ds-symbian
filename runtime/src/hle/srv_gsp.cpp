@@ -5,6 +5,7 @@
 #include <e32debug.h>
 
 #include "gpu/gpu.h"
+#include "gpu/perf_stats.h"
 #include "hle/ipc.h"
 #include "host_thread.h"
 #include "runtime.h"
@@ -24,7 +25,6 @@ constexpr uint32_t kCommandSlots = 0xF;
 constexpr TInt kVBlankUs = 16667;
 // A frame that just misses its VBlank would otherwise wait a whole extra one.
 constexpr TInt kLateVBlankUs = 3000;
-constexpr TInt kLatePollUs = 500;
 
 enum Interrupt : uint8_t {
   kPsc0 = 0,
@@ -309,8 +309,56 @@ class Gsp : public Service {
     return command_lists_ - lists_at_latch_ >= 2;
   }
 
+ public:
+  // Called on every guest SVC with the lock held. The guest writes the swap
+  // flag to shared memory without a call, but its next SVC follows within
+  // microseconds.
+  void CheckHeldFrame() {
+    if (FramebufferUpdate(block_->host, 0, 0)[1]) {
+      gGspHolding = false;
+      TRequestStatus* status = &frame_done_;
+      vblank_thread_.RequestComplete(status, KErrNone);
+    }
+  }
+
+ private:
+  // Holds the VBlank until the frame is in or kLateVBlankUs pass, on the
+  // VBlank thread. Called and returns with the lock held. Returns the delay
+  // when the frame came in, else -1.
+  TInt HoldForFrame(RTimer& timer) {
+    TTime start;
+    start.UniversalTime();
+    TRequestStatus timeout;
+    frame_done_ = KRequestPending;
+    gGspHolding = true;
+    timer.HighRes(timeout, kLateVBlankUs);
+    Unlock();
+    User::WaitForRequest(timeout, frame_done_);
+    Lock();
+    // With the flag clear frame_done_ cannot complete any more. Cancel
+    // completes the timer, so each completion signalled the thread once and
+    // the wait above took one signal: take the other.
+    gGspHolding = false;
+    if (timeout == KRequestPending) {
+      timer.Cancel();
+    }
+    if (frame_done_ != KRequestPending) {
+      User::WaitForAnyRequest();
+    }
+    TTime now;
+    now.UniversalTime();
+    return FrameAlmostDone() ? -1 : static_cast<TInt>(now.MicroSecondsFrom(start).Int64());
+  }
+
   static TInt VBlankThread(TAny* self) {
     auto* gsp = static_cast<Gsp*>(self);
+    if (gsp->vblank_thread_.Open(RThread().Id(), EOwnerProcess) != KErrNone) {
+      Fatal("GSP VBlank thread handle", 0);
+    }
+    RTimer timer;
+    if (timer.CreateLocal() != KErrNone) {
+      Fatal("GSP VBlank timer", 0);
+    }
     TTime next;
     next.UniversalTime();
     const TTimeIntervalMicroSeconds interval(kVBlankUs);
@@ -325,25 +373,15 @@ class Gsp : public Service {
         next = now;
       }
       Lock();
+      TInt delay = -1;
       if (gsp->FrameAlmostDone()) {
-        TTime start;
-        start.UniversalTime();
-        TInt delay = 0;
-        bool caught;
-        do {
-          Unlock();
-          const TInt left = kLateVBlankUs - delay;
-          User::AfterHighRes(left < kLatePollUs ? left : kLatePollUs);
-          Lock();
-          now.UniversalTime();
-          delay = static_cast<TInt>(now.MicroSecondsFrom(start).Int64());
-          caught = !gsp->FrameAlmostDone();
-        } while (!caught && delay < kLateVBlankUs);
+        delay = gsp->HoldForFrame(timer);
         // Later VBlanks keep their spacing from this one.
-        if (caught) next = now;
+        if (delay >= 0) next.UniversalTime();
       }
       gsp->VBlank();
       Unlock();
+      if (delay >= 0) gpu::PerfRecordLateVBlank(static_cast<uint32_t>(delay));
     }
   }
 
@@ -361,6 +399,8 @@ class Gsp : public Service {
   uint32_t last_swaps_ = 0;
   bool dumped_ = false;
   uint32_t command_lists_ = 0;
+  RThread vblank_thread_;
+  TRequestStatus frame_done_;
   uint32_t latched_ = 0;         // vblanks_ when the top screen last changed
   uint32_t lists_at_latch_ = 0;  // command_lists_ at that point
 };
@@ -374,5 +414,9 @@ void CompleteOnGpu(uint8_t interrupt) {
 }  // namespace
 
 Service* NewGspService() { return new Gsp; }
+
+bool gGspHolding = false;
+
+void CheckHeldFrame() { gGsp->CheckHeldFrame(); }
 
 }  // namespace oot3d

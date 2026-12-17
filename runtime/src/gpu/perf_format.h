@@ -39,7 +39,7 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
 // Counted by other threads.
 #define OOT3D_PERF_SHARED(X)                                                 \
   X(svcs) X(tick_svcs) X(ipc_svcs) X(wait_svcs) X(fs_reads) X(fs_hits)       \
-  X(fs_bytes) X(fs_io_us) X(dsp_mixes) X(dsp_mix_us)
+  X(fs_bytes) X(fs_io_us) X(dsp_mixes) X(dsp_mix_us) X(vb_late) X(vb_late_us)
 
 // Current values rather than sums.
 #define OOT3D_PERF_GAUGES(X)                                                 \
