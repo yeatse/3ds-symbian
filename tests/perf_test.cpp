@@ -96,14 +96,14 @@ void TestCsv() {
 
   const std::string header = oot3d::gpu::PerfCsvHeader();
   assert(header.starts_with("uptime_ms,sec_ms,frames,fps,draw_timing,"));
-  assert(header.find(",uniform_cpu_us,culled_outside,culled_small,cull_untested,cull_cpu_us,svcs,") != std::string::npos);
+  assert(header.find(",uniform_cpu_us,culled_outside,culled_small,cull_untested,cull_timer_us,cull_array_us,cull_bounds_us,cull_eval_us,cull_rescans,cull_rescan_verts,cull_terms,cull_nonlinear,svcs,") != std::string::npos);
   assert(header.ends_with(",unfocused,cull_px\n"));
-  char row[1024];
+  char row[1280];
   const int n = oot3d::gpu::FormatPerfCsvRow(s, row, sizeof(row));
   assert(n > 0 && row[n - 1] == '\n' && !row[n]);
   const std::string text = row;
   assert(text.starts_with("0,1000,25,25.0,1,-1,-1,-1,-1,-1,1,0,"));
-  assert(text.find(",2,0,0,0,0,0,0,0,3,") != std::string::npos && text.ends_with(",4,0\n"));
+  assert(text.find(",2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,") != std::string::npos && text.ends_with(",4,0\n"));
   assert(CountCommas(header.c_str()) == CountCommas(row));
   assert(!oot3d::gpu::FormatPerfCsvRow(s, row, 64));
   // Every column at its widest still fits the runtime's buffer.

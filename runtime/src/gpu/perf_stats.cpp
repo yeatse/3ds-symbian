@@ -111,7 +111,7 @@ void WriteRow(PerfWindow& w) {
   if (!gFileOpen) return;
   w.probe_cpu_us = ProbeCpuUs();
   const uint64_t start = PerfNowUs();
-  char row[1024];
+  char row[1280];
   const int len = FormatPerfCsvRow(w, row, sizeof(row));
   if (!len) RDebug::Printf("OOT3D perf row too long");
   // Flushed on close: the write itself belongs to the next window.

@@ -1471,6 +1471,10 @@ __attribute__((noinline)) bool AttributeBounds(const Attribute& a, uint32_t vert
     for (int i = 0; i < 3; ++i) lo[i] = b.lo[i], hi[i] = b.hi[i];
     return true;
   }
+  if (PerfEnabled()) {
+    ++PerfAccum().cull_rescans;
+    PerfAccum().cull_rescan_verts += vertices;
+  }
   float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};
   for (uint32_t v = 0; v < vertices; ++v) {
     const uint8_t* ptr = a.data + v * a.stride;
@@ -1811,7 +1815,10 @@ void Draw(const PicaState& state, bool indexed) {
   Program& p = const_cast<Program&>(GetProgram(state));
   RecordProgramInfo(p);
   if (count && !expanded) {
-    const int64_t c_cull0 = detailed ? ThreadCpuUs() : -1;
+    // Diagnostic split of the test's CPU time; c_cal measures one clock read.
+    const int64_t c_cal = detailed ? ThreadCpuUs() : -1;
+    const int64_t c0 = detailed ? ThreadCpuUs() : -1;
+    int64_t c1 = -1, c2 = -1;
     auto& acc = PerfAccum();
     Coverage coverage = Coverage::Visible;
     bool tested = false;
@@ -1820,20 +1827,35 @@ void Draw(const PicaState& state, bool indexed) {
       const uint32_t end = indexed ? max + 1 : first + count;
       Attribute a;
       float lo[3], hi[3];
-      if (InputArray(state, p.position.input, end, &a) && a.data &&
-          (a.data += a.stride * first, AttributeBounds(a, end - first, lo, hi))) {
+      const bool found = InputArray(state, p.position.input, end, &a) && a.data;
+      if (detailed) c1 = ThreadCpuUs();
+      if (found && (a.data += a.stride * first, AttributeBounds(a, end - first, lo, hi))) {
+        if (detailed) c2 = ThreadCpuUs();
         tested = true;
         coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
                                static_cast<uint32_t>(gCullPx));
+        if (perf) {
+          acc.cull_terms += p.position.terms.size();
+          for (const auto& step : p.position.steps) acc.cull_nonlinear += step.nonlinear;
+        }
       }
     }
     if (perf) {
       acc.cull_untested += !tested;
       acc.culled_outside += coverage == Coverage::Outside;
       acc.culled_small += coverage == Coverage::Small;
-      if (c_cull0 >= 0) {
-        const int64_t c_cull1 = ThreadCpuUs();
-        if (c_cull1 >= c_cull0) acc.cull_cpu_us += c_cull1 - c_cull0;
+      if (c0 >= 0) {
+        const int64_t c3 = ThreadCpuUs();
+        acc.cull_timer_us += c0 - c_cal;
+        if (c1 >= 0) acc.cull_array_us += c1 - c0;
+        if (c2 >= 0) {
+          acc.cull_bounds_us += c2 - c1;
+          acc.cull_eval_us += c3 - c2;
+        } else if (c1 >= 0) {
+          acc.cull_bounds_us += c3 - c1;
+        } else {
+          acc.cull_array_us += c3 - c0;
+        }
       }
     }
     if (coverage != Coverage::Visible) return;

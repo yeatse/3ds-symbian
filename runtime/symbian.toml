@@ -9,7 +9,7 @@ uid = 0xe56eba06
 name = "oot3d"
 vendor = "Local development"
 executable_name = "oot3d.exe"
-version = [0, 4, 84]
+version = [0, 4, 85]
 
 [application]
 caption = "oot3d"
