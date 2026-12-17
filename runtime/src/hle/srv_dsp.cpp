@@ -14,6 +14,7 @@
 #include "hle/ipc.h"
 #include "runtime.h"
 #include "stack_tls.h"
+#include "crash_report.h"
 #include "host_thread.h"
 
 namespace oot3d {
@@ -251,6 +252,7 @@ class Dsp : public Service {
   // Only one event may be pending while the dispatcher queues for the lock.
   static TInt InterruptThread(TAny* self) {
     auto* dsp = static_cast<Dsp*>(self);
+    WatchFaults();
     oot3d_set_runfast();
     for (;;) {
       dsp->interrupt_ready_.Wait();
@@ -272,6 +274,7 @@ class Dsp : public Service {
     int64_t frames = 0;
     unsigned paced = 0;
     uint64_t ticks = 0;
+    WatchFaults();
     oot3d_set_runfast();
     for (;;) {
       gDspPhase.store(1, std::memory_order_relaxed);

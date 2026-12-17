@@ -28,7 +28,7 @@
 ## 帧率显示与日志
 
 在 `E:\Private\E56EBA06\config.ini`（或 `E:\oot3d\config.ini`）写入 `show_fps=1` 显示帧率，`perf_log=1` 记录 `E:\oot3d\perf.csv`。
-全部选项见[开发主线](docs/development.md#配置项)。取日志前从任务管理器关闭游戏。异常退出时另取 `E:\oot3d\fatal.txt` 和 `fail_gl.*`。
+全部选项见[开发主线](docs/development.md#配置项)。取日志前从任务管理器关闭游戏。异常退出时另取 `E:\oot3d\fatal.txt` 和 `fail_gl.*`：程序自己检查出的错误和 CPU 故障（0.4.88 起）都写在 `fatal.txt` 里，后者在 Mac 上用 `tools/resolve_crash.py fatal.txt --elf oot3d.elf` 解析，ELF 要用同一版本的归档。
 
 ## 在 Mac 重新打包
 

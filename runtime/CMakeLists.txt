@@ -8,6 +8,7 @@ symbian_add_executable(oot3d
   src/input.cpp
   src/controls.cpp
   src/cpu_profile.cpp
+  src/crash_report.cpp
   src/loader.cpp
   src/stack_tls.cpp
   src/trampolines.S

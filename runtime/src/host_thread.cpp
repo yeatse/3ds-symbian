@@ -2,6 +2,7 @@
 
 #include <e32base.h>
 
+#include "crash_report.h"
 #include "runtime.h"
 
 namespace oot3d {
@@ -14,6 +15,7 @@ struct Start {
 };
 
 TInt Entry(TAny* p) {
+  WatchFaults();
   oot3d_set_runfast();
   const Start start = *static_cast<Start*>(p);
   delete static_cast<Start*>(p);

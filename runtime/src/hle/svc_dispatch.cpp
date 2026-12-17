@@ -15,6 +15,7 @@
 #include "hle/kernel.h"
 #include "hle/memory.h"
 #include "hle/wait_refs.h"
+#include "crash_report.h"
 #include "patch_format.h"
 #include "runtime.h"
 #include "stack_tls.h"
@@ -90,6 +91,7 @@ void ExitCurrentThread() {
 
 TInt GuestThreadMain(TAny* arg) {
   KThread* thread = static_cast<KThread*>(arg);
+  WatchFaults();
   User::SetCritical(User::EProcessCritical);
   oot3d_call_on_stack(thread->entry, thread->slot.top, thread->arg);
   ExitCurrentThread();
@@ -475,25 +477,10 @@ void Fatal(const char* what, uint32_t detail) {
   if (gCurrentFrame) {
     Dump(*gCurrentFrame);
   }
-  RFs fs;
-  if (fs.Connect() == KErrNone) {
-    RFile file;
-    _LIT(KFatalPath, "E:\\oot3d\\fatal.txt");
-    if (file.Replace(fs, KFatalPath, EFileWrite) == KErrNone) {
-      char buf[160];
-      const int n = std::snprintf(buf, sizeof(buf),
-                                  "OOT3D FATAL %s detail=0x%08x\n",
-                                  what ? what : "", detail);
-      if (n > 0) {
-        const int len = n < static_cast<int>(sizeof(buf))
-                            ? n
-                            : static_cast<int>(sizeof(buf)) - 1;
-        file.Write(TPtrC8(reinterpret_cast<const TUint8*>(buf), len));
-      }
-      file.Close();
-    }
-    fs.Close();
-  }
+  char buf[160];
+  const int n = std::snprintf(buf, sizeof(buf), "OOT3D FATAL %s detail=0x%08x\n",
+                              what ? what : "", detail);
+  if (n > 0) WriteFatalFile(buf, n < static_cast<int>(sizeof(buf)) ? n : sizeof(buf) - 1);
   _LIT(KCategory, "OOT3D");
   RProcess().Panic(KCategory, 1);
   for (;;) {

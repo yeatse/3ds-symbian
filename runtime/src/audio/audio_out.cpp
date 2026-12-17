@@ -16,6 +16,7 @@
 #include "audio/output_ring.h"
 #include "audio/volume.h"
 #include "runtime.h"
+#include "crash_report.h"
 #include "host_thread.h"
 
 namespace oot3d::audio {
@@ -37,6 +38,7 @@ class Player final : public MDevSoundObserver {
  public:
   static TInt Run(TAny* self) {
     auto* player = static_cast<Player*>(self);
+    WatchFaults();
     oot3d_set_runfast();
     CTrapCleanup* cleanup = CTrapCleanup::New();
     if (!cleanup) {

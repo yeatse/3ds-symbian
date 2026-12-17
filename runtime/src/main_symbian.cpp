@@ -12,6 +12,7 @@
 #include "hle/memory.h"
 #include "hle/svc_dispatch.h"
 #include "cpu_profile.h"
+#include "crash_report.h"
 #include "loader.h"
 #include "runtime.h"
 #include "stack_tls.h"
@@ -24,6 +25,7 @@ constexpr TInt kSlotCount = 16;
 
 int main() {
   using namespace oot3d;
+  WatchFaults();
   RDebug::Printf("OOT3D runtime start");
   LoaderConfig config;
   TInt err = ReadConfig(&config);

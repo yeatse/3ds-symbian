@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "crash_report.h"
 #include "gpu/perf_stats.h"
 #include "runtime.h"
 
@@ -254,6 +255,7 @@ class Sampler {
 };
 
 TInt SamplerMain(TAny*) {
+  WatchFaults();
   CTrapCleanup* cleanup = CTrapCleanup::New();
   auto* sampler = new Sampler;
   const TInt err = sampler ? sampler->Run() : KErrNoMemory;

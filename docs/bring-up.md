@@ -39,6 +39,9 @@ capstone 5.0.7 把 `bx lr` 当成不读 LR、把 `svc` 当成写 LR，解码器�
   （D33–D35）。因果没有硬件证据，但不要改回广播。
 - `WaitSynchronizationN` 等待期间会放锁，必须持有对象引用（D30）。
 - 内核初始化必须先于 `gpu::Start`，否则 GPU 线程会用到未建好的采样锁（D58）。
+- 所有线程都是进程关键线程，任何一个出错整个进程就退出。每个线程入口先调 `WatchFaults()`，CPU 故障（访问违例、
+  非法指令、整数除零）交给它把报告写进 `fatal.txt` 再结束进程；缺页、非对齐和 VFP 支持代码在内核里处理，不会进来。
+  报告列出栈上开头 128 字节的原始字（内核保存的故障现场在附近，PC 可能落在 DLL 里）和栈上的 exe/客体代码地址。
 - 优先级：GPU 线程和游戏主线程同为 `EPriorityNormal`，`dsp-frame` 为 `EPriorityMuchMore`。调高或调低 GPU 线程都更慢，见 performance.md。
 
 ## 内存
@@ -110,4 +113,5 @@ capstone 5.0.7 把 `bx lr` 当成不读 LR、把 `svc` 当成写 LR，解码器�
 
 - 只有 dyncom 的陷阱 PC 精确，日常用 dynarmic。dyncom 的 STREXD 丢高 32 位，上游 #1101 已修。
 - 补丁 0004 修内核的条件变量和互斥量交接，0005 让 GLES 接受 `GL_MIRRORED_REPEAT`（否则月亮和娜薇的光晕是方框）。
+- CPU 故障不进程序自己的异常处理，直接杀线程；只有 `User::RaiseException` 会，所以崩溃报告在桌面只能用它测流程。
 - 模拟器里窗口不会自动转横屏。模拟器的深度附件是 24 位加模板，真机只有 16 位深度。
