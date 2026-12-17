@@ -529,7 +529,6 @@ extern "C" void oot3d_svc_dispatch(std::uint32_t number,
   }
   oot3d::Lock();
   oot3d::gCurrentFrame = frame;
-  if (oot3d::gGspHolding) oot3d::CheckHeldFrame();
   oot3d::Dispatch(number, *frame);
   oot3d::Unlock();
 }

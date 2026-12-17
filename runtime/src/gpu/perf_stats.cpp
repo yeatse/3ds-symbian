@@ -166,11 +166,6 @@ void PerfRecordDspMix(uint32_t us) {
   Count(gShared.dsp_mix_us, us);
 }
 
-void PerfRecordLateVBlank(uint32_t us) {
-  Count(gShared.vb_late);
-  Count(gShared.vb_late_us, us);
-}
-
 void PerfSetDspCpuUs(int64_t cpu_us) {
   gDspCpuUs.store(cpu_us, std::memory_order_relaxed);
 }

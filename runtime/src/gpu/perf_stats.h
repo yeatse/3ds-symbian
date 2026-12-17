@@ -38,8 +38,6 @@ std::int64_t PerfStartUs();
 void PerfRecordSvc(std::uint32_t number);
 void PerfRecordFsRead(std::uint32_t bytes, bool hit, std::uint32_t io_us);
 void PerfRecordDspMix(std::uint32_t us);
-// TEMPORARY: a VBlank held back us for a frame that came in.
-void PerfRecordLateVBlank(std::uint32_t us);
 void PerfSetDspCpuUs(std::int64_t cpu_us);
 
 // GPU thread. PerfOnFrameEnd fills the lines when the HUD has new text.

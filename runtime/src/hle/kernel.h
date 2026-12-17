@@ -30,10 +30,6 @@ class KObject;
 void WakeReady(const KObject* changed);
 void WakeArbiter(KThread* thread);
 
-// Set, under the lock, while the GSP holds a VBlank back for a frame.
-extern bool gGspHolding;
-void CheckHeldFrame();
-
 class KObject {
  public:
   explicit KObject(KType type) : type_(type) {}
