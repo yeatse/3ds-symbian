@@ -1811,7 +1811,7 @@ void Draw(const PicaState& state, bool indexed) {
   Program& p = const_cast<Program&>(GetProgram(state));
   RecordProgramInfo(p);
   if (count && !expanded) {
-    const uint64_t t_cull0 = detailed ? PerfNowUs() : 0;
+    const int64_t c_cull0 = detailed ? ThreadCpuUs() : -1;
     auto& acc = PerfAccum();
     Coverage coverage = Coverage::Visible;
     bool tested = false;
@@ -1831,7 +1831,10 @@ void Draw(const PicaState& state, bool indexed) {
       acc.cull_untested += !tested;
       acc.culled_outside += coverage == Coverage::Outside;
       acc.culled_small += coverage == Coverage::Small;
-      if (detailed) acc.cull_us += PerfNowUs() - t_cull0;
+      if (c_cull0 >= 0) {
+        const int64_t c_cull1 = ThreadCpuUs();
+        if (c_cull1 >= c_cull0) acc.cull_cpu_us += c_cull1 - c_cull0;
+      }
     }
     if (coverage != Coverage::Visible) return;
   }
