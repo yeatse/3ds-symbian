@@ -1392,7 +1392,14 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes) {
     use = VertexSnapshot::Use::Reuse;
   } else {
     use = entry.snapshot.Observe(data, bytes, gVertexFrame, entry.id != 0);
-    entry.validation.Record(version, gVertexFrame,
+    // A change no flush announced: mark it so position bounds, which skip
+    // the periodic re-read for visible draws, see it too.
+    uint32_t seen = version;
+    if (entry.snapshot.changed && version == entry.validation.version) {
+      gDirtyPages.Mark(address, bytes);
+      seen = gDirtyPages.Version(address, bytes);
+    }
+    entry.validation.Record(seen, gVertexFrame,
                             use != VertexSnapshot::Use::Client, bytes);
     if (PerfEnabled()) PerfAccum().vbo_check_bytes += bytes;
   }
@@ -1455,20 +1462,44 @@ Bounds& FindBounds(uint64_t key) {
 
 int gCullPx = 0;
 
+// Min and max of each component over the vertices, loaded by `load`.
+template <typename Load>
+void ScanBounds(const uint8_t* data, uint32_t stride, uint32_t vertices, uint32_t size,
+                Load load, float mn[3], float mx[3]) {
+  for (uint32_t i = 0; i < size; ++i) mn[i] = mx[i] = load(data, i);
+  // ARM11 has no hardware prefetcher: ask for the lines a few vertices ahead.
+  const uint32_t ahead = stride * 8;
+  for (uint32_t v = 1; v < vertices; ++v) {
+    data += stride;
+    __builtin_prefetch(data + ahead, 0, 0);
+    for (uint32_t i = 0; i < size; ++i) {
+      const float x = load(data, i);
+      mn[i] = x < mn[i] ? x : mn[i];
+      mx[i] = x > mx[i] ? x : mx[i];
+    }
+  }
+}
+
 // Returns false when the attribute has no array or carries its own w.
+// A box reused without re-reading guest memory is current unless a write was
+// never flushed; *verified says whether that was ruled out as well, which a
+// skipped draw needs (a visible one is checked by the vertex cache).
 __attribute__((noinline)) bool AttributeBounds(const Attribute& a, uint32_t vertices,
-                                               float lo[3], float hi[3]) {
+                                               bool reread, float lo[3], float hi[3],
+                                               bool* verified) {
   if (!a.data || !a.stride || a.size > 3 || !vertices || vertices > 0xFFFF) return false;
   const auto addr = reinterpret_cast<uintptr_t>(a.data);
   const uint32_t bytes = (vertices - 1) * a.stride + a.size * AttribBytes(a.type);
   const uint32_t layout = a.type | a.size << 2 | a.stride << 4;
   Bounds& b = FindBounds(uint64_t{addr} << 32 | vertices);
   const uint32_t version = gDirtyPages.Version(addr, bytes);
+  const bool consecutive = b.validation.Touch(gDrawFrame);
   if (b.layout != layout) {
     b = {};
     b.layout = layout;
-  } else if (b.validation.Clean(version, gVertexFrame, gDrawFrame)) {
+  } else if (!reread && b.validation.Unchanged(version)) {
     for (int i = 0; i < 3; ++i) lo[i] = b.lo[i], hi[i] = b.hi[i];
+    *verified = consecutive && !b.validation.Due(gVertexFrame);
     return true;
   }
   if (PerfEnabled()) {
@@ -1476,25 +1507,32 @@ __attribute__((noinline)) bool AttributeBounds(const Attribute& a, uint32_t vert
     PerfAccum().cull_rescan_verts += vertices;
   }
   float mn[3] = {0, 0, 0}, mx[3] = {0, 0, 0};
-  for (uint32_t v = 0; v < vertices; ++v) {
-    const uint8_t* ptr = a.data + v * a.stride;
-    for (uint32_t i = 0; i < a.size; ++i) {
-      float x;
-      if (a.type == 0) {
-        x = static_cast<int8_t>(ptr[i]);
-      } else if (a.type == 1) {
-        x = ptr[i];
-      } else if (a.type == 2) {
-        const uint8_t* q = ptr + 2 * i;
-        x = static_cast<int16_t>(q[0] | q[1] << 8);
-      } else {
-        const uint8_t* q = ptr + 4 * i;
-        x = std::bit_cast<float>(uint32_t{q[0]} | uint32_t{q[1]} << 8 | uint32_t{q[2]} << 16 |
-                                 uint32_t{q[3]} << 24);
-      }
-      if (!v || x < mn[i]) mn[i] = x;
-      if (!v || x > mx[i]) mx[i] = x;
-    }
+  const uint32_t stride = a.stride, size = a.size;
+  if (a.type == 3 && !((addr | stride) & 3)) {
+    ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
+      uint32_t w;
+      __builtin_memcpy(&w, __builtin_assume_aligned(q + 4 * i, 4), 4);
+      return std::bit_cast<float>(w);
+    }, mn, mx);
+  } else if (a.type == 3) {
+    ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
+      q += 4 * i;
+      return std::bit_cast<float>(uint32_t{q[0]} | uint32_t{q[1]} << 8 |
+                                  uint32_t{q[2]} << 16 | uint32_t{q[3]} << 24);
+    }, mn, mx);
+  } else if (a.type == 2) {
+    ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
+      q += 2 * i;
+      return static_cast<float>(static_cast<int16_t>(q[0] | q[1] << 8));
+    }, mn, mx);
+  } else if (a.type == 1) {
+    ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
+      return static_cast<float>(q[i]);
+    }, mn, mx);
+  } else {
+    ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
+      return static_cast<float>(static_cast<int8_t>(q[i]));
+    }, mn, mx);
   }
   bool same = true;
   for (int i = 0; i < 3; ++i) {
@@ -1504,6 +1542,7 @@ __attribute__((noinline)) bool AttributeBounds(const Attribute& a, uint32_t vert
     b.hi[i] = hi[i] = mx[i];
   }
   b.validation.Record(version, gVertexFrame, same, bytes);
+  *verified = true;
   return true;
 }
 
@@ -1829,11 +1868,19 @@ void Draw(const PicaState& state, bool indexed) {
       float lo[3], hi[3];
       const bool found = InputArray(state, p.position.input, end, &a) && a.data;
       if (detailed) c1 = ThreadCpuUs();
-      if (found && (a.data += a.stride * first, AttributeBounds(a, end - first, lo, hi))) {
+      bool verified = false;
+      if (found && (a.data += a.stride * first,
+                    AttributeBounds(a, end - first, false, lo, hi, &verified))) {
         if (detailed) c2 = ThreadCpuUs();
         tested = true;
         coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
                                static_cast<uint32_t>(gCullPx));
+        // Skipping on a box nothing re-read lately could hide an unflushed write.
+        if (coverage != Coverage::Visible && !verified &&
+            AttributeBounds(a, end - first, true, lo, hi, &verified)) {
+          coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
+                                 static_cast<uint32_t>(gCullPx));
+        }
         if (perf) {
           acc.cull_terms += p.position.terms.size();
           for (const auto& step : p.position.steps) acc.cull_nonlinear += step.nonlinear;

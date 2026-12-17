@@ -48,6 +48,7 @@ inline constexpr std::uint32_t kCompareWarm = 160;
 struct VertexSnapshot {
   std::vector<std::uint8_t> bytes;
   std::uint32_t frame = 0;
+  bool changed = false;  // the last Observe found different bytes of the same size
 
   enum class Use { Client, Upload, Reuse };
 
@@ -136,10 +137,12 @@ struct VertexSnapshot {
                   std::uint32_t now, bool uploaded) {
     const bool next_frame = frame != now;
     frame = now;
+    changed = false;
     if (Matches(data, size)) {
       if (uploaded) return Use::Reuse;
       return next_frame ? Use::Upload : Use::Client;
     }
+    changed = bytes.size() == size;
     bytes.assign(data, data + size);
     return Use::Client;
   }

@@ -947,16 +947,16 @@ static void TestVertexSnapshot() {
   VertexSnapshot cache;
   using Use = VertexSnapshot::Use;
   uint8_t data[1024] = {};
-  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client);
-  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client && !cache.changed);
+  assert(cache.Observe(data, sizeof(data), 1, false) == Use::Client && !cache.changed);
   assert(cache.Observe(data, sizeof(data), 2, false) == Use::Upload);
-  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Reuse);
+  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Reuse && !cache.changed);
   data[477] = 5;
-  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Client);
+  assert(cache.Observe(data, sizeof(data), 2, true) == Use::Client && cache.changed);
   assert(cache.Observe(data, sizeof(data), 3, false) == Use::Upload);
   data[1023] = 1;
   assert(cache.Observe(data, sizeof(data), 4, true) == Use::Client);
-  assert(cache.Observe(data, 511, 5, false) == Use::Client);
+  assert(cache.Observe(data, 511, 5, false) == Use::Client && !cache.changed);
   for (int i = 0; i < 511; ++i) {
     data[i] ^= 1;
     assert(!cache.Matches(data, 511));

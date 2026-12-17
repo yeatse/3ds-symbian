@@ -75,10 +75,25 @@ struct Validation {
   // are unchanged, it was drawn last frame too, and its check is not due.
   bool Clean(std::uint32_t current, std::uint32_t frame,
              std::uint32_t draw_frame) {
+    const bool consecutive = Touch(draw_frame);
+    return Unchanged(current) && consecutive && !Due(frame);
+  }
+
+  // Notes a use; true when the entry was also used the frame before.
+  bool Touch(std::uint32_t draw_frame) {
     const bool consecutive = draw_frame - last <= 1;
     last = draw_frame;
-    if (!stable || current != version || !consecutive) return false;
-    return frame - checked < 1 + ((phase - checked - 1) & kMask);
+    return consecutive;
+  }
+
+  // No flush or DMA since the last read, which found the data stable.
+  bool Unchanged(std::uint32_t current) const {
+    return stable && current == version;
+  }
+
+  // The periodic re-read that catches unflushed guest writes.
+  bool Due(std::uint32_t frame) const {
+    return frame - checked >= 1 + ((phase - checked - 1) & kMask);
   }
 
   void Record(std::uint32_t current, std::uint32_t frame, bool same,
