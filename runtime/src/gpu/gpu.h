@@ -33,8 +33,9 @@ void WaitReady();
 
 void SetCompletion(CompleteFn complete);
 
-// config.ini cull_px and cull_ab; see CullPixels in renderer.cpp.
-void ConfigureCull(int pixels, int cycle);
+// config.ini cull_px: besides draws outside the viewport, also skip those
+// whose projected box covers fewer top-screen pixels. 0 keeps them.
+void ConfigureCull(int pixels);
 
 // Queues one 8-word GSP command. Called with the kernel lock held.
 void NotifyFlush(uint32_t addr, uint32_t size);

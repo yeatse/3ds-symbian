@@ -97,7 +97,7 @@ void TestCsv() {
   const std::string header = oot3d::gpu::PerfCsvHeader();
   assert(header.starts_with("uptime_ms,sec_ms,frames,fps,draw_timing,"));
   assert(header.find(",uniform_cpu_us,culled_outside,culled_small,cull_untested,cull_us,svcs,") != std::string::npos);
-  assert(header.ends_with(",unfocused,cull_mode\n"));
+  assert(header.ends_with(",unfocused,cull_px\n"));
   char row[1024];
   const int n = oot3d::gpu::FormatPerfCsvRow(s, row, sizeof(row));
   assert(n > 0 && row[n - 1] == '\n' && !row[n]);

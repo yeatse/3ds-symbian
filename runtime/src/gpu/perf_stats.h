@@ -29,7 +29,6 @@ inline PerfCounters& PerfAccum() { return gPerfAccum; }
 std::uint64_t PerfNowUs();
 
 // Index of the current perf.csv window.
-std::uint32_t PerfWindowIndex();
 
 // CPU time of the calling thread, -1 when unavailable.
 std::int64_t ThreadCpuUs();

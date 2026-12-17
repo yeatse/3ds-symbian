@@ -470,7 +470,6 @@ TInt ReadConfigFile(RFs& fs, const TDesC& path, LoaderConfig* config,
   ApplyConfigKey(text, "perf_log", &config->perf_log);
   ApplyConfigKey(text, "cpu_profile", &config->cpu_profile);
   ApplyConfigKey(text, "cull_px", &config->cull_px);
-  ApplyConfigKey(text, "cull_ab", &config->cull_ab);
   return KErrNone;
 }
 

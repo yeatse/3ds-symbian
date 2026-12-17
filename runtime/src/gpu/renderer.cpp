@@ -1424,7 +1424,6 @@ constexpr uint32_t kBoundsMaxEntries = 4096;
 std::unordered_map<uint64_t, Bounds> gBounds;
 
 int gCullPx = 0;
-bool gCullCycle = false;
 
 // Returns false when the attribute has no array or carries its own w.
 bool AttributeBounds(const Attribute& a, uint32_t vertices, float lo[3], float hi[3]) {
@@ -1474,14 +1473,6 @@ bool AttributeBounds(const Attribute& a, uint32_t vertices, float lo[3], float h
   return true;
 }
 
-// cull_px: 0 off, 1 outside the viewport, N also below N pixels. cull_ab
-// cycles off, outside, 16 and 64 pixels over perf windows as 0123 2301, so
-// each lands once on a timed and once on an untimed window of perf_log=1.
-int CullPixels() {
-  if (!gCullCycle) return gCullPx;
-  static constexpr int kModes[] = {0, 1, 16, 64, 16, 64, 0, 1};
-  return kModes[PerfWindowIndex() & 7];
-}
 
 // Binds every vertex attribute for vertices [0, vertex_end), or fills `inputs`
 // for the geometry stage. True when every array comes from a vertex buffer.
@@ -1630,7 +1621,7 @@ void InvalidateBoundTexture(GLuint texture) {
 
 void EndFrame() {
   gGl.BindElements(0);
-  gPerfGauges.cull_mode = static_cast<uint32_t>(CullPixels());
+  gPerfGauges.cull_px = static_cast<uint32_t>(gCullPx);
   if (gProgramOrdinal) ++gDrawFrame;
   gProgramOrdinal = 0;
   for (Target& t : gTargets) {
@@ -1692,10 +1683,7 @@ void InitRenderer() {
   }
 }
 
-void ConfigureCull(int pixels, int cycle) {
-  gCullPx = pixels > 0 ? pixels : 0;
-  gCullCycle = cycle > 0;
-}
+void ConfigureCull(int pixels) { gCullPx = pixels > 0 ? pixels : 0; }
 
 void Draw(const PicaState& state, bool indexed) {
   const uint32_t* regs = state.regs;
@@ -1748,7 +1736,7 @@ void Draw(const PicaState& state, bool indexed) {
   const uint64_t t_prog0 = detailed ? PerfNowUs() : 0;
   Program& p = const_cast<Program&>(GetProgram(state));
   RecordProgramInfo(p);
-  if (const int pixels = CullPixels(); pixels && count && !expanded) {
+  if (count && !expanded) {
     const uint64_t t_cull0 = detailed ? PerfNowUs() : 0;
     auto& acc = PerfAccum();
     Coverage coverage = Coverage::Visible;
@@ -1764,7 +1752,7 @@ void Draw(const PicaState& state, bool indexed) {
       if (AttributeBounds(a, end - first, lo, hi)) {
         tested = true;
         coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
-                               pixels > 1 ? static_cast<uint32_t>(pixels) : 0);
+                               static_cast<uint32_t>(gCullPx));
       }
     }
     if (perf) {

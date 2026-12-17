@@ -44,7 +44,7 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
 
 // Current values rather than sums.
 #define OOT3D_PERF_GAUGES(X)                                                 \
-  X(total_programs) X(tex_count) X(tex_vram_bytes) X(unfocused) X(cull_mode)
+  X(total_programs) X(tex_count) X(tex_vram_bytes) X(unfocused) X(cull_px)
 
 struct PerfCounters {
 #define X(name) std::uint32_t name = 0;
