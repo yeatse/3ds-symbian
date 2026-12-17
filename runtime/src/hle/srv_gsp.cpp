@@ -325,11 +325,12 @@ class Gsp : public Service {
         next = now;
       }
       Lock();
+      // Later VBlanks keep the 60 Hz schedule: re-phasing them after a
+      // hold slows the game when it would have caught up on its own.
       if (gsp->FrameAlmostDone()) {
         TTime start;
         start.UniversalTime();
         TInt delay = 0;
-        bool caught;
         do {
           Unlock();
           const TInt left = kLateVBlankUs - delay;
@@ -337,10 +338,7 @@ class Gsp : public Service {
           Lock();
           now.UniversalTime();
           delay = static_cast<TInt>(now.MicroSecondsFrom(start).Int64());
-          caught = !gsp->FrameAlmostDone();
-        } while (!caught && delay < kLateVBlankUs);
-        // Later VBlanks keep their spacing from this one.
-        if (caught) next = now;
+        } while (gsp->FrameAlmostDone() && delay < kLateVBlankUs);
       }
       gsp->VBlank();
       Unlock();
