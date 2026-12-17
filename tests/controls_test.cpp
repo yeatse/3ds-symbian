@@ -24,10 +24,10 @@ int main() {
   assert(Snapshot().circle_x == 108 && Snapshot().circle_y == 108);
 
   // Buttons alongside the stick, and sliding from A to B.
-  press(1, 582, 200);
+  press(1, 582, 240);
   press(2, 46, 34);
   assert(Snapshot().buttons == (kA | kL));
-  c.Pointer(Action::Move, 1, 536, 246);
+  c.Pointer(Action::Move, 1, 536, 286);
   assert(Snapshot().buttons == (kB | kL));
   // A second stick finger is ignored.
   press(3, kStickHomeX, kStickHomeY);
@@ -86,11 +86,11 @@ int main() {
 
   // The eye hides everything but itself.
   press(0, 36, 342);
-  press(1, 582, 200);
+  press(1, 582, 240);
   assert(c.Hidden() && !Snapshot().buttons && c.Place(Hide, &placed) &&
          !c.Place(A, &placed));
   press(0, 36, 342);
-  press(0, 582, 200);
+  press(0, 582, 240);
   assert(Snapshot().buttons == kA);
   c.Cancel();
   assert(!Snapshot().buttons);
