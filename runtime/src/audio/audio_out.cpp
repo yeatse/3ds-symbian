@@ -16,6 +16,7 @@
 #include "audio/output_ring.h"
 #include "audio/volume.h"
 #include "runtime.h"
+#include "host_thread.h"
 
 namespace oot3d::audio {
 
@@ -36,6 +37,7 @@ class Player final : public MDevSoundObserver {
  public:
   static TInt Run(TAny* self) {
     auto* player = static_cast<Player*>(self);
+    oot3d_set_runfast();
     CTrapCleanup* cleanup = CTrapCleanup::New();
     if (!cleanup) {
       RDebug::Printf("OOT3D audio output: no cleanup stack, audio off");

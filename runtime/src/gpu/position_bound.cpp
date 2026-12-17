@@ -471,9 +471,10 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
   for (const auto& step : slice.steps) {
     float* v = pending[count];
     lanes[count++] = step.lane;
-    v[0] = v[1] = v[2] = v[3] = 0;
+    // Locals, not v: stores through v may alias r and would be kept per term.
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     if (step.nonlinear) {
-      v[0] = Nonlinear(slice.code[step.op], step.lane, r, uniforms);
+      a0 = Nonlinear(slice.code[step.op], step.lane, r, uniforms);
     } else {
       for (const auto* t = terms + step.first, *end = t + step.terms; t != end; ++t) {
         float k = t->sign;
@@ -484,13 +485,14 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
           k *= r[t->k][t->k_lane][0];
         }
         if (t->x >= kUniform) {
-          v[0] += t->x == kOne ? k : uniforms[t->x - kUniform][t->x_lane] * k;
+          a0 += t->x == kOne ? k : uniforms[t->x - kUniform][t->x_lane] * k;
         } else {
           const float* x = r[t->x][t->x_lane];
-          v[0] += x[0] * k, v[1] += x[1] * k, v[2] += x[2] * k, v[3] += x[3] * k;
+          a0 += x[0] * k, a1 += x[1] * k, a2 += x[2] * k, a3 += x[3] * k;
         }
       }
     }
+    v[0] = a0, v[1] = a1, v[2] = a2, v[3] = a3;
     if (step.last) {
       for (int j = 0; j < count; ++j) {
         float* d = r[step.dest][lanes[j]];
@@ -499,16 +501,29 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
       count = 0;
     }
   }
-  Affine clip[4];
+  const float* clip[4];
+  float sum = 0;
   for (int s = 0; s < 4; ++s) {
-    const float* o = r[slice.out[s]][slice.out_lane[s]];
-    for (int c = 0; c < 4; ++c) {
-      // Rejects NaN and infinity.
-      if (!(o[c] - o[c] == 0)) return Coverage::Visible;
-      clip[s][c] = o[c];
-    }
+    clip[s] = r[slice.out[s]][slice.out_lane[s]];
+    sum += clip[s][0] + clip[s][1] + clip[s][2] + clip[s][3];
   }
-  uint32_t left = 0, right = 0, below = 0, above = 0, behind = 0;
+  // NaN or infinity anywhere makes the sum non-finite; so may overflow.
+  if (!(sum - sum == 0)) return Coverage::Visible;
+  // Extremes of an affine plane distance over the box, without per-corner
+  // compares: min(0, d) = (d - |d|) / 2 and max(0, d) = (d + |d|) / 2.
+  auto lowest = [](float c, float a, float b, float d) {
+    return c + 0.5f * (a + b + d - std::fabs(a) - std::fabs(b) - std::fabs(d));
+  };
+  const float *cx = clip[0], *cy = clip[1], *cw = clip[3];
+  if (lowest(cx[0] - cw[0], cx[1] - cw[1], cx[2] - cw[2], cx[3] - cw[3]) > 0 ||    // right
+      lowest(-cx[0] - cw[0], -cx[1] - cw[1], -cx[2] - cw[2], -cx[3] - cw[3]) > 0 ||  // left
+      lowest(cy[0] - cw[0], cy[1] - cw[1], cy[2] - cw[2], cy[3] - cw[3]) > 0 ||    // above
+      lowest(-cy[0] - cw[0], -cy[1] - cw[1], -cy[2] - cw[2], -cy[3] - cw[3]) > 0 ||  // below
+      lowest(-cw[0], -cw[1], -cw[2], -cw[3]) >= 0) {                          // behind
+    return Coverage::Outside;
+  }
+  if (!small_px) return Coverage::Visible;
+  uint32_t behind = 0;
   float minx = 1, maxx = -1, miny = 1, maxy = -1;
   for (int corner = 0; corner < 8; ++corner) {
     float v[4];
@@ -518,12 +533,8 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
       if (corner & 2) v[s] += clip[s][2];
       if (corner & 4) v[s] += clip[s][3];
     }
-    left += v[0] < -v[3];
-    right += v[0] > v[3];
-    below += v[1] < -v[3];
-    above += v[1] > v[3];
     behind += v[3] <= 0;
-    if (small_px && v[3] > 1e-6f) {
+    if (v[3] > 1e-6f) {
       const float x = v[0] / v[3], y = v[1] / v[3];
       if (x < minx) minx = x;
       if (x > maxx) maxx = x;
@@ -531,10 +542,7 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
       if (y > maxy) maxy = y;
     }
   }
-  if (left == 8 || right == 8 || below == 8 || above == 8 || behind == 8) {
-    return Coverage::Outside;
-  }
-  if (!small_px || behind) return Coverage::Visible;
+  if (behind) return Coverage::Visible;
   const float w = (maxx < 1.f ? maxx : 1.f) - (minx > -1.f ? minx : -1.f);
   const float h = (maxy < 1.f ? maxy : 1.f) - (miny > -1.f ? miny : -1.f);
   const float area = w > 0 && h > 0 ? w * h * (400.f * 240.f / 4.f) : 0.f;

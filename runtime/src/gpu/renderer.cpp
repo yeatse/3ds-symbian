@@ -1420,19 +1420,49 @@ struct Bounds {
   uint32_t layout = 0;
   float lo[3]{}, hi[3]{};
 };
-constexpr uint32_t kBoundsMaxEntries = 4096;
-std::unordered_map<uint64_t, Bounds> gBounds;
+// Open addressing without division: ARMv6 has no divide instruction.
+constexpr uint32_t kBoundsBits = 11, kBoundsProbe = 4;
+struct BoundsSlot {
+  uint64_t key = 0;
+  Bounds bounds;
+};
+BoundsSlot gBounds[1u << kBoundsBits];
+
+Bounds& FindBounds(uint64_t key) {
+  const uint32_t mixed = static_cast<uint32_t>(key) ^ static_cast<uint32_t>(key >> 32) * 0x9E3779B1u;
+  const uint32_t home = (mixed * 0x85EBCA6Bu) >> (32 - kBoundsBits);
+  constexpr uint32_t kMask = (1u << kBoundsBits) - 1;
+  for (uint32_t i = 0; i < kBoundsProbe; ++i) {
+    BoundsSlot& slot = gBounds[(home + i) & kMask];
+    if (slot.key == key) return slot.bounds;
+    if (!slot.key) {
+      slot.key = key;
+      return slot.bounds;
+    }
+  }
+  // Evict the probed slot drawn longest ago.
+  BoundsSlot* victim = &gBounds[home];
+  for (uint32_t i = 1; i < kBoundsProbe; ++i) {
+    BoundsSlot& slot = gBounds[(home + i) & kMask];
+    if (static_cast<int32_t>(slot.bounds.validation.last - victim->bounds.validation.last) < 0) {
+      victim = &slot;
+    }
+  }
+  victim->key = key;
+  victim->bounds = {};
+  return victim->bounds;
+}
 
 int gCullPx = 0;
 
 // Returns false when the attribute has no array or carries its own w.
-bool AttributeBounds(const Attribute& a, uint32_t vertices, float lo[3], float hi[3]) {
-  if (!a.stride || a.size > 3 || !vertices || vertices > 0xFFFF) return false;
+__attribute__((noinline)) bool AttributeBounds(const Attribute& a, uint32_t vertices,
+                                               float lo[3], float hi[3]) {
+  if (!a.data || !a.stride || a.size > 3 || !vertices || vertices > 0xFFFF) return false;
   const auto addr = reinterpret_cast<uintptr_t>(a.data);
   const uint32_t bytes = (vertices - 1) * a.stride + a.size * AttribBytes(a.type);
   const uint32_t layout = a.type | a.size << 2 | a.stride << 4;
-  if (gBounds.size() >= kBoundsMaxEntries) gBounds.clear();
-  Bounds& b = gBounds[uint64_t{addr} << 32 | vertices];
+  Bounds& b = FindBounds(uint64_t{addr} << 32 | vertices);
   const uint32_t version = gDirtyPages.Version(addr, bytes);
   if (b.layout != layout) {
     b = {};
@@ -1473,6 +1503,50 @@ bool AttributeBounds(const Attribute& a, uint32_t vertices, float lo[3], float h
   return true;
 }
 
+
+// The array feeding input register `reg`, as SetAttributes would find it;
+// false for a fixed attribute or none.
+__attribute__((noinline)) bool InputArray(const PicaState& state, uint32_t reg,
+                                          uint32_t vertex_end, Attribute* out) {
+  const uint32_t* regs = state.regs;
+  const uint32_t count = Bits(regs[kRegAttribFormatHigh], 28, 4) + 1;
+  const uint32_t defaults = Bits(regs[kRegAttribFormatHigh], 16, 12);
+  const uint64_t map =
+      static_cast<uint64_t>(regs[kRegVsAttribMapHigh]) << 32 | regs[kRegVsAttribMapLow];
+  uint32_t attr = 0;
+  while (attr < count && ((map >> (4 * attr)) & 15) != reg) ++attr;
+  if (attr == count || (defaults & (1u << attr))) return false;
+  const uint64_t formats =
+      static_cast<uint64_t>(regs[kRegAttribFormatHigh] & 0xFFFF) << 32 |
+      regs[kRegAttribFormatLow];
+  const uint32_t base = (regs[kRegAttribBufferBase] & 0x1FFFFFFE) << 3;
+  for (uint32_t j = 0; j < 12; ++j) {
+    const uint32_t* loader = regs + kRegAttribLoader0 + 3 * j;
+    const uint32_t components = Bits(loader[2], 28, 4);
+    uint32_t offset = 0;
+    for (uint32_t k = 0; k < components; ++k) {
+      const uint32_t a = k < 8 ? Bits(loader[1], 4 * k, 4) : Bits(loader[2], 4 * (k - 8), 4);
+      if (a >= 12) {
+        offset = (offset + 3) & ~3u;
+        offset += 4 * (a - 11);
+        continue;
+      }
+      const uint32_t format = static_cast<uint32_t>(formats >> (4 * a)) & 3;
+      const uint32_t size = (static_cast<uint32_t>(formats >> (4 * a + 2)) & 3) + 1;
+      const uint32_t bytes = AttribBytes(format);
+      offset = (offset + bytes - 1) & ~(bytes - 1);
+      if (a == attr) {
+        const uint32_t stride = Bits(loader[2], 16, 8);
+        const uint32_t start = base + Bits(loader[0], 0, 28) + offset;
+        *out = {PhysicalPointer(start, (vertex_end - 1) * stride + size * bytes), stride, format,
+                size};
+        return true;
+      }
+      offset += size * bytes;
+    }
+  }
+  return false;
+}
 
 // Binds every vertex attribute for vertices [0, vertex_end), or fills `inputs`
 // for the geometry stage. True when every array comes from a vertex buffer.
@@ -1744,12 +1818,10 @@ void Draw(const PicaState& state, bool indexed) {
     if (p.position.valid) {
       const uint32_t first = indexed ? 0 : regs[kRegVertexOffset];
       const uint32_t end = indexed ? max + 1 : first + count;
-      Attribute attrs[16]{};
-      SetAttributes(state, p, end, attrs);
-      Attribute a = attrs[p.position.input];
-      a.data += a.stride * first;
+      Attribute a;
       float lo[3], hi[3];
-      if (AttributeBounds(a, end - first, lo, hi)) {
+      if (InputArray(state, p.position.input, end, &a) && a.data &&
+          (a.data += a.stride * first, AttributeBounds(a, end - first, lo, hi))) {
         tested = true;
         coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
                                static_cast<uint32_t>(gCullPx));

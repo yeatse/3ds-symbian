@@ -14,6 +14,7 @@ struct Start {
 };
 
 TInt Entry(TAny* p) {
+  oot3d_set_runfast();
   const Start start = *static_cast<Start*>(p);
   delete static_cast<Start*>(p);
   User::SetCritical(User::EProcessCritical);

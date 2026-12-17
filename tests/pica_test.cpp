@@ -1141,6 +1141,45 @@ static void TestPositionSlice() {
   c[3][3] = -1;
   assert(ClassifyBox(slice, c, in_lo, in_hi, 0) == Coverage::Outside);
 
+  // Random matrices and boxes against a per-corner reference.
+  std::uint32_t seed = 12345;
+  auto rnd = [&seed] {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<float>(seed >> 8) / 8388608.f - 1.f;  // [-1, 1)
+  };
+  int outside = 0;
+  for (int trial = 0; trial < 20000; ++trial) {
+    float m[96][4]{};
+    for (int i = 0; i < 4; ++i) {
+      for (int j = 0; j < 4; ++j) m[i][j] = 2 * rnd();
+    }
+    float lo[3], hi[3];
+    for (int i = 0; i < 3; ++i) {
+      const float a = 2 * rnd(), b = a + rnd() + 1;
+      lo[i] = a, hi[i] = b;
+    }
+    bool expect = false;
+    int left = 0, right = 0, below = 0, above = 0, behind = 0;
+    for (int corner = 0; corner < 8; ++corner) {
+      const float p[4] = {corner & 1 ? hi[0] : lo[0], corner & 2 ? hi[1] : lo[1],
+                          corner & 4 ? hi[2] : lo[2], 1};
+      float v[4];
+      for (int s = 0; s < 4; ++s) {
+        v[s] = m[s][0] * p[0] + m[s][1] * p[1] + m[s][2] * p[2] + m[s][3] * p[3];
+      }
+      left += v[0] < -v[3], right += v[0] > v[3];
+      below += v[1] < -v[3], above += v[1] > v[3];
+      behind += v[3] <= 0;
+    }
+    expect = left == 8 || right == 8 || below == 8 || above == 8 || behind == 8;
+    const bool got = ClassifyBox(slice, m, lo, hi, 0) == Coverage::Outside;
+    // Rounding may differ only within an ulp of a plane; allow none here
+    // except on exact ties, which random floats do not hit.
+    assert(got == expect);
+    outside += got;
+  }
+  assert(outside > 2000 && outside < 18000);
+
   // MUL r0 = v0 * v0 feeding the position is not affine.
   std::uint32_t square[kShaderCodeWords]{};
   square[0] = (8u << 26) | (0x10u << 21) | 4;

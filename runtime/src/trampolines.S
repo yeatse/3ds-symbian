@@ -32,3 +32,14 @@ oot3d_svc_common:
     msr     cpsr_f, r4
     pop     {r0-r12, lr}
     bx      lr
+
+// void oot3d_set_runfast(): sets FPSCR FZ and DN, VFP11 RunFast as the
+// guest's own threads run. Exception enables are already clear.
+.fpu vfpv2
+.global oot3d_set_runfast
+.type oot3d_set_runfast, %function
+oot3d_set_runfast:
+    vmrs    r0, fpscr
+    orr     r0, r0, #0x03000000
+    vmsr    fpscr, r0
+    bx      lr
