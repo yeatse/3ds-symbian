@@ -10,23 +10,27 @@ namespace {
 // A touch this far outside a control's drawn edge still hits it.
 constexpr int kSlop = 10;
 // Stick travel: no output inside the dead zone, full deflection at kFull.
-constexpr float kDead = 6, kFull = 48;
+constexpr float kDead = 3, kFull = 48;
 
-// Layout-independent controls around the game screen. The bottom screen
-// layout keeps its 480 x 360 picture clear and drops the stick, X and Y.
+// Controls around the game screen: the stick and the A/B/X/Y diamond sit
+// mirrored at mid height. The bottom screen layout keeps its 480 x 360
+// picture clear and drops the stick, X and Y.
+constexpr int kDiamondX = 640 - kStickHomeX, kDiamondY = kStickHomeY, kDiamondStep = 46;
 constexpr Control kAround[] = {
-    {A, 592, 230, 48, 48, kA},     {B, 546, 276, 48, 48, kB},
-    {X, 546, 184, 48, 48, kX},     {Y, 500, 230, 48, 48, kY},
+    {A, kDiamondX + kDiamondStep, kDiamondY, 48, 48, kA},
+    {B, kDiamondX, kDiamondY + kDiamondStep, 48, 48, kB},
+    {X, kDiamondX, kDiamondY - kDiamondStep, 48, 48, kX},
+    {Y, kDiamondX - kDiamondStep, kDiamondY, 48, 48, kY},
     {L, 46, 34, 66, 30, kL},       {R, 594, 34, 66, 30, kR},
-    {Start, 604, 342, 50, 24, kStart},
-    {Hide, 22, 340, 26, 26, 0},
+    {Start, 640 - 36, 342, 50, 24, kStart},
+    {Hide, 36, 342, 26, 26, 0},
     {Stick, kStickHomeX, kStickHomeY, 2 * kStickRadius, 2 * kStickRadius, 0},
 };
 constexpr Control kBesideBottom[] = {
-    {A, 606, 196, 48, 48, kA},     {B, 606, 268, 48, 48, kB},
+    {A, 606, 144, 48, 48, kA},     {B, 606, 216, 48, 48, kB},
     {L, 42, 34, 60, 28, kL},       {R, 598, 34, 60, 28, kR},
-    {Start, 604, 340, 50, 24, kStart},
-    {Hide, 22, 340, 26, 26, 0},
+    {Start, 640 - 36, 342, 50, 24, kStart},
+    {Hide, 36, 342, 26, 26, 0},
 };
 
 template <int N>
@@ -146,7 +150,7 @@ void Controls::Pointer(Action action, int id, int x, int y, bool on_lcd, int bx,
       f.role = Role::Buttons;
     } else if (on_lcd && ShowsBottom()) {
       f.role = Role::Touch;
-    } else if (Place(Stick, &stick) && x < 260 && y > 120) {
+    } else if (Place(Stick, &stick) && x < 260 && y > 60) {
       f.role = Role::Stick;
     } else {
       return;
@@ -166,8 +170,9 @@ void Controls::Pointer(Action action, int id, int x, int y, bool on_lcd, int bx,
       const int dx = x - kStickHomeX, dy = y - kStickHomeY;
       const int r = kStickRadius + kSlop;
       if (dx * dx + dy * dy > r * r) {
-        stick_x_ = x < kStickRadius + 4 ? kStickRadius + 4 : x;
-        stick_y_ = y > 360 - kStickRadius - 4 ? 360 - kStickRadius - 4 : y;
+        constexpr int kLow = kStickRadius + 4, kHigh = 360 - kStickRadius - 4;
+        stick_x_ = x < kLow ? kLow : x;
+        stick_y_ = y < kLow ? kLow : y > kHigh ? kHigh : y;
       }
     }
   }

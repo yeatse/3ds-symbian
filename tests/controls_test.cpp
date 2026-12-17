@@ -24,10 +24,10 @@ int main() {
   assert(Snapshot().circle_x == 108 && Snapshot().circle_y == 108);
 
   // Buttons alongside the stick, and sliding from A to B.
-  press(1, 592, 230);
+  press(1, 582, 200);
   press(2, 46, 34);
   assert(Snapshot().buttons == (kA | kL));
-  c.Pointer(Action::Move, 1, 546, 276);
+  c.Pointer(Action::Move, 1, 536, 246);
   assert(Snapshot().buttons == (kB | kL));
   // A second stick finger is ignored.
   press(3, kStickHomeX, kStickHomeY);
@@ -42,9 +42,9 @@ int main() {
   ReleaseKeys();
 
   // A touch away from the ring floats the stick under the finger.
-  press(0, 200, 180);
-  assert(c.StickX() == 200 && c.StickY() == 180 && !Snapshot().circle_x);
-  c.Pointer(Action::Move, 0, 200, 130);
+  press(0, 220, 110);
+  assert(c.StickX() == 220 && c.StickY() == 110 && !Snapshot().circle_x);
+  c.Pointer(Action::Move, 0, 220, 60);
   assert(Snapshot().circle_y == kCircleMax && !Snapshot().circle_x);
   release(0);
   assert(c.StickX() == kStickHomeX && !Snapshot().circle_y);
@@ -64,7 +64,7 @@ int main() {
   assert(Snapshot().touch && Snapshot().touch_x == 33);
   release(4);
   assert(Snapshot().touch);
-  press(1, 606, 196);
+  press(1, 606, 144);
   assert(Snapshot().buttons == kA && Snapshot().touch);
   c.Pointer(Action::Move, 3, 40, 180);
   assert(!Snapshot().touch && Snapshot().buttons == kA);
@@ -85,12 +85,12 @@ int main() {
   assert(c.Layout() == ScreenLayout::Top);
 
   // The eye hides everything but itself.
-  press(0, 22, 340);
-  press(1, 592, 230);
+  press(0, 36, 342);
+  press(1, 582, 200);
   assert(c.Hidden() && !Snapshot().buttons && c.Place(Hide, &placed) &&
          !c.Place(A, &placed));
-  press(0, 22, 340);
-  press(0, 592, 230);
+  press(0, 36, 342);
+  press(0, 582, 200);
   assert(Snapshot().buttons == kA);
   c.Cancel();
   assert(!Snapshot().buttons);

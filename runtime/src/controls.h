@@ -22,7 +22,7 @@ struct Control {
 inline constexpr int kCircleMax = 0x9a;
 inline constexpr int kStickRadius = 62;  // base ring
 inline constexpr int kKnobRadius = 28;
-inline constexpr int kStickHomeX = 104, kStickHomeY = 262;
+inline constexpr int kStickHomeX = 104, kStickHomeY = 200;
 
 struct Pad {
   std::uint32_t buttons = 0;

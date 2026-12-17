@@ -22,10 +22,10 @@ struct Sprite {
 };
 
 enum SpriteId {
-  kBase, kKnob, kKnobDown,
-  kBtn, kBtnDown = kBtn + 4,  // A, B, X, Y
-  kL = kBtnDown + 4, kLDown, kR, kRDown, kStart, kStartDown,
-  kEye, kEyeOff, kVolOn, kVolOff, kSpriteCount
+  kSpriteBase, kSpriteKnob, kSpriteKnobDown,
+  kSpriteBtn, kSpriteBtnDown = kSpriteBtn + 4,  // A, B, X, Y
+  kSpriteL = kSpriteBtnDown + 4, kSpriteLDown, kSpriteR, kSpriteRDown, kSpriteStart, kSpriteStartDown,
+  kSpriteEye, kSpriteEyeOff, kSpriteVolOn, kSpriteVolOff, kSpriteCount
 };
 
 constexpr Sprite kSprites[kSpriteCount] = {
@@ -91,26 +91,26 @@ float Strokes(V2 p, const V2 (&points)[N], float scale) {
 float Glyph(int sprite, V2 p) {
   constexpr float kStroke = 1.3f;  // half width
   switch (sprite) {
-    case kBtn + 0: case kBtnDown + 0: return Strokes(p, kGlyphA, 1) - kStroke;
-    case kBtn + 1: case kBtnDown + 1: return Strokes(p, kGlyphB, 1) - kStroke;
-    case kBtn + 2: case kBtnDown + 2: return Strokes(p, kGlyphX, 1) - kStroke;
-    case kBtn + 3: case kBtnDown + 3: return Strokes(p, kGlyphY, 1) - kStroke;
-    case kL: case kLDown: return Strokes(p, kGlyphL, 0.8f) - kStroke;
-    case kR: case kRDown: return Strokes(p, kGlyphR, 0.8f) - kStroke;
-    case kStart: case kStartDown: {
+    case kSpriteBtn + 0: case kSpriteBtnDown + 0: return Strokes(p, kGlyphA, 1) - kStroke;
+    case kSpriteBtn + 1: case kSpriteBtnDown + 1: return Strokes(p, kGlyphB, 1) - kStroke;
+    case kSpriteBtn + 2: case kSpriteBtnDown + 2: return Strokes(p, kGlyphX, 1) - kStroke;
+    case kSpriteBtn + 3: case kSpriteBtnDown + 3: return Strokes(p, kGlyphY, 1) - kStroke;
+    case kSpriteL: case kSpriteLDown: return Strokes(p, kGlyphL, 0.8f) - kStroke;
+    case kSpriteR: case kSpriteRDown: return Strokes(p, kGlyphR, 0.8f) - kStroke;
+    case kSpriteStart: case kSpriteStartDown: {
       // Right-pointing play triangle.
       const float a = -(p.x + 4.5f);
       const float b = (p.x * 0.5f + std::fabs(p.y) * 0.866f) - 2.6f;
       return (a > b ? a : b);
     }
-    case kEye: case kEyeOff: {
+    case kSpriteEye: case kSpriteEyeOff: {
       // Almond outline from two arcs, a pupil, and a slash when hidden.
       const float upper = std::fabs(Length(p.x, p.y + 9) - 13.5f);
       const float lower = std::fabs(Length(p.x, p.y - 9) - 13.5f);
       float d = (std::fabs(p.x) <= 9.5f ? (upper < lower ? upper : lower) : 1e9f) - 1.1f;
       const float pupil = Length(p.x, p.y) - 2.8f;
       if (pupil < d) d = pupil;
-      if (sprite == kEyeOff) {
+      if (sprite == kSpriteEyeOff) {
         const float slash = Segment(p, {-9, 9}, {9, -9}) - 1.1f;
         if (slash < d) d = slash;
       }
@@ -132,23 +132,23 @@ struct Texel {
 
 Texel Shade(int sprite, V2 p, float w, float h) {
   Texel t;
-  const bool down = sprite == kKnobDown || (sprite >= kBtnDown && sprite < kBtnDown + 4) ||
-                    sprite == kLDown || sprite == kRDown || sprite == kStartDown;
+  const bool down = sprite == kSpriteKnobDown || (sprite >= kSpriteBtnDown && sprite < kSpriteBtnDown + 4) ||
+                    sprite == kSpriteLDown || sprite == kSpriteRDown || sprite == kSpriteStartDown;
   float edge;  // signed distance of the control's outline
   switch (sprite) {
-    case kVolOn:
-    case kVolOff:
+    case kSpriteVolOn:
+    case kSpriteVolOff:
       t.Over(0, 0.3f * Cover(RoundBox(p, 4, 9, 2) - 1));
-      t.Over(1, (sprite == kVolOn ? 0.9f : 0.3f) * Cover(RoundBox(p, 3, 8, 1.5f)));
+      t.Over(1, (sprite == kSpriteVolOn ? 0.9f : 0.3f) * Cover(RoundBox(p, 3, 8, 1.5f)));
       return t;
-    case kL: case kLDown: case kR: case kRDown: case kStart: case kStartDown:
+    case kSpriteL: case kSpriteLDown: case kSpriteR: case kSpriteRDown: case kSpriteStart: case kSpriteStartDown:
       edge = RoundBox(p, w / 2 - 3, h / 2 - 3, h / 2 - 3);
       break;
     default:
       edge = Length(p.x, p.y) - (w / 2 - 3);
   }
-  const float fill = sprite == kBase ? 0.06f : sprite == kKnob ? 0.28f : down ? 0.42f : 0.12f;
-  const float ring = sprite == kBase ? 0.5f : down ? 0.95f : 0.7f;
+  const float fill = sprite == kSpriteBase ? 0.06f : sprite == kSpriteKnob ? 0.28f : down ? 0.42f : 0.12f;
+  const float ring = sprite == kSpriteBase ? 0.5f : down ? 0.95f : 0.7f;
   t.Over(0, 0.28f * Cover(std::fabs(edge - 0.8f) - 1.6f));
   t.Over(1, fill * Cover(edge));
   t.Over(1, ring * Cover(std::fabs(edge + 1) - 1));
@@ -207,25 +207,27 @@ void PadOverlay::Draw(const Controls& controls, bool sideways) {
   const Pad pad = controls.Read();
   Control c;
   if (controls.Place(Stick, &c)) {
-    quad(kBase, c.x, c.y);
+    quad(kSpriteBase, c.x, c.y);
     const bool moved = pad.x || pad.y;
     const int reach = kStickRadius - kKnobRadius;
-    quad(moved ? kKnobDown : kKnob, c.x + pad.x * reach / kCircleMax,
+    quad(moved ? kSpriteKnobDown : kSpriteKnob, c.x + pad.x * reach / kCircleMax,
          c.y - pad.y * reach / kCircleMax);
   }
   for (int i = A; i <= Y; ++i) {
     if (controls.Place(static_cast<Icon>(i), &c)) {
-      quad((pad.buttons & c.button ? kBtnDown : kBtn) + i, c.x, c.y);
+      quad((pad.buttons & c.button ? kSpriteBtnDown : kSpriteBtn) + i, c.x, c.y);
     }
   }
-  if (controls.Place(L, &c)) quad(pad.buttons & kL ? kLDown : kL, c.x, c.y);
-  if (controls.Place(R, &c)) quad(pad.buttons & kR ? kRDown : kR, c.x, c.y);
-  if (controls.Place(Start, &c)) quad(pad.buttons & kStart ? kStartDown : kStart, c.x, c.y);
-  if (controls.Place(Hide, &c)) quad(controls.Hidden() ? kEyeOff : kEye, c.x, c.y);
+  if (controls.Place(L, &c)) quad(pad.buttons & c.button ? kSpriteLDown : kSpriteL, c.x, c.y);
+  if (controls.Place(R, &c)) quad(pad.buttons & c.button ? kSpriteRDown : kSpriteR, c.x, c.y);
+  if (controls.Place(Start, &c)) {
+    quad(pad.buttons & c.button ? kSpriteStartDown : kSpriteStart, c.x, c.y);
+  }
+  if (controls.Place(Hide, &c)) quad(controls.Hidden() ? kSpriteEyeOff : kSpriteEye, c.x, c.y);
   const int volume = audio::VolumeIndicator();
   if (volume >= 0) {
     for (int i = 0; i < audio::Volume::kSteps; ++i) {
-      quad(i < volume ? kVolOn : kVolOff, 266 + 12 * i, 22);
+      quad(i < volume ? kSpriteVolOn : kSpriteVolOff, 266 + 12 * i, 22);
     }
   }
   glBindBuffer(GL_ARRAY_BUFFER, buffer_);

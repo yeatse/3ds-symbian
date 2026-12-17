@@ -143,14 +143,14 @@ class Hid : public Service {
   }
 
   // Tilt since the last sample as angular rates: steering is yaw (3DS y
-  // axis), tipping the top away looks up (negative x by the right-hand rule).
+  // axis), tipping the top away is +x and looks up (checked on the 808).
   void SampleGyro(uint8_t* mem, uint64_t ticks, bool aiming) {
     int32_t roll = 0, pitch = 0;
     int16_t rates[3] = {0, 0, 0};
     if (motion::Read(&roll, &pitch)) {
       if (have_tilt_ && aiming) {
         const float scale = kSamplesPerSecond * kGyroPerDps * motion::ScalePercent() / 100 / 1000;
-        rates[0] = Clamp16(-(pitch - last_pitch_) * scale);
+        rates[0] = Clamp16((pitch - last_pitch_) * scale);
         rates[1] = Clamp16((roll - last_roll_) * scale);
       }
       last_roll_ = roll;
