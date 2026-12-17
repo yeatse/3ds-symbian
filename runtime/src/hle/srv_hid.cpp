@@ -1,10 +1,11 @@
 // hid:USER: the shared memory carries pad and touch samples from host input
-// at the 3DS rate. Accelerometer and gyroscope are enabled on request but
-// never sampled.
+// at the 3DS rate. The accelerometer is never sampled. Once the game enables
+// the gyroscope, phone tilt feeds it while L is held (see motion_math.h).
 
 #include "hle/ipc.h"
 #include "host_thread.h"
 #include "input.h"
+#include "motion.h"
 #include "runtime.h"
 
 namespace oot3d {
@@ -20,6 +21,12 @@ constexpr uint32_t kPad = 0x00;
 constexpr uint32_t kPadEntries = kPad + 0x28;  // 0x10 bytes each
 constexpr uint32_t kTouch = 0xA8;
 constexpr uint32_t kTouchEntries = kTouch + 0x20;  // 8 bytes each
+constexpr uint32_t kGyro = 0x158;
+constexpr uint32_t kGyroRaw = kGyro + 0x18;
+constexpr uint32_t kGyroEntries = kGyro + 0x20;  // 6 bytes each
+constexpr uint32_t kGyroCount = 32;
+constexpr float kGyroPerDps = 14.375f;  // GetGyroscopeLowRawToDpsCoefficient
+constexpr float kSamplesPerSecond = 1e6f / kPadUs;
 
 enum Event { kPadOrTouch1, kPadOrTouch2, kAccelerometer, kGyroscope,
              kDebugPad, kEventCount };
@@ -41,10 +48,19 @@ class Hid : public Service {
           cmd[4 + i] = CreateHandle(events_[i]);
         }
         return;
+      case 0x0013:  // EnableGyroscopeLow
+        motion::Start();
+        gyro_on_ = true;
+        cmd[0] = Header(id, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
+      case 0x0014:  // DisableGyroscopeLow
+        gyro_on_ = false;
+        cmd[0] = Header(id, 1, 0);
+        cmd[1] = kResultSuccess;
+        return;
       case 0x0011:  // EnableAccelerometer
       case 0x0012:  // DisableAccelerometer
-      case 0x0013:  // EnableGyroscopeLow
-      case 0x0014:  // DisableGyroscopeLow
         cmd[0] = Header(id, 1, 0);
         cmd[1] = kResultSuccess;
         return;
@@ -121,6 +137,38 @@ class Hid : public Service {
     }
     events_[kPadOrTouch1]->Signal();
     events_[kPadOrTouch2]->Signal();
+    if (gyro_on_) {
+      SampleGyro(mem, ticks, (in.buttons & input::kL) != 0);
+    }
+  }
+
+  // Tilt since the last sample as angular rates: steering is yaw (3DS y
+  // axis), tipping the top away looks up (negative x by the right-hand rule).
+  void SampleGyro(uint8_t* mem, uint64_t ticks, bool aiming) {
+    int32_t roll = 0, pitch = 0;
+    int16_t rates[3] = {0, 0, 0};
+    if (motion::Read(&roll, &pitch)) {
+      if (have_tilt_ && aiming) {
+        const float scale = kSamplesPerSecond * kGyroPerDps * motion::ScalePercent() / 100 / 1000;
+        rates[0] = Clamp16(-(pitch - last_pitch_) * scale);
+        rates[1] = Clamp16((roll - last_roll_) * scale);
+      }
+      last_roll_ = roll;
+      last_pitch_ = pitch;
+      have_tilt_ = true;
+    }
+    gyro_index_ = (gyro_index_ + 1) % kGyroCount;
+    Mem::Copy(mem + kGyroEntries + 6 * gyro_index_, rates, 6);
+    Mem::Copy(mem + kGyroRaw, rates, 6);
+    Write32(mem + kGyro + 0x10, gyro_index_);
+    if (gyro_index_ == 0) {
+      StampReset(mem + kGyro, ticks);
+    }
+    events_[kGyroscope]->Signal();
+  }
+
+  static int16_t Clamp16(float v) {
+    return static_cast<int16_t>(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
   }
 
   // Circle pad direction bits 28-31 (right, left, up, down), with the
@@ -165,6 +213,10 @@ class Hid : public Service {
   KEvent* events_[kEventCount] = {};
   uint32_t pad_index_ = kEntries - 1;
   uint32_t pad_state_ = 0;
+  bool gyro_on_ = false;
+  bool have_tilt_ = false;
+  int32_t last_roll_ = 0, last_pitch_ = 0;
+  uint32_t gyro_index_ = kGyroCount - 1;
 };
 
 }  // namespace

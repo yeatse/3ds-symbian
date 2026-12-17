@@ -71,7 +71,7 @@ scripts/selftest.sh                                # 平台自检，用 symbian 
   桌面 EKA2L1 的线程 CPU 时间有时整次运行都不前进，CSV 里 `*_cpu_pct`、`probe_cpu_us` 会是 -1，`cmd_cpu_us` 为 0；重跑一次即可。
   它的 GLES 也不按 FBO 处理 `glViewport`，视口相关的实验只能在真机上看。
   Mac 锁屏或显示器休眠后，模拟器的 Swap 每帧阻塞 20 ms 以上，林克家从 30 FPS 掉到约 21 FPS；看桌面帧率前先确认没锁屏，`swap_us` 突然变大就是这个原因。
-- 桌面按键：`5`/Enter 为 A，`1` B，`2` X，`3` Y，`4` L，`6` R，`0`/右软键 Start，`*`/`#` Select，方向键为摇杆，左软键切下屏。
+- 桌面按键：`5`/Enter 为 A，`1` B，`2` X，`3` Y，`4` L，`6` R，`0`/右软键 Start，`*`/`#` Select，方向键为摇杆，左软键和拨号键轮换屏幕布局。
 - 从树屋走到户外平台：醒来后先按 `down` 离开床尾木桩，再按 `right` 走过工作台，对准双草叉和干草堆之间的亮门按 `up`，
   用 `5` 推进萨莉亚的对话。平台上每帧约 76–84 次绘制、3.1 万顶点。
 - `emu.sh smoke` 会先备份存档到 `oot3d-local/runs/`，结束时比对。长期备份在 `$PHONE/desktop/save-backup-1214`。
@@ -95,6 +95,7 @@ CPU 后端用 dyncom（只有它的陷阱 PC 精确），并带上 `OOT3D_TRAP_E
 | `perf_log` | 写 `E:\oot3d\perf.csv`。1 按窗口 1001 交替逐绘制计时，2 始终计时 |
 | `cpu_profile` | 从第 N 秒起以 1 ms 采样各线程的 PC，写 `profile.bin`。0.4.84 真机上开始采样几秒后崩溃（0.4.79 正常），原因未查 |
 | `cull_px` | 降画质：除了总会跳过的视口外绘制，再跳过投影后不到 N 个上屏像素（按 400×240 计）的绘制。默认 0；真机上 16 约 +0.5 FPS，远处小物件会消失 |
+| `motion_scale` | 体感瞄准灵敏度，百分比，0 即 100 |
 | `dummy_pad_mb` | 镜像前垫 N MB，用于重定位回归 |
 | `trace_svc` | 打印前 N 个 SVC |
 | `dump_shaders` | 导出生成的 GLSL 到 `E:\oot3d\shaders` |

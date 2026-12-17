@@ -10,6 +10,7 @@ symbian_add_executable(oot3d
   src/cpu_profile.cpp
   src/crash_report.cpp
   src/loader.cpp
+  src/motion.cpp
   src/stack_tls.cpp
   src/trampolines.S
   src/audio/audio_out.cpp
@@ -44,7 +45,9 @@ target_link_libraries(oot3d PRIVATE Symbian::FileServer Symbian::GlesDisplay
   Symbian::GLES2)
 symbian_enable_pcm16(oot3d)
 symbian_enable_volume_keys(oot3d)
-symbian_enable_native_leaves(oot3d SOURCES src/audio/audio_out.cpp)
+symbian_enable_native_leaves(oot3d SOURCES src/audio/audio_out.cpp src/motion.cpp)
+target_link_libraries(oot3d PRIVATE
+  "${SYMBIAN_SDK_PREFIX}/proxies/sensrvclient/sensrvclient.dso")
 set_target_properties(oot3d PROPERTIES SYMBIAN_HEAP_MAX 134217728)
 
 target_compile_options(oot3d PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2>)

@@ -314,8 +314,11 @@ struct Layout {
   bool sideways = false;
   int view_w = 0;
   int view_h = 0;
-  Rect top{};
+  Rect top{};     // each screen alone, fitted to the view
   Rect bottom{};
+  Rect top_stacked{};  // both, top above bottom, centered together
+  Rect bottom_stacked{};
+  input::ScreenLayout mode = input::ScreenLayout::Top;
 
   void Update(int width, int height) {
     window_w = width;
@@ -325,6 +328,20 @@ struct Layout {
     view_h = sideways ? width : height;
     top = Fit(kTopColumns, kColumn);
     bottom = Fit(kBottomColumns, kColumn);
+    // 400 x 480 of 3DS pixels scaled to the view height (or width).
+    int unit = view_h;  // pixels per 480 3DS lines
+    if (unit * 400 > view_w * 480) unit = view_w * 480 / 400;
+    const int top_w = 400 * unit / 480, bottom_w = 320 * unit / 480, h = unit / 2;
+    const int y0 = (view_h - 2 * h) / 2;
+    top_stacked = {(view_w - top_w) / 2, y0, top_w, h};
+    bottom_stacked = {(view_w - bottom_w) / 2, y0 + h, bottom_w, h};
+  }
+
+  const Rect& TopRect() const {
+    return mode == input::ScreenLayout::Stacked ? top_stacked : top;
+  }
+  const Rect& BottomRect() const {
+    return mode == input::ScreenLayout::Stacked ? bottom_stacked : bottom;
   }
 
   Rect Fit(int w, int h) const {
@@ -349,12 +366,13 @@ struct Layout {
   bool ToBottom(int x, int y, int* bx, int* by) const {
     const int vx = sideways ? y : x;
     const int vy = sideways ? view_h - 1 - x : y;
-    if (vx < bottom.x || vy < bottom.y || vx >= bottom.x + bottom.w ||
-        vy >= bottom.y + bottom.h) {
+    const Rect& b = BottomRect();
+    if (mode == input::ScreenLayout::Top || vx < b.x || vy < b.y || vx >= b.x + b.w ||
+        vy >= b.y + b.h) {
       return false;
     }
-    *bx = (vx - bottom.x) * static_cast<int>(kBottomColumns) / bottom.w;
-    *by = (vy - bottom.y) * static_cast<int>(kColumn) / bottom.h;
+    *bx = (vx - b.x) * static_cast<int>(kBottomColumns) / b.w;
+    *by = (vy - b.y) * static_cast<int>(kColumn) / b.h;
     return true;
   }
 };
@@ -406,9 +424,11 @@ class Presenter {
     }
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
-    DrawScreen(layout, layout.top, top, 0, kTopColumns);
-    if (controls.Bottom()) {
-      DrawScreen(layout, layout.bottom, bottom, 1, kBottomColumns);
+    if (controls.ShowsTop()) {
+      DrawScreen(layout, layout.TopRect(), top, 0, kTopColumns);
+    }
+    if (controls.ShowsBottom()) {
+      DrawScreen(layout, layout.BottomRect(), bottom, 1, kBottomColumns);
     }
     glViewport(0, 0, layout.window_w, layout.window_h);
     pad_.Draw(controls, layout.sideways);
@@ -611,7 +631,7 @@ TInt GpuThread(TAny*) {
   layout.Update(size->width, size->height);
   input::Controls controls;
   bool call_held = false;
-  SetBottomVisible(controls.Bottom());
+  SetBottomVisible(controls.ShowsBottom());
   presenter->Draw(layout, {}, {}, controls);
   Check((*context)->Swap(), "startup swap");
   CheckFrame("startup draw");
@@ -693,7 +713,7 @@ TInt GpuThread(TAny*) {
         gWork.Signal();
       }
     }
-    const bool prev_bottom = controls.Bottom();
+    const auto prev_layout = controls.Layout();
     const uint64_t poll_t0 = detailed ? PerfNowUs() : 0;
     for (;;) {
       auto polled = (*window)->PollInput();
@@ -712,11 +732,11 @@ TInt GpuThread(TAny*) {
               audio::VolumeKey(in.scan_code == EStdKeyIncVolume ? 1 : -1);
             }
           } else if (in.scan_code == EStdKeyYes) {
-            if (down && !call_held && !in.repeats) controls.Toggle();
+            if (down && !call_held && !in.repeats) controls.NextLayout();
             call_held = down;
           } else if (in.scan_code == kOverlayKey) {
             if (down && in.repeats == 0) {
-              controls.Toggle();
+              controls.NextLayout();
             }
           } else {
             input::Key(in.scan_code, down);
@@ -778,8 +798,9 @@ TInt GpuThread(TAny*) {
       }
     }
     if (detailed) PerfAccum().poll_us += PerfNowUs() - poll_t0;
-    if (controls.Bottom() != prev_bottom) {
-      SetBottomVisible(controls.Bottom());
+    if (controls.Layout() != prev_layout) {
+      layout.mode = controls.Layout();
+      SetBottomVisible(controls.ShowsBottom());
     }
   }
 }

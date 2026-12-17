@@ -16,6 +16,7 @@ struct LoaderConfig {
   TInt perf_log = 0;      // E:\oot3d\perf.csv; 1 alternates per-draw timing, 2 always times
   TInt cpu_profile = 0;   // sample thread PCs from this many seconds on
   TInt cull_px = 0;       // also skip draws whose box covers fewer top-screen pixels
+  TInt motion_scale = 0;  // tilt aiming sensitivity in percent; 0 is 100
 };
 
 TInt ReadConfig(LoaderConfig* config);

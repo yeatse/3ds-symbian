@@ -14,6 +14,7 @@
 #include "cpu_profile.h"
 #include "crash_report.h"
 #include "loader.h"
+#include "motion.h"
 #include "runtime.h"
 #include "stack_tls.h"
 
@@ -32,6 +33,7 @@ int main() {
   if (err == KErrNone) {
     gpu::ConfigurePerf(config.show_fps, config.perf_log);
     gpu::ConfigureCull(config.cull_px);
+    motion::Configure(config.motion_scale);
     profile::Start(config.cpu_profile);
     err = InitSlots(kSlotCount);
   }

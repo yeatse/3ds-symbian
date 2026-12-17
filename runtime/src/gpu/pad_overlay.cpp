@@ -1,6 +1,7 @@
 #include "gpu/pad_overlay.h"
 
-#include <cstdlib>
+#include <cmath>
+#include <cstring>
 #include <initializer_list>
 
 #include "audio/audio_out.h"
@@ -11,148 +12,239 @@ namespace {
 
 using namespace input;
 
-constexpr int kTile = 48;
-constexpr int kSide = kTile * 6;
-static_assert(kSide * kSide <= 240 * 400 && Count * 2 + 2 <= 36);
+// Atlas texels are luminance + alpha: white strokes over a faint dark rim,
+// so the controls read on bright and dark scenes alike.
+constexpr int kAtlasW = 256, kAtlasH = 310;
+static_assert(kAtlasW * kAtlasH <= 240 * 400);
 
-// The pad shares the presenter's texture program. Generate the two atlas
-// states once in its upload scratch space, then batch all controls in one draw.
-constexpr unsigned char kLetters[][7] = {
-    {14, 17, 17, 31, 17, 17, 17}, {30, 17, 17, 30, 17, 17, 30},
-    {17, 17, 10, 4, 10, 17, 17},  {17, 17, 10, 4, 4, 4, 4},
-    {16, 16, 16, 16, 16, 16, 31}, {30, 17, 17, 30, 20, 18, 17}};
+struct Sprite {
+  int x, y, w, h;
+};
 
-bool Glyph(Icon icon, int x, int y) {
-  int ax = std::abs(x), ay = std::abs(y);
-  switch (icon) {
-    case Start:
-      return x >= -7 && x <= 10 && ay * 2 <= 11 - x;
-    case Select:
-      return ax < 10 && ay < 8 && (ax > 6 || ay > 4 || ax < 2);
-    case Screens:
-      return ax < 12 && ay > 0 && ay <= 14 && (ax > 8 || ay <= 3 || ay >= 12);
-    case Hide:
-      return (ax <= 12 && std::abs(ay * 2 + ax - 13) < 3) || x * x + y * y < 12;
-    case Cross:
-      return (ax < 3 && ay < 4) || (ax + ay <= 17 && (ax > 12 || ay > 12));
-    case Stick:
-      return (ax < 1 && ay >= 17) || (ay < 1 && ax >= 17);
-    case Cap:
-      return x * x + y * y < 90;
+enum SpriteId {
+  kBase, kKnob, kKnobDown,
+  kBtn, kBtnDown = kBtn + 4,  // A, B, X, Y
+  kL = kBtnDown + 4, kLDown, kR, kRDown, kStart, kStartDown,
+  kEye, kEyeOff, kVolOn, kVolOff, kSpriteCount
+};
+
+constexpr Sprite kSprites[kSpriteCount] = {
+    {0, 0, 130, 130},   {130, 0, 62, 62},  {192, 0, 62, 62},
+    {0, 130, 54, 54},   {54, 130, 54, 54}, {108, 130, 54, 54}, {162, 130, 54, 54},
+    {0, 184, 54, 54},   {54, 184, 54, 54}, {108, 184, 54, 54}, {162, 184, 54, 54},
+    {0, 238, 72, 36},   {72, 238, 72, 36}, {144, 238, 72, 36}, {0, 274, 72, 36},
+    {72, 274, 56, 30},  {128, 274, 56, 30},
+    {216, 130, 32, 32}, {216, 162, 32, 32},
+    {184, 274, 8, 18},  {192, 274, 8, 18},
+};
+
+struct V2 {
+  float x, y;
+};
+
+float Length(float x, float y) { return std::sqrt(x * x + y * y); }
+
+float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+// Pixel coverage of a shape from its signed distance (negative inside).
+float Cover(float d) { return Clamp01(0.5f - d); }
+
+float Segment(V2 p, V2 a, V2 b) {
+  const float bx = b.x - a.x, by = b.y - a.y;
+  const float px = p.x - a.x, py = p.y - a.y;
+  const float t = Clamp01((px * bx + py * by) / (bx * bx + by * by));
+  return Length(px - bx * t, py - by * t);
+}
+
+float RoundBox(V2 p, float hw, float hh, float r) {
+  const float qx = std::fabs(p.x) - hw + r, qy = std::fabs(p.y) - hh + r;
+  const float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+  const float in = qx > qy ? qx : qy;
+  return Length(ox, oy) + (in < 0 ? in : 0) - r;
+}
+
+// Glyph strokes as polylines in an 18 px tall box centered on the origin;
+// a {99, 99} point starts a new line.
+constexpr V2 kBreak{99, 99};
+constexpr V2 kGlyphA[] = {{-6.5f, 9}, {0, -9}, {6.5f, 9}, kBreak, {-4, 3.5f}, {4, 3.5f}};
+constexpr V2 kGlyphB[] = {{-5, 0}, {1.5f, 0}, {4.5f, -2}, {4.5f, -7}, {1.5f, -9},
+                          {-5, -9}, {-5, 9}, {2, 9}, {5.5f, 6.5f}, {5.5f, 2.5f}, {2, 0}};
+constexpr V2 kGlyphX[] = {{-6, -9}, {6, 9}, kBreak, {6, -9}, {-6, 9}};
+constexpr V2 kGlyphY[] = {{-6.5f, -9}, {0, 0}, {6.5f, -9}, kBreak, {0, 0}, {0, 9}};
+constexpr V2 kGlyphL[] = {{-4.5f, -9}, {-4.5f, 9}, {5, 9}};
+constexpr V2 kGlyphR[] = {{-5, 9}, {-5, -9}, {1.5f, -9}, {5, -6.5f}, {5, -2.5f},
+                          {1.5f, 0}, {-5, 0}, kBreak, {0, 0}, {5.5f, 9}};
+
+template <int N>
+float Strokes(V2 p, const V2 (&points)[N], float scale) {
+  float best = 1e9f;
+  for (int i = 0; i + 1 < N; ++i) {
+    if (points[i].x == kBreak.x || points[i + 1].x == kBreak.x) continue;
+    const V2 a{points[i].x * scale, points[i].y * scale};
+    const V2 b{points[i + 1].x * scale, points[i + 1].y * scale};
+    const float d = Segment(p, a, b);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+float Glyph(int sprite, V2 p) {
+  constexpr float kStroke = 1.3f;  // half width
+  switch (sprite) {
+    case kBtn + 0: case kBtnDown + 0: return Strokes(p, kGlyphA, 1) - kStroke;
+    case kBtn + 1: case kBtnDown + 1: return Strokes(p, kGlyphB, 1) - kStroke;
+    case kBtn + 2: case kBtnDown + 2: return Strokes(p, kGlyphX, 1) - kStroke;
+    case kBtn + 3: case kBtnDown + 3: return Strokes(p, kGlyphY, 1) - kStroke;
+    case kL: case kLDown: return Strokes(p, kGlyphL, 0.8f) - kStroke;
+    case kR: case kRDown: return Strokes(p, kGlyphR, 0.8f) - kStroke;
+    case kStart: case kStartDown: {
+      // Right-pointing play triangle.
+      const float a = -(p.x + 4.5f);
+      const float b = (p.x * 0.5f + std::fabs(p.y) * 0.866f) - 2.6f;
+      return (a > b ? a : b);
+    }
+    case kEye: case kEyeOff: {
+      // Almond outline from two arcs, a pupil, and a slash when hidden.
+      const float upper = std::fabs(Length(p.x, p.y + 9) - 13.5f);
+      const float lower = std::fabs(Length(p.x, p.y - 9) - 13.5f);
+      float d = (std::fabs(p.x) <= 9.5f ? (upper < lower ? upper : lower) : 1e9f) - 1.1f;
+      const float pupil = Length(p.x, p.y) - 2.8f;
+      if (pupil < d) d = pupil;
+      if (sprite == kEyeOff) {
+        const float slash = Segment(p, {-9, 9}, {9, -9}) - 1.1f;
+        if (slash < d) d = slash;
+      }
+      return d;
+    }
     default:
-      return icon <= R && x >= -7 && x < 8 && y >= -10 && y < 11 &&
-             (kLetters[icon][(y + 10) / 3] & (16 >> ((x + 7) / 3)));
+      return 1e9f;
   }
 }
 
-std::uint16_t Pixel(Icon icon, int x, int y, bool down) {
-  const int d = x * x + y * y;
-  if (icon == Cross) {
-    const int ax = std::abs(x), ay = std::abs(y);
-    if (ax > 21 || ay > 21 || (ax > 7 && ay > 7)) {
-      return 0;
-    }
-    if (ax == 21 || ay == 21 || (ax >= 7 && ay >= 7)) {
-      return 0xced9;
-    }
-  } else {
-    if (d > 22 * 22) {
-      return 0;
-    }
-    if (d > 20 * 20) {
-      return down ? 0xafff : 0xdfeb;
-    }
-    if (d > 19 * 19) {
-      return 0x0128;
-    }
+struct Texel {
+  float l = 0, a = 0;
+  void Over(float sl, float sa) {
+    const float out = sa + a * (1 - sa);
+    if (out > 0) l = (sl * sa + l * a * (1 - sa)) / out;
+    a = out;
   }
-  if (Glyph(icon, x, y)) {
-    return down ? 0x034f : 0xfffe;
+};
+
+Texel Shade(int sprite, V2 p, float w, float h) {
+  Texel t;
+  const bool down = sprite == kKnobDown || (sprite >= kBtnDown && sprite < kBtnDown + 4) ||
+                    sprite == kLDown || sprite == kRDown || sprite == kStartDown;
+  float edge;  // signed distance of the control's outline
+  switch (sprite) {
+    case kVolOn:
+    case kVolOff:
+      t.Over(0, 0.3f * Cover(RoundBox(p, 4, 9, 2) - 1));
+      t.Over(1, (sprite == kVolOn ? 0.9f : 0.3f) * Cover(RoundBox(p, 3, 8, 1.5f)));
+      return t;
+    case kL: case kLDown: case kR: case kRDown: case kStart: case kStartDown:
+      edge = RoundBox(p, w / 2 - 3, h / 2 - 3, h / 2 - 3);
+      break;
+    default:
+      edge = Length(p.x, p.y) - (w / 2 - 3);
   }
-  if (down) {
-    return 0x6edd;
+  const float fill = sprite == kBase ? 0.06f : sprite == kKnob ? 0.28f : down ? 0.42f : 0.12f;
+  const float ring = sprite == kBase ? 0.5f : down ? 0.95f : 0.7f;
+  t.Over(0, 0.28f * Cover(std::fabs(edge - 0.8f) - 1.6f));
+  t.Over(1, fill * Cover(edge));
+  t.Over(1, ring * Cover(std::fabs(edge + 1) - 1));
+  const float g = Glyph(sprite, p);
+  if (g < 1e8f) {
+    t.Over(0, 0.35f * Cover(g - 1.2f));
+    t.Over(1, (down ? 1.f : 0.88f) * Cover(g));
   }
-  if (icon == Stick) {
-    return 0x1234;
-  }
-  if (icon == A) {
-    return 0x184a;
-  }
-  if (icon == B) {
-    return 0x236a;
-  }
-  return 0x1238;
+  return t;
 }
+
 }  // namespace
 
 void PadOverlay::Init(std::uint16_t* scratch) {
-  for (int i = 0; i < kSide * kSide; ++i) {
-    const int x = i % kSide, y = i / kSide;
-    const int tile = x / kTile + (y / kTile) * 6;
-    scratch[i] = tile < Count * 2
-                     ? Pixel(static_cast<Icon>(tile % Count), x % kTile - 24,
-                             y % kTile - 24, tile >= Count)
-                 : tile == Count * 2 ? 0x123d
-                                     : 0x6edf;
+  auto* texels = reinterpret_cast<std::uint8_t*>(scratch);
+  std::memset(texels, 0, kAtlasW * kAtlasH * 2);
+  for (int s = 0; s < kSpriteCount; ++s) {
+    const Sprite& sp = kSprites[s];
+    for (int y = 0; y < sp.h; ++y) {
+      for (int x = 0; x < sp.w; ++x) {
+        const V2 p{x + 0.5f - sp.w / 2.f, y + 0.5f - sp.h / 2.f};
+        const Texel t = Shade(s, p, static_cast<float>(sp.w), static_cast<float>(sp.h));
+        std::uint8_t* out = texels + 2 * ((sp.y + y) * kAtlasW + sp.x + x);
+        out[0] = static_cast<std::uint8_t>(t.l * 255 + 0.5f);
+        out[1] = static_cast<std::uint8_t>(t.a * 255 + 0.5f);
+      }
+    }
   }
   glGenTextures(1, &atlas_);
   glBindTexture(GL_TEXTURE_2D, atlas_);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kSide, kSide, 0, GL_RGBA,
-               GL_UNSIGNED_SHORT_4_4_4_4, scratch);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, kAtlasW, kAtlasH, 0,
+               GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, texels);
+  glGenBuffers(1, &buffer_);
 }
 
 void PadOverlay::Draw(const Controls& controls, bool sideways) {
-  GLfloat vertices[(sizeof(kControls) / sizeof(Control) + 1 +
-                    audio::Volume::kSteps) *
-                   6 * 4];
+  GLfloat v[kMaxQuads * 6 * 4];
   int n = 0;
-  auto rectangle = [&](int tile, int x, int y, int rx, int ry) {
+  auto quad = [&](int sprite, int cx, int cy) {
+    const Sprite& sp = kSprites[sprite];
     for (int corner : {0, 1, 2, 2, 1, 3}) {
-      const int u = corner & 1, v = corner >> 1;
-      const float px = (x + (u * 2 - 1) * rx) / 320.f - 1;
-      const float py = 1 - (y + (v * 2 - 1) * ry) / 180.f;
-      vertices[n++] = sideways ? py : px;
-      vertices[n++] = sideways ? -px : py;
-      vertices[n++] = (tile % 6 + u) / 6.f;
-      vertices[n++] = (tile / 6 + v) / 6.f;
+      const int u = corner & 1, w = corner >> 1;
+      const float px = (cx - sp.w / 2 + u * sp.w) / 320.f - 1;
+      const float py = 1 - (cy - sp.h / 2 + w * sp.h) / 180.f;
+      v[n++] = sideways ? py : px;
+      v[n++] = sideways ? -px : py;
+      v[n++] = static_cast<float>(sp.x + u * sp.w) / kAtlasW;
+      v[n++] = static_cast<float>(sp.y + w * sp.h) / kAtlasH;
     }
-  };
-  auto quad = [&](Icon icon, int x, int y, int radius, bool down) {
-    rectangle(icon + (down ? Count : 0), x, y, radius, radius);
   };
   const Pad pad = controls.Read();
-  for (const auto& control : kControls) {
-    const auto c = controls.Placement(control);
-    if (!controls.Visible(c.icon)) {
-      continue;
-    }
-    const bool pressed = c.icon == Cross ? (pad.buttons & 0xf0) != 0
-                                         : (pad.buttons & c.button) != 0;
-    quad(c.icon, c.x, c.y, c.radius,
-         pressed || (c.icon == Screens && controls.Bottom()));
-    if (c.icon == Stick) {
-      quad(Cap, c.x + pad.x * 40 / kCircleMax, c.y - pad.y * 40 / kCircleMax,
-           24, pad.x || pad.y);
+  Control c;
+  if (controls.Place(Stick, &c)) {
+    quad(kBase, c.x, c.y);
+    const bool moved = pad.x || pad.y;
+    const int reach = kStickRadius - kKnobRadius;
+    quad(moved ? kKnobDown : kKnob, c.x + pad.x * reach / kCircleMax,
+         c.y - pad.y * reach / kCircleMax);
+  }
+  for (int i = A; i <= Y; ++i) {
+    if (controls.Place(static_cast<Icon>(i), &c)) {
+      quad((pad.buttons & c.button ? kBtnDown : kBtn) + i, c.x, c.y);
     }
   }
+  if (controls.Place(L, &c)) quad(pad.buttons & kL ? kLDown : kL, c.x, c.y);
+  if (controls.Place(R, &c)) quad(pad.buttons & kR ? kRDown : kR, c.x, c.y);
+  if (controls.Place(Start, &c)) quad(pad.buttons & kStart ? kStartDown : kStart, c.x, c.y);
+  if (controls.Place(Hide, &c)) quad(controls.Hidden() ? kEyeOff : kEye, c.x, c.y);
   const int volume = audio::VolumeIndicator();
   if (volume >= 0) {
     for (int i = 0; i < audio::Volume::kSteps; ++i) {
-      rectangle(Count * 2 + (i < volume), 257 + 14 * i, 24, 6, 9);
+      quad(i < volume ? kVolOn : kVolOff, 266 + 12 * i, 22);
     }
   }
-  glBindTexture(GL_TEXTURE_2D, atlas_);
-  glEnable(GL_BLEND);
-  glBlendEquation(GL_FUNC_ADD);
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, vertices);
-  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, vertices + 2);
-  glDrawArrays(GL_TRIANGLES, 0, n / 4);
-  glDisable(GL_BLEND);
+  glBindBuffer(GL_ARRAY_BUFFER, buffer_);
+  if (n != count_ || std::memcmp(v, vertices_, n * sizeof(GLfloat)) != 0) {
+    std::memcpy(vertices_, v, n * sizeof(GLfloat));
+    count_ = n;
+    glBufferData(GL_ARRAY_BUFFER, n * sizeof(GLfloat), vertices_, GL_DYNAMIC_DRAW);
+  }
+  if (n) {
+    glBindTexture(GL_TEXTURE_2D, atlas_);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, nullptr);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(8));
+    glDrawArrays(GL_TRIANGLES, 0, n / 4);
+    glDisable(GL_BLEND);
+  }
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
 }  // namespace oot3d::gpu
