@@ -18,18 +18,13 @@
 #include "runtime.h"
 #include "crash_report.h"
 #include "host_thread.h"
+#include "input.h"
 
 namespace oot3d::audio {
 
 namespace {
 
 Volume gVolume;
-
-std::uint32_t Milliseconds() {
-  TTime now;
-  now.UniversalTime();
-  return static_cast<std::uint32_t>(now.Int64() / 1000);
-}
 
 Refill gRefill = nullptr;
 void* gRefillContext = nullptr;
@@ -68,9 +63,14 @@ class Player final : public MDevSoundObserver {
   }
 
  private:
-  static void RemoteKey(void* context, int direction) {
-    if (gVolume.Change(direction, Volume::Remote, Milliseconds())) {
-      static_cast<Player*>(context)->ApplyVolume();
+  // RemCon delivers the volume keys on this thread; up is the L button.
+  static void RemoteKey(void*, int direction, symbian::VolumeKeyAction action) {
+    if (direction < 0) return;
+    if (action == symbian::VolumeKeyAction::kClick) {
+      input::ClickHardKey(input::HardKey::kVolumeUpRemote);
+    } else {
+      input::SetHardKey(input::HardKey::kVolumeUpRemote,
+                        action == symbian::VolumeKeyAction::kPress);
     }
   }
 
@@ -103,7 +103,7 @@ class Player final : public MDevSoundObserver {
     CleanupStack::PushL(device_);
     device_->InitializeL(*this, TFourCC(KMMFFourCCCodePCM16), EMMFStatePlaying);
     CBase* listener = nullptr;
-    TRAPD(key_error, listener = symbian::OpenVolumeKeysL(RemoteKey, this));
+    TRAPD(key_error, listener = symbian::OpenVolumeKeyEventsL(RemoteKey, this));
     RDebug::Printf("OOT3D RemCon volume listener status=%d", key_error);
     if (listener) {
       CleanupStack::PushL(listener);
@@ -275,17 +275,9 @@ Dump* gDump = nullptr;
 
 }  // namespace
 
-void VolumeKey(int direction) {
-  gVolume.Change(direction, Volume::Window, Milliseconds());
-}
+void SetVolume(int level) { gVolume.Set(level); }
 
-void VolumeFocus(bool focused) {
-  gVolume.Focus(focused);
-}
-
-int VolumeIndicator() {
-  return gVolume.Indicator(Milliseconds());
-}
+int VolumeLevel() { return gVolume.Level(); }
 
 static void StartOutput() {
   auto* player = new Player;

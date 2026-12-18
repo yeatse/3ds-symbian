@@ -44,6 +44,29 @@ constexpr Mapping kMap[] = {
     {kUpArrow, 0, kStickUp},       {kDownArrow, 0, kStickDown},
 };
 
+constexpr std::uint32_t kHardButton[] = {kL, kL, kR, kR};
+static_assert(sizeof(kHardButton) / sizeof(kHardButton[0]) ==
+              static_cast<int>(HardKey::kCount));
+// Snapshots a click stays down for: hid:USER samples at 60 Hz.
+constexpr std::uint32_t kClickSamples = 4;
+
+std::uint32_t gHardHeld = 0;  // one bit per HardKey
+std::uint32_t gHardClicks[static_cast<int>(HardKey::kCount)] = {};
+
+std::uint32_t HardButtons() {
+  const std::uint32_t held = __atomic_load_n(&gHardHeld, __ATOMIC_SEQ_CST);
+  std::uint32_t buttons = 0;
+  for (int i = 0; i < static_cast<int>(HardKey::kCount); ++i) {
+    std::uint32_t clicks = __atomic_load_n(&gHardClicks[i], __ATOMIC_SEQ_CST);
+    while (clicks &&
+           !__atomic_compare_exchange_n(&gHardClicks[i], &clicks, clicks - 1, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    }
+    if (held >> i & 1 || clicks) buttons |= kHardButton[i];
+  }
+  return buttons;
+}
+
 std::uint32_t gButtons = 0;
 std::uint32_t gPad = 0;  // 12 buttons and two biased 10-bit axes
 std::uint32_t gStick = 0;
@@ -84,6 +107,14 @@ void Touch(bool down, int x, int y) {
   __atomic_store_n(&gTouch, value, __ATOMIC_SEQ_CST);
 }
 
+void SetHardKey(HardKey key, bool down) {
+  Update(&gHardHeld, 1u << static_cast<int>(key), down);
+}
+
+void ClickHardKey(HardKey key) {
+  __atomic_store_n(&gHardClicks[static_cast<int>(key)], kClickSamples, __ATOMIC_SEQ_CST);
+}
+
 void SetPad(Pad pad) {
   const auto word = pad.buttons |
                     (static_cast<std::uint32_t>(pad.x + 512) << 12) |
@@ -94,11 +125,13 @@ void SetPad(Pad pad) {
 void ReleaseKeys() {
   __atomic_store_n(&gButtons, 0u, __ATOMIC_SEQ_CST);
   __atomic_store_n(&gStick, 0u, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&gHardHeld, 0u, __ATOMIC_SEQ_CST);
+  for (auto& clicks : gHardClicks) __atomic_store_n(&clicks, 0u, __ATOMIC_SEQ_CST);
 }
 
 State Snapshot() {
   State s;
-  s.buttons = __atomic_load_n(&gButtons, __ATOMIC_SEQ_CST);
+  s.buttons = __atomic_load_n(&gButtons, __ATOMIC_SEQ_CST) | HardButtons();
   const std::uint32_t stick = __atomic_load_n(&gStick, __ATOMIC_SEQ_CST);
   s.circle_x = Axis(stick, kStickLeft, kStickRight);
   s.circle_y = Axis(stick, kStickDown, kStickUp);

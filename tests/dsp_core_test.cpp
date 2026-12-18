@@ -358,34 +358,14 @@ static void TestOutputRing() {
   }
 }
 
-static void TestVolumeKeys() {
+static void TestVolume() {
   Volume v;
-  CHECK(v.Level() == 2 && v.Indicator(0) == -1);
-  CHECK(Volume::DeviceLevel(v.Level(), 255) == 51);
-  CHECK(v.Change(-1, Volume::Remote, 20));
-  CHECK(!v.Change(-1, Volume::Window, 42));
-  CHECK(v.Level() == 1);
-  CHECK(v.Change(-1, Volume::Remote, 50));
-  CHECK(v.Change(1, Volume::Window, 80));
-  CHECK(v.Change(1, Volume::Remote, 200));
-  CHECK(v.Indicator(1599) == 2 && v.Indicator(1600) == -1);
-  CHECK(v.Indicator((1u << 25) + 200) == -1);
-  v.Focus(false);
-  CHECK(!v.Change(-1, Volume::Window, 1700));
-  CHECK(!v.Change(-1, Volume::Remote, 1710));
-  v.Focus(true);
-  for (int i = 0; i < 12; ++i) {
-    v.Change(-1, Volume::Remote, 2000 + i);
-  }
+  CHECK(v.Level() == 2 && Volume::DeviceLevel(v.Level(), 255) == 51);
+  v.Set(-3);
   CHECK(v.Level() == 0 && Volume::DeviceLevel(0, 255) == 0);
-  for (int i = 0; i < 12; ++i) {
-    v.Change(1, Volume::Remote, 3000 + i);
-  }
+  v.Set(12);
   CHECK(v.Level() == 10 && Volume::DeviceLevel(10, 255) == 255);
   CHECK(Volume::DeviceLevel(5, 255) == 128);
-  CHECK(v.Change(-1, Volume::Remote, UINT32_MAX - 5));
-  CHECK(!v.Change(-1, Volume::Window, 16));
-  CHECK(v.Indicator(16) == 9 && v.Indicator(1500) == -1);
 }
 
 static void TestResampling() {
@@ -525,7 +505,7 @@ void TestRandomGolden() {
 int main() {
   TestRandomGolden();
   gUnsupported = 0;
-  TestVolumeKeys();
+  TestVolume();
   TestResampling();
   TestEffects(false);
   TestEffects(true);

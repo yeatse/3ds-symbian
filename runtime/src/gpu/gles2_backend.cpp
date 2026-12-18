@@ -43,7 +43,23 @@ constexpr int kOverlayKey = 0xA4;  // EStdKeyDevice0, the left soft key
 constexpr TInt kPollUs = 8000;
 // Above the phone application's capture of the End key; held only while
 // the game is in front.
-constexpr int kEndKeyCapturePriority = 0x7FFFFFFF;
+constexpr int kKeyCapturePriority = 0x7FFFFFFF;
+
+// Phone keys taken from the system while in front (needs SwEvent): End opens
+// the menu, volume up is L, the camera key R. Volume down is taken too, so it
+// does not change the phone's volume under the game.
+struct CapturedKey {
+  int scan_code;
+  TUint key_code;
+  const char* name;
+};
+constexpr CapturedKey kCapturedKeys[] = {
+    {EStdKeyNo, EKeyNo, "end"},
+    {EStdKeyIncVolume, EKeyIncVolume, "volume up"},
+    {EStdKeyDecVolume, EKeyDecVolume, "volume down"},
+    {EStdKeyDevice7, EKeyDevice7, "camera"},
+    {EStdKeyApplication19, EKeyApplication19, "camera focus"},
+};
 // Deferred swap: swap once no command has arrived for this long.
 constexpr TInt kIdleSwapUs = 2000;
 
@@ -781,34 +797,36 @@ TInt GpuThread(TAny*) {
   input::EndKeyPolicy end_key;
   // Held only while in front: a captured key arrives even in the
   // background, and the phone application needs the End key in a call.
-  bool end_captured = false;
-  auto capture_end_key = [&](bool capture) {
+  bool keys_captured = false;
+  auto capture_keys = [&](bool capture) {
     if (!capture) {
-      if (end_captured) (*window)->ReleaseCapturedKeys();
-      end_captured = false;
+      if (keys_captured) (*window)->ReleaseCapturedKeys();
+      keys_captured = false;
       return;
     }
-    if (end_captured) return;
-    // Needs SwEvent; the phone application holds the End key otherwise.
-    const absl::Status captured =
-        (*window)->CaptureKey(EStdKeyNo, EKeyNo, kEndKeyCapturePriority);
-    end_captured = captured.ok();
-    if (!captured.ok()) {
-      RDebug::Printf("OOT3D End key capture: %.*s",
-                     static_cast<int>(captured.message().size()),
-                     captured.message().data());
+    if (keys_captured) return;
+    keys_captured = true;
+    for (const CapturedKey& key : kCapturedKeys) {
+      const absl::Status captured =
+          (*window)->CaptureKey(key.scan_code, key.key_code, kKeyCapturePriority);
+      if (!captured.ok()) {
+        RDebug::Printf("OOT3D %s key capture: %.*s", key.name,
+                       static_cast<int>(captured.message().size()), captured.message().data());
+        char what[48];
+        std::snprintf(what, sizeof(what), "%s capture refused", key.name);
+        LogEvent(what, static_cast<int>(captured.code()));
+      }
     }
-    LogEvent(captured.ok() ? "end capture ok" : "end capture refused",
-             static_cast<int>(captured.code()));
+    LogEvent("keys captured");
   };
-  capture_end_key(true);
+  capture_keys(true);
   // perf_log's mode from the config file, or 1, for switching it back on.
   const int perf_log_mode = PerfLogMode() ? PerfLogMode() : 1;
   bool call_held = false;
   auto open_menu = [&] {
     controls.Cancel();
     input::ReleaseKeys();
-    menu.Open({PerfHudMode(), PerfLogMode() > 0, profile::Running()});
+    menu.Open({PerfHudMode(), PerfLogMode() > 0, profile::Running(), audio::VolumeLevel()});
   };
   auto end_signal = [&] {
     if (!end_key.Signal(UptimeMs())) return;
@@ -839,8 +857,9 @@ TInt GpuThread(TAny*) {
     SetPerfModes(s.show_fps, s.perf_log ? perf_log_mode : 0);
     if (s.cpu_profile && !profile::Running()) profile::Start(0);
     if (!s.cpu_profile && profile::Running()) profile::Stop();
+    audio::SetVolume(s.volume);
     LogEvent("menu settings",
-             s.show_fps | (s.perf_log ? 4 : 0) | (s.cpu_profile ? 8 : 0));
+             s.show_fps | (s.perf_log ? 4 : 0) | (s.cpu_profile ? 8 : 0) | s.volume << 4);
   };
   SetBottomVisible(controls.ShowsBottom());
   presenter->Draw(layout, menu, {}, {}, controls);
@@ -948,11 +967,14 @@ TInt GpuThread(TAny*) {
         case display::WindowInputKind::kKeyDown:
         case display::WindowInputKind::kKeyUp: {
           const bool down = in.kind == display::WindowInputKind::kKeyDown;
-          if (in.scan_code == EStdKeyIncVolume ||
-              in.scan_code == EStdKeyDecVolume) {
-            if (down) {
-              audio::VolumeKey(in.scan_code == EStdKeyIncVolume ? 1 : -1);
-            }
+          const input::HardKey hard =
+              in.scan_code == EStdKeyIncVolume       ? input::HardKey::kVolumeUp
+              : in.scan_code == EStdKeyDevice7       ? input::HardKey::kCameraShutter
+              : in.scan_code == EStdKeyApplication19 ? input::HardKey::kCameraFocus
+                                                     : input::HardKey::kCount;
+          if (hard != input::HardKey::kCount || in.scan_code == EStdKeyDecVolume) {
+            if (!in.repeats) LogEvent(down ? "hard key down" : "hard key up", in.scan_code);
+            if (hard != input::HardKey::kCount && !menu.IsOpen()) input::SetHardKey(hard, down);
           } else if (in.scan_code == EStdKeyNo) {
             LogEvent(down ? "end down" : "end up", in.repeats);
             if (down && in.repeats == 0) end_signal();
@@ -1003,14 +1025,12 @@ TInt GpuThread(TAny*) {
           break;
         case display::WindowInputKind::kFocusGained:
           LogEvent("focus gained");
-          capture_end_key(true);
-          audio::VolumeFocus(true);
+          capture_keys(true);
           gPerfGauges.unfocused = 0;
           break;
         case display::WindowInputKind::kFocusLost:
           LogEvent("focus lost");
-          capture_end_key(false);
-          audio::VolumeFocus(false);
+          capture_keys(false);
           call_held = false;
           controls.Cancel();
           input::ReleaseKeys();

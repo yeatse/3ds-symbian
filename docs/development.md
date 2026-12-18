@@ -43,7 +43,7 @@ M5 发布收尾，按顺序：
 | 分析器输出 | `~/Developer/oot3d-local/generated/` |
 | 真机日志、各版本归档 | `~/Developer/oot3d-local/m4-phone-1212/full04NN/`（下文称 `$PHONE`） |
 | Python 环境 | `~/.venvs/oot3d`（`scripts/setup.sh` 创建） |
-| Symbian SDK / CLI | `~/symbian-sdk`、`~/.venvs/symbian`（symbian-platform 0.3.3，clang/lld，直接产出 E32 和 SIS）。显示库用本机 `symbian-platform` 工作树重建过，加了 `CaptureKey`、`ReleaseCapturedKeys` 和 `kEndKeyClose`；原版备份在 `~/symbian-sdk-backup-0.3.3-display` |
+| Symbian SDK / CLI | `~/symbian-sdk`、`~/.venvs/symbian`（symbian-platform 0.3.3，clang/lld，直接产出 E32 和 SIS）。显示库用本机 `symbian-platform` 工作树重建过，加了 `CaptureKey`、`ReleaseCapturedKeys` 和 `kEndKeyClose`；`~/symbian-sdk/cmake/guest_volume_keys.*` 换成了带 `OpenVolumeKeyEventsL` 的版本。原版备份在 `~/symbian-sdk-backup-0.3.3-display`（`cmake/` 下是音量键的两个文件） |
 | EKA2L1 源码和构建 | `~/Developer/Repo/EKA2L1`，构建在 `build/host` |
 | 桌面模拟器数据 | `$EKA2L1_HOME`（`m4-phone-1212/desktop`），RM-807 固件，日志和 E 盘在其 `Library/Application Support/EKA2L1/` 下 |
 

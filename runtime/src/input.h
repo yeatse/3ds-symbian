@@ -26,6 +26,13 @@ enum Button : std::uint32_t {
 // game does not see.
 bool Key(int scan_code, bool down);
 
+// Phone keys held as 3DS buttons: volume up is L, the camera key R. Each
+// source is tracked apart, so releasing one leaves the others held.
+enum class HardKey { kVolumeUp, kVolumeUpRemote, kCameraFocus, kCameraShutter, kCount };
+void SetHardKey(HardKey key, bool down);
+// RemCon may report a short press as one click: it holds for a few samples.
+void ClickHardKey(HardKey key);
+
 // A bottom-screen touch in its 320x240 pixels; `down` false lifts it.
 void Touch(bool down, int x, int y);
 

@@ -89,4 +89,25 @@ int main() {
   assert(Snapshot().buttons == kA);
   c.Cancel();
   assert(!Snapshot().buttons);
+
+  // Phone keys: each source holds its button on its own; a click lasts four
+  // samples.
+  SetHardKey(HardKey::kVolumeUp, true);
+  SetHardKey(HardKey::kVolumeUpRemote, true);
+  SetHardKey(HardKey::kVolumeUp, false);
+  assert(Snapshot().buttons == kL);
+  SetHardKey(HardKey::kVolumeUpRemote, false);
+  SetHardKey(HardKey::kCameraFocus, true);
+  SetHardKey(HardKey::kCameraShutter, true);
+  SetHardKey(HardKey::kCameraShutter, false);
+  assert(Snapshot().buttons == kR);
+  SetHardKey(HardKey::kCameraFocus, false);
+  assert(!Snapshot().buttons);
+  ClickHardKey(HardKey::kVolumeUpRemote);
+  for (int i = 0; i < 4; ++i) assert(Snapshot().buttons == kL);
+  assert(!Snapshot().buttons);
+  SetHardKey(HardKey::kCameraShutter, true);
+  ClickHardKey(HardKey::kVolumeUpRemote);
+  ReleaseKeys();
+  assert(!Snapshot().buttons);
 }

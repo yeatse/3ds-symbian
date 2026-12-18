@@ -4,8 +4,6 @@
 #include <cstring>
 #include <initializer_list>
 
-#include "audio/audio_out.h"
-#include "audio/volume.h"
 
 namespace oot3d::gpu {
 namespace {
@@ -25,7 +23,7 @@ enum SpriteId {
   kSpriteBase, kSpriteKnob, kSpriteKnobDown,
   kSpriteBtn, kSpriteBtnDown = kSpriteBtn + 4,  // A, B, X, Y
   kSpriteL = kSpriteBtnDown + 4, kSpriteLDown, kSpriteR, kSpriteRDown, kSpriteStart, kSpriteStartDown,
-  kSpriteEye, kSpriteEyeOff, kSpriteVolOn, kSpriteVolOff, kSpriteCount
+  kSpriteEye, kSpriteEyeOff, kSpriteCount
 };
 
 constexpr Sprite kSprites[kSpriteCount] = {
@@ -35,7 +33,6 @@ constexpr Sprite kSprites[kSpriteCount] = {
     {0, 238, 72, 36},   {72, 238, 72, 36}, {144, 238, 72, 36}, {0, 274, 72, 36},
     {72, 274, 56, 30},  {128, 274, 56, 30},
     {216, 130, 32, 32}, {216, 162, 32, 32},
-    {184, 274, 8, 18},  {192, 274, 8, 18},
 };
 
 struct V2 {
@@ -136,11 +133,6 @@ Texel Shade(int sprite, V2 p, float w, float h) {
                     sprite == kSpriteLDown || sprite == kSpriteRDown || sprite == kSpriteStartDown;
   float edge;  // signed distance of the control's outline
   switch (sprite) {
-    case kSpriteVolOn:
-    case kSpriteVolOff:
-      t.Over(0, 0.3f * Cover(RoundBox(p, 4, 9, 2) - 1));
-      t.Over(1, (sprite == kSpriteVolOn ? 0.9f : 0.3f) * Cover(RoundBox(p, 3, 8, 1.5f)));
-      return t;
     case kSpriteL: case kSpriteLDown: case kSpriteR: case kSpriteRDown: case kSpriteStart: case kSpriteStartDown:
       edge = RoundBox(p, w / 2 - 3, h / 2 - 3, h / 2 - 3);
       break;
@@ -224,12 +216,6 @@ void PadOverlay::Draw(const Controls& controls, bool sideways) {
     quad(pad.buttons & c.button ? kSpriteStartDown : kSpriteStart, c.x, c.y);
   }
   if (controls.Place(Hide, &c)) quad(controls.Hidden() ? kSpriteEyeOff : kSpriteEye, c.x, c.y);
-  const int volume = audio::VolumeIndicator();
-  if (volume >= 0) {
-    for (int i = 0; i < audio::Volume::kSteps; ++i) {
-      quad(i < volume ? kSpriteVolOn : kSpriteVolOff, 266 + 12 * i, 22);
-    }
-  }
   glBindBuffer(GL_ARRAY_BUFFER, buffer_);
   if (n != count_ || std::memcmp(v, vertices_, n * sizeof(GLfloat)) != 0) {
     std::memcpy(vertices_, v, n * sizeof(GLfloat));
