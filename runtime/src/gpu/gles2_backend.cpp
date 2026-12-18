@@ -486,9 +486,6 @@ class Presenter {
     glUseProgram(program_);
     glUniform1i(glGetUniformLocation(program_, "u_tex"), 0);
     pad_.Init(pixels_);
-    if (PerfHudMode() > 0) {
-      hud_.Init(pixels_);
-    }
   }
 
   void SetHudLines(const char* line1, const char* line2) {
@@ -524,7 +521,15 @@ class Presenter {
     }
     glViewport(0, 0, layout.window_w, layout.window_h);
     pad_.Draw(controls, layout.sideways);
-    if (PerfHudMode() > 0) {
+    // The menu can switch the HUD on long after startup.
+    const bool hud = PerfHudMode() > 0;
+    if (hud && !hud_shown_) {
+      if (!hud_ready_) hud_.Init(pixels_);
+      hud_ready_ = true;
+      hud_line1_[0] = hud_line2_[0] = '\0';
+    }
+    hud_shown_ = hud;
+    if (hud) {
       hud_.Draw(hud_line1_, hud_line2_, layout.sideways);
     }
     menu_.Draw(menu, layout.sideways);
@@ -535,6 +540,8 @@ class Presenter {
   PadOverlay pad_;
   MenuOverlay menu_;
   PerfHud hud_;
+  bool hud_ready_ = false;
+  bool hud_shown_ = false;
   char hud_line1_[64]{};
   char hud_line2_[64]{};
   static GLuint NewTexture(uint32_t columns) {
