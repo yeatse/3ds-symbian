@@ -17,6 +17,7 @@
 #include "audio/audio_out.h"
 #include "controls.h"
 #include "cpu_profile.h"
+#include "end_key.h"
 #include "menu.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/frame_skip.h"
@@ -40,6 +41,9 @@ namespace display = symbian::api::display;
 constexpr uint32_t kQueueSlots = 64;
 constexpr int kOverlayKey = 0xA4;  // EStdKeyDevice0, the left soft key
 constexpr TInt kPollUs = 8000;
+// Above the phone application's capture of the End key; held only while
+// the game is in front.
+constexpr int kEndKeyCapturePriority = 0x7FFFFFFF;
 // Deferred swap: swap once no command has arrived for this long.
 constexpr TInt kIdleSwapUs = 2000;
 
@@ -247,6 +251,12 @@ void Check(const absl::Status& status, const char* what) {
 // E:\oot3d\events.log: End key, focus and close events with their times,
 // to learn what the phone does around the End key. Rare, so each line is
 // flushed.
+int64_t UptimeMs() {
+  TTime now;
+  now.UniversalTime();
+  return (now.Int64() - gStartUs) / 1000;
+}
+
 void LogEvent(const char* what, int detail = 0) {
   static RFs fs;
   static RFile file;
@@ -261,11 +271,9 @@ void LogEvent(const char* what, int detail = 0) {
     }
     open = true;
   }
-  TTime now;
-  now.UniversalTime();
-  char line[96];
+  char line[160];
   const int n = std::snprintf(line, sizeof(line), "%lld ms frame %u %s %d\n",
-                              static_cast<long long>((now.Int64() - gStartUs) / 1000),
+                              static_cast<long long>(UptimeMs()),
                               static_cast<unsigned>(gFrames), what, detail);
   file.Write(TPtrC8(reinterpret_cast<const TUint8*>(line), n));
   file.Flush();
@@ -718,6 +726,30 @@ TInt GpuThread(TAny*) {
   layout.Update(size->width, size->height);
   input::Controls controls;
   menu::Menu menu;
+  input::EndKeyPolicy end_key;
+  // Held only while in front: a captured key arrives even in the
+  // background, and the phone application needs the End key in a call.
+  bool end_captured = false;
+  auto capture_end_key = [&](bool capture) {
+    if (!capture) {
+      if (end_captured) (*window)->ReleaseCapturedKeys();
+      end_captured = false;
+      return;
+    }
+    if (end_captured) return;
+    // Needs SwEvent; the phone application holds the End key otherwise.
+    const absl::Status captured =
+        (*window)->CaptureKey(EStdKeyNo, EKeyNo, kEndKeyCapturePriority);
+    end_captured = captured.ok();
+    if (!captured.ok()) {
+      RDebug::Printf("OOT3D End key capture: %.*s",
+                     static_cast<int>(captured.message().size()),
+                     captured.message().data());
+    }
+    LogEvent(captured.ok() ? "end capture ok" : "end capture refused",
+             static_cast<int>(captured.code()));
+  };
+  capture_end_key(true);
   // perf_log's mode from the config file, or 1, for switching it back on.
   const int perf_log_mode = PerfLogMode() ? PerfLogMode() : 1;
   bool call_held = false;
@@ -725,6 +757,14 @@ TInt GpuThread(TAny*) {
     controls.Cancel();
     input::ReleaseKeys();
     menu.Open({PerfHudMode(), PerfLogMode() > 0, profile::Running()});
+  };
+  auto end_signal = [&] {
+    if (!end_key.Signal(UptimeMs())) return;
+    if (menu.IsOpen()) {
+      menu.Close();
+    } else {
+      open_menu();
+    }
   };
   auto quit = [&] {
     gAborting.store(true, std::memory_order_relaxed);
@@ -866,13 +906,7 @@ TInt GpuThread(TAny*) {
             }
           } else if (in.scan_code == EStdKeyNo) {
             LogEvent(down ? "end down" : "end up", in.repeats);
-            if (down && in.repeats == 0) {
-              if (menu.IsOpen()) {
-                menu.Close();
-              } else {
-                open_menu();
-              }
-            }
+            if (down && in.repeats == 0) end_signal();
           } else if (menu.IsOpen()) {
             if (down) apply_menu(menu.Key(in.scan_code));
           } else if (in.scan_code == EStdKeyYes) {
@@ -914,13 +948,19 @@ TInt GpuThread(TAny*) {
           LogEvent("close requested");
           quit();
           return KErrNone;
+        case display::WindowInputKind::kEndKeyClose:
+          LogEvent("end close request");
+          end_signal();
+          break;
         case display::WindowInputKind::kFocusGained:
           LogEvent("focus gained");
+          capture_end_key(true);
           audio::VolumeFocus(true);
           gPerfGauges.unfocused = 0;
           break;
         case display::WindowInputKind::kFocusLost:
           LogEvent("focus lost");
+          capture_end_key(false);
           audio::VolumeFocus(false);
           call_held = false;
           controls.Cancel();

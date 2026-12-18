@@ -16,7 +16,7 @@
 | oot3d.reloc | 413,324 |
 | oot3d.patch | 3,260 |
 
-请勿分享游戏数据、导出文件和存档。自签名证书名为 `OoT3D Local Test`，系统可能提示发布者未经验证。若看到设备不兼容或证书错误，请记录准确提示、手机日期和固件版本。包内已声明 Symbian^3、Symbian Belle、Nokia 808 PureView 三个兼容目标，实际测试对象是 808。
+请勿分享游戏数据、导出文件和存档。安装包不签名，并声明了 `SwEvent` 能力（用来抢挂断键），所以手机必须已破解、允许安装未签名且带系统能力的包。若看到设备不兼容或证书错误，请记录准确提示和固件版本。包内已声明 Symbian^3、Symbian Belle、Nokia 808 PureView 三个兼容目标，实际测试对象是 808。
 
 ## 操作与检查
 
@@ -32,8 +32,8 @@
 平时关着玩，突然卡顿时打开 Perf log，卡顿过去后再关掉。一次运行里第一次打开 Perf log 会覆盖旧的 `perf.csv`，之后再打开接着写；每次打开
 CPU profile 都会覆盖 `profile.bin`。也可以在 `E:\Private\E56EBA06\config.ini`（或 `E:\oot3d\config.ini`）写 `show_fps=1`、`perf_log=1`
 让它们从启动起就打开。全部选项见[开发主线](docs/development.md#配置项)。取日志前用菜单的 Quit game 退出游戏。
-`E:\oot3d\events.log` 记录挂断键、焦点和关闭事件的时间，用来确认挂断键按下后手机会不会把游戏切到后台。异常退出时另取 `E:\oot3d\fatal.txt` 和 `fail_gl.*`：程序自己检查出的错误和 CPU 故障（0.4.88 起）都写在 `fatal.txt` 里，后者在 Mac 上用 `tools/resolve_crash.py fatal.txt --elf oot3d.elf` 解析，ELF 要用同一版本的归档。
+`E:\oot3d\events.log` 记录抢挂断键的结果，以及挂断键、挂断键关闭请求、焦点和关闭事件的时间，用来确认挂断键在手机上的实际行为。异常退出时另取 `E:\oot3d\fatal.txt` 和 `fail_gl.*`：程序自己检查出的错误和 CPU 故障（0.4.88 起）都写在 `fatal.txt` 里，后者在 Mac 上用 `tools/resolve_crash.py fatal.txt --elf oot3d.elf` 解析，ELF 要用同一版本的归档。
 
 ## 在 Mac 重新打包
 
-在仓库根目录运行 `scripts/phone_build.sh [输出目录]`，版本号和归档要求见[开发主线](docs/development.md#打包)。脚本复用本机 SDK 的 `oot3d-phone` 身份，首次运行会创建它。签名前添加设备列表，签名后从磁盘复核目标、CRC、证书、签名和原始载荷。私钥仅留在本机。构建脚本不复制游戏文件。
+在仓库根目录运行 `scripts/phone_build.sh [输出目录]`，版本号和归档要求见[开发主线](docs/development.md#打包)。脚本给 SDK 生成的未签名包加上设备列表，再从磁盘复核目标、CRC 和原始载荷，不签名。构建脚本不复制游戏文件。

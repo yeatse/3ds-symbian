@@ -41,7 +41,7 @@ M5 发布收尾，按顺序：
 | 分析器输出 | `~/Developer/oot3d-local/generated/` |
 | 真机日志、各版本归档 | `~/Developer/oot3d-local/m4-phone-1212/full04NN/`（下文称 `$PHONE`） |
 | Python 环境 | `~/.venvs/oot3d`（`scripts/setup.sh` 创建） |
-| Symbian SDK / CLI | `~/symbian-sdk`、`~/.venvs/symbian`（symbian-platform 0.3.3，clang/lld，直接产出 E32 和 SIS） |
+| Symbian SDK / CLI | `~/symbian-sdk`、`~/.venvs/symbian`（symbian-platform 0.3.3，clang/lld，直接产出 E32 和 SIS）。显示库用本机 `symbian-platform` 工作树重建过，加了 `CaptureKey`、`ReleaseCapturedKeys` 和 `kEndKeyClose`；原版备份在 `~/symbian-sdk-backup-0.3.3-display` |
 | EKA2L1 源码和构建 | `~/Developer/Repo/EKA2L1`，构建在 `build/host` |
 | 桌面模拟器数据 | `$EKA2L1_HOME`（`m4-phone-1212/desktop`），RM-807 固件，日志和 E 盘在其 `Library/Application Support/EKA2L1/` 下 |
 
@@ -121,8 +121,8 @@ tests/dsp_arm_run.py     # 混音核心编成 ARMv6 在 Unicorn 上跑，count()
 ## 打包
 
 1. 递增 `runtime/symbian.toml` 的版本号。
-2. `scripts/phone_build.sh "$PHONE/full04NN"`：构建，把 E32 堆上限改成 128 MiB，签名，加上三个设备兼容目标并复核。
-   签名身份 `oot3d-phone` 只在本机。
+2. `scripts/phone_build.sh "$PHONE/full04NN"`：构建，把 E32 堆上限改成 128 MiB，加上三个设备兼容目标并复核。
+   包不签名：可执行文件带 `SwEvent`，自签名证书本来就装不上。
 3. 归档同次构建的 `runtime/.symbian/build/oot3d.elf`，把 SISX 复制到 `~/Downloads/OoT3D-0.4.NN/`。
 
-用户在真机上覆盖安装即可，数据文件不变时不用重传。取日志前要从任务管理器正常退出游戏：挂机键只是退后台，CSV 可能没刷完。
+用户在真机上覆盖安装即可，数据文件不变时不用重传。取日志前用挂断键菜单的 Quit game 退出游戏。

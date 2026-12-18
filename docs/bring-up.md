@@ -118,10 +118,14 @@ capstone 5.0.7 把 `bx lr` 当成不读 LR、把 `svc` 当成写 LR，解码器�
   在签名前补上并复核（D25）。
 - 启动时图形初始化与镜像读取并行，进入客体前等待两者就绪。
 - 拨号键和左软键在只上屏、只下屏、上下并排三种布局间轮换。系统发出关闭请求时才退出，先销毁 EGL 上下文和窗口。
-- 挂断键（`EStdKeyNo`，0xC5）按下时打开菜单，取代 D84 的“完全交给系统”。SDK 的窗口封装是裸 Window Server 客户端，
-  只把 `KAknShutOrHideApp` 和 AppArc 关机事件当成关闭请求，Avkon 的 `KAknUidValueEndKeyCloseEvent` 会被丢掉，所以
-  应用现在拦不住它。按下和抬起事件能收到；系统随后会不会切到后台看 `events.log`。菜单用手机自带字体（Series 60 Sans，
-  抗锯齿）画进 Gray256 位图，再和面板合成为亮度+透明度纹理，只在菜单变化时重画。SDK 的 E32 写出器最多接受 16 个导入 DLL，
+- 挂断键开关菜单。808 上挂断键归电话应用：0.4.93 真机按下后游戏收不到任何按键事件，只有 `focus lost`，主屏被切到前面。
+  Avkon 应用收到 `KAknUidValueEndKeyCloseEvent`（0x101F87F0）后自己转成 `KAknShutOrHideApp` 隐藏或关闭（`AknAppUi.cpp`），
+  切主屏则是系统另做的。0.4.94 起游戏声明 `SwEvent`、包不签名，在前台时用最高优先级抢挂断键（Window Server 对
+  `CaptureKey` 一律要求 `SwEvent`，见 `GROUPWIN.CPP`；没有这项能力时模拟器返回 -46），失去焦点就释放，
+  否则通话中挂断键会被游戏吃掉。SDK（本机 `symbian-platform`，只重建了显示库）为此新增 `CaptureKey`、`ReleaseCapturedKeys`，
+  并把 Avkon 的关闭请求交给应用（`kEndKeyClose`）。同一次按下的按键和关闭请求在 0.5 秒内只算一次（`end_key.h`）。
+  不做“失去焦点就切回前台”：分不清是挂断键造成的，还是用户自己切走的。
+  菜单用手机自带字体（Series 60 Sans，抗锯齿）画进 Gray256 位图，再和面板合成为亮度+透明度纹理，只在菜单变化时重画。SDK 的 E32 写出器最多接受 16 个导入 DLL，
   所以不链接 `gdi.dll`：`TFontSpec` 手工清零构造，宽度和字体度量走 `CFbsFont`。
 
 ## EKA2L1 的已知差异

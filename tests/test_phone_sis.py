@@ -1,31 +1,6 @@
-import subprocess
-
 import pytest
 
 import phone_sis as sis
-
-
-@pytest.fixture(scope="module")
-def identity(tmp_path_factory):
-    path = tmp_path_factory.mktemp("identity")
-    key = path / "test.key"
-    cert = path / "test.cer"
-    sis.openssl(
-        "req",
-        "-x509",
-        "-nodes",
-        "-newkey",
-        "rsa:2048",
-        "-days",
-        "1",
-        "-subj",
-        "/CN=Packaging test",
-        "-keyout",
-        key,
-        "-out",
-        cert,
-    )
-    return key, cert
 
 
 @pytest.fixture
@@ -42,11 +17,10 @@ def package():
     return sis.assemble(parts, b"test")
 
 
-def test_targets_and_signature(package, identity):
-    key, cert = identity
-    signed = sis.sign(package, key, cert)
-    sis.verify(signed, package, cert)
-    parts, data = sis.unpack(signed, signed=True)
+def test_targets(package):
+    out = sis.add_targets(package)
+    sis.verify(out, package)
+    parts, data = sis.unpack(out, sis.TARGETS)
     assert data == b"test"
     targets, deps = sis.fields(parts[17], 2, 2)
     assert deps == sis.word(18)
@@ -61,24 +35,17 @@ def test_targets_and_signature(package, identity):
         rest = rest[4 + length :]
     assert not rest
     with pytest.raises(ValueError):
-        sis.sign(signed, key, cert)
+        sis.add_targets(out)
 
 
-def test_tampering(package, identity):
-    key, cert = identity
-    signed = sis.sign(package, key, cert)
-    parts, data = sis.unpack(signed, signed=True)
+def test_tampering(package):
+    out = sis.add_targets(package)
+    parts, data = sis.unpack(out, sis.TARGETS)
     with pytest.raises(ValueError, match="original"):
-        sis.verify(sis.assemble(parts, data + b"!"), package, cert)
+        sis.verify(sis.assemble(parts, data + b"!"), package)
     parts[17] = sis.prerequisites({0x2003AB64: "Nokia"})
     with pytest.raises(ValueError, match="target"):
-        sis.verify(sis.assemble(parts, data), package, cert)
-    parts[17] = sis.prerequisites(sis.TARGETS)
-    sigs, chain = sis.fields(parts[39], 2, 22)
-    sigs = sigs[:-1] + bytes([sigs[-1] ^ 1])
-    parts[39] = sis.field(2, sigs) + sis.field(22, chain)
-    with pytest.raises(subprocess.CalledProcessError):
-        sis.verify(sis.assemble(parts, data), package, cert)
+        sis.verify(sis.assemble(parts, data), package)
 
 
 @pytest.mark.parametrize("offset", [0, 12, 20, 32, 44, 67, -1])

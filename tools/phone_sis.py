@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Add RM-807 targets to the SDK's unsigned OoT3D SIS, then sign and check."""
+"""Add RM-807 targets to the SDK's unsigned OoT3D SIS and check the result.
+
+The package stays unsigned: SwEvent is not a user capability, so the phone
+must accept unsigned packages anyway.
+"""
 
 import argparse
 import binascii
 import hashlib
 import struct
-import subprocess
-import tempfile
 from pathlib import Path
 
 UID = 0xE56EBA06
@@ -15,7 +17,6 @@ TARGETS = {
     0x2003A678: "Symbian Belle",
     0x2003AB64: "Nokia 808 PureView",
 }
-RSA_SHA1 = "1.2.840.113549.1.1.5"
 
 
 def word(n):
@@ -69,7 +70,7 @@ def header():
     return uids + crc(uids[::2]) + crc(uids[1::2])
 
 
-def unpack(package, signed=False):
+def unpack(package, targets=None):
     """Reject any change to the SDK's expected controller layout."""
     if package[:16] != header():
         raise ValueError("Wrong SIS UID or UID checksum")
@@ -80,104 +81,53 @@ def unpack(package, signed=False):
     if compressed[:12] != struct.pack("<IQ", 0, len(compressed[12:])):
         raise ValueError("Expected uncompressed SDK controller")
     (controller,) = fields(compressed[12:], 13)
-    order = [14, 16, 15, 17, 19, 28] + ([39] if signed else []) + [40]
+    order = [14, 16, 15, 17, 19, 28, 40]
     parts = dict(zip(order, fields(controller, *order), strict=True))
     if not parts[14].startswith(field(9, word(UID))) or parts[40] != word(0):
         raise ValueError("Unexpected package identity or data index")
-    if parts[17] != prerequisites(TARGETS if signed else {}):
+    if parts[17] != prerequisites(targets or {}):
         raise ValueError("Unexpected target devices or dependencies")
     return parts, payload
 
 
-def prefix(parts):
-    return b"".join(field(i, parts[i]) for i in (14, 16, 15, 17, 19, 28))
-
-
 def assemble(parts, payload):
-    body = prefix(parts)
-    if 39 in parts:
-        body += field(39, parts[39])
-    controller = field(13, body + field(40, parts[40]))
+    body = b"".join(field(i, parts[i]) for i in (14, 16, 15, 17, 19, 28, 40))
+    controller = field(13, body)
     packed = field(3, struct.pack("<IQ", 0, len(controller)) + controller)
     data = field(30, payload)
     checks = field(34, crc(packed)) + field(35, crc(data))
     return header() + field(12, checks + packed + data)
 
 
-def openssl(*args, data=b""):
-    return subprocess.run(
-        ["openssl", *args], input=data, stdout=subprocess.PIPE, check=True
-    ).stdout
-
-
-def algorithm():
-    return field(38, field(1, RSA_SHA1.encode("utf-16le")))
-
-
-def sign(unsigned, key, cert):
-    """Cover the controller from SISInfo through SISInstallBlock."""
+def add_targets(unsigned):
     parts, payload = unpack(unsigned)
     parts[17] = prerequisites(TARGETS)
-    signature = openssl("dgst", "-sha1", "-sign", key, data=prefix(parts))
-    der = openssl("x509", "-in", cert, "-outform", "der")
-    parts[39] = array(36, [algorithm() + field(37, signature)]) + field(
-        22, field(37, der)
-    )
     return assemble(parts, payload)
 
 
-def verify(signed, unsigned, cert):
-    """Check the actual signed fields against the unsigned SDK artifact."""
-    parts, payload = unpack(signed, signed=True)
-    signatures, chain = fields(parts.pop(39), 2, 22)
+def verify(package, unsigned):
+    """Check the written package against the SDK artifact it came from."""
+    parts, payload = unpack(package, TARGETS)
     parts[17] = prerequisites({})
     if assemble(parts, payload) != unsigned:
         raise ValueError("Package differs from original SDK input")
-    parts[17] = prerequisites(TARGETS)
-    (der,) = fields(chain, 37)
-    if der != openssl("x509", "-in", cert, "-outform", "der"):
-        raise ValueError("Wrong signer")
-    (record,) = fields(signatures, 36)
-    algo, signature = fields(record, 38, 37)
-    if field(38, algo) != algorithm():
-        raise ValueError("Wrong SIS signature algorithm")
-    with tempfile.TemporaryDirectory() as tmp:
-        pub = Path(tmp) / "pub.pem"
-        sig = Path(tmp) / "signature"
-        pub.write_bytes(
-            openssl("x509", "-inform", "der", "-pubkey", "-noout", data=der)
-        )
-        sig.write_bytes(signature)
-        openssl(
-            "dgst",
-            "-sha1",
-            "-verify",
-            pub,
-            "-signature",
-            sig,
-            data=prefix(parts),
-        )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("unsigned", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--identity", type=Path, required=True)
     parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
     unsigned = args.unsigned.read_bytes()
-    cert = args.identity / "signing.cer"
     if not args.verify_only:
-        signed = sign(unsigned, args.identity / "signing.key", cert)
-        verify(signed, unsigned, cert)
         with args.output.open("xb") as out:
-            out.write(signed)
-    signed = args.output.read_bytes()
-    verify(signed, unsigned, cert)
+            out.write(add_targets(unsigned))
+    package = args.output.read_bytes()
+    verify(package, unsigned)
     for uid, name in TARGETS.items():
         print(f"Target 0x{uid:08X} {name}")
-    print(f"{hashlib.sha256(signed).hexdigest()}  {args.output}")
+    print(f"{hashlib.sha256(package).hexdigest()}  {args.output}")
 
 
 if __name__ == "__main__":
