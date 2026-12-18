@@ -61,9 +61,8 @@ case $cmd in
     emu install "${2:-}"
     emu start; sleep 45
     emu key rsk; sleep 4; emu key rsk; sleep 5          # title, file select
-    emu key lsk; sleep 2; emu touch 255 320; sleep 3    # bottom screen: save 1
-    emu touch 160 318; sleep 2; emu key lsk; sleep 1    # layouts: stacked,
-    emu key lsk; sleep 59                               # then top again
+    emu key lsk; sleep 2; emu touch 127 320; sleep 3    # stacked: save 1
+    emu touch 79 319; sleep 2; emu key lsk; sleep 60    # start, top only
     emu shot "$name"
     emu stop; sleep 4
     cp "$drive/oot3d/perf.csv" "$out/$name.csv" 2>/dev/null || true

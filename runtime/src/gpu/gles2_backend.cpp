@@ -406,8 +406,7 @@ struct Layout {
   bool sideways = false;
   int view_w = 0;
   int view_h = 0;
-  Rect top{};     // each screen alone, fitted to the view
-  Rect bottom{};
+  Rect top{};  // the top screen alone, fitted to the view
   Rect top_stacked{};  // both, top above bottom, centered together
   Rect bottom_stacked{};
   input::ScreenLayout mode = input::ScreenLayout::Top;
@@ -419,7 +418,6 @@ struct Layout {
     view_w = sideways ? height : width;
     view_h = sideways ? width : height;
     top = Fit(kTopColumns, kColumn);
-    bottom = Fit(kBottomColumns, kColumn);
     // 400 x 480 of 3DS pixels scaled to the view height (or width).
     int unit = view_h;  // pixels per 480 3DS lines
     if (unit * 400 > view_w * 480) unit = view_w * 480 / 400;
@@ -432,9 +430,7 @@ struct Layout {
   const Rect& TopRect() const {
     return mode == input::ScreenLayout::Stacked ? top_stacked : top;
   }
-  const Rect& BottomRect() const {
-    return mode == input::ScreenLayout::Stacked ? bottom_stacked : bottom;
-  }
+  const Rect& BottomRect() const { return bottom_stacked; }
 
   Rect Fit(int w, int h) const {
     int fw = view_w;
@@ -513,9 +509,7 @@ class Presenter {
     }
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
-    if (controls.ShowsTop()) {
-      DrawScreen(layout, layout.TopRect(), top, 0, kTopColumns);
-    }
+    DrawScreen(layout, layout.TopRect(), top, 0, kTopColumns);
     if (controls.ShowsBottom()) {
       DrawScreen(layout, layout.BottomRect(), bottom, 1, kBottomColumns);
     }

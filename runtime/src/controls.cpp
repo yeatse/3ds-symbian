@@ -13,8 +13,7 @@ constexpr int kSlop = 10;
 constexpr float kDead = 3, kFull = 48;
 
 // Controls around the game screen: the stick and the A/B/X/Y diamond sit
-// mirrored at mid height. The bottom screen layout keeps its 480 x 360
-// picture clear and drops the stick, X and Y.
+// mirrored below mid height.
 constexpr int kDiamondX = 640 - kStickHomeX, kDiamondY = kStickHomeY, kDiamondStep = 46;
 constexpr Control kAround[] = {
     {A, kDiamondX + kDiamondStep, kDiamondY, 48, 48, kA},
@@ -25,12 +24,6 @@ constexpr Control kAround[] = {
     {Start, 640 - 36, 342, 50, 24, kStart},
     {Hide, 36, 342, 26, 26, 0},
     {Stick, kStickHomeX, kStickHomeY, 2 * kStickRadius, 2 * kStickRadius, 0},
-};
-constexpr Control kBesideBottom[] = {
-    {A, 606, 144, 48, 48, kA},     {B, 606, 216, 48, 48, kB},
-    {L, 42, 34, 60, 28, kL},       {R, 598, 34, 60, 28, kR},
-    {Start, 640 - 36, 342, 50, 24, kStart},
-    {Hide, 36, 342, 26, 26, 0},
 };
 
 template <int N>
@@ -59,8 +52,7 @@ bool Controls::Place(Icon icon, Control* out) const {
   if (hidden_ && icon != Hide) {
     return false;
   }
-  const bool found = layout_ == ScreenLayout::Bottom ? Find(kBesideBottom, icon, out)
-                                                     : Find(kAround, icon, out);
+  const bool found = Find(kAround, icon, out);
   if (found && icon == Stick) {
     out->x = stick_x_;
     out->y = stick_y_;
@@ -112,9 +104,8 @@ void Controls::Cancel() {
 
 void Controls::NextLayout() {
   Cancel();
-  layout_ = layout_ == ScreenLayout::Top      ? ScreenLayout::Bottom
-            : layout_ == ScreenLayout::Bottom ? ScreenLayout::Stacked
-                                              : ScreenLayout::Top;
+  layout_ = layout_ == ScreenLayout::Top ? ScreenLayout::Stacked
+                                         : ScreenLayout::Top;
 }
 
 void Controls::Pointer(Action action, int id, int x, int y, bool on_lcd, int bx,

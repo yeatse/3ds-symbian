@@ -7,8 +7,8 @@ namespace oot3d::input {
 
 enum class Action { Down, Move, Up };
 
-// The call key cycles through these; Top is the default.
-enum class ScreenLayout { Top, Bottom, Stacked };
+// The call key toggles between these; Top is the default.
+enum class ScreenLayout { Top, Stacked };
 
 enum Icon { A, B, X, Y, L, R, Start, Hide, Stick, Count };
 
@@ -37,8 +37,7 @@ class Controls {
   void NextLayout();
 
   ScreenLayout Layout() const { return layout_; }
-  bool ShowsTop() const { return layout_ != ScreenLayout::Bottom; }
-  bool ShowsBottom() const { return layout_ != ScreenLayout::Top; }
+  bool ShowsBottom() const { return layout_ == ScreenLayout::Stacked; }
   bool Hidden() const { return hidden_; }
 
   // Where `icon` sits in the current layout; false when it is not shown.

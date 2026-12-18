@@ -12,7 +12,7 @@ int main() {
   auto release = [&](int id) {
     c.Pointer(Action::Up, id, 0, 0);
   };
-  assert(c.Layout() == ScreenLayout::Top && c.ShowsTop() && !c.ShowsBottom());
+  assert(c.Layout() == ScreenLayout::Top && !c.ShowsBottom());
   assert(!Snapshot().buttons && !Snapshot().circle_x);
 
   // Stick: dead zone, proportional travel, full deflection on the rim.
@@ -54,30 +54,25 @@ int main() {
   assert(!Snapshot().buttons);
   c.Cancel();
 
-  // Bottom screen: touches on it reach the game, A and B sit beside it.
+  // Stacked: both screens, the full control set around them. Touches on
+  // the bottom screen reach the game, one finger at a time.
   c.NextLayout();
-  assert(c.Layout() == ScreenLayout::Bottom && !c.ShowsTop() && c.ShowsBottom());
+  assert(c.Layout() == ScreenLayout::Stacked && c.ShowsBottom());
+  assert(!Snapshot().buttons && !Snapshot().touch);
   Control placed;
-  assert(c.Place(A, &placed) && !c.Place(X, &placed) && !c.Place(Stick, &placed));
-  c.Pointer(Action::Down, 3, 180, 220, true, 33, 80);
-  c.Pointer(Action::Down, 4, 180, 220, true, 123, 21);
-  assert(Snapshot().touch && Snapshot().touch_x == 33);
+  assert(c.Place(X, &placed) && c.Place(Stick, &placed));
+  c.Pointer(Action::Down, 3, 320, 270, true, 160, 120);
+  c.Pointer(Action::Down, 4, 330, 280, true, 170, 130);
+  assert(Snapshot().touch && Snapshot().touch_x == 160);
   release(4);
   assert(Snapshot().touch);
-  press(1, 606, 144);
+  press(1, 582, 240);
   assert(Snapshot().buttons == kA && Snapshot().touch);
   c.Pointer(Action::Move, 3, 40, 180);
   assert(!Snapshot().touch && Snapshot().buttons == kA);
-  c.Pointer(Action::Move, 3, 100, 180, true, 10, 120);
+  c.Pointer(Action::Move, 3, 300, 260, true, 10, 120);
   assert(Snapshot().touch_x == 10);
-
-  // Stacked: both screens, the full control set around them.
-  c.NextLayout();
-  assert(c.Layout() == ScreenLayout::Stacked && c.ShowsTop() && c.ShowsBottom());
-  assert(!Snapshot().buttons && !Snapshot().touch);
-  assert(c.Place(X, &placed) && c.Place(Stick, &placed));
-  c.Pointer(Action::Down, 2, 320, 270, true, 160, 120);
-  assert(Snapshot().touch && Snapshot().touch_x == 160);
+  c.Cancel();
   press(0, kStickHomeX + 50, kStickHomeY);
   assert(Snapshot().circle_x == kCircleMax);
   c.Cancel();
