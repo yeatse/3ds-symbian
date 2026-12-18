@@ -53,6 +53,11 @@ void SetGlAbortHandler(GlAbortFn handler);
 // Records a glGetError that came back clean outside the renderer.
 void NoteGlClean();
 
+// Checks glGetError right after allocating GL storage; a failure report
+// names this allocation. `kind` must be a string literal.
+void CheckGlAlloc(const char* kind, std::uint32_t width, std::uint32_t height,
+                  std::uint32_t format, std::uint32_t bytes);
+
 struct GlFailureInfo {
   std::uint32_t draws = 0;
   std::uint32_t programs = 0;
@@ -84,6 +89,10 @@ struct GlFailureInfo {
   std::uint32_t index_bytes = 0;
   std::uint32_t texture_bytes = 0;
   std::uint32_t clean_check_draw = 0;  // draw count at the last clean glGetError
+  std::uint32_t texture_count = 0;
+  std::uint32_t allocations = 0;  // checked GL allocations so far
+  const char* alloc_kind = nullptr;  // the latest of them
+  std::uint32_t alloc_width = 0, alloc_height = 0, alloc_format = 0, alloc_bytes = 0;
   const char* vs_source = nullptr;
   const char* fs_source = nullptr;
   const char* info_log = nullptr;
@@ -93,5 +102,8 @@ GlFailureInfo LastGlFailureInfo();
 
 // Decodes a PICA texture into a GL texture bound to `unit`.
 void BindTexture(std::uint32_t unit, const std::uint32_t* regs);
+
+// Cached guest textures and their GL storage.
+void TextureCacheSize(std::uint32_t* count, std::uint32_t* bytes);
 
 }  // namespace oot3d::gpu

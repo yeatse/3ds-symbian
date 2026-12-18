@@ -55,6 +55,15 @@ target_link_libraries(oot3d PRIVATE
   "${SYMBIAN_SDK_PREFIX}/proxies/bitgdi/bitgdi.dso")
 set_target_properties(oot3d PROPERTIES SYMBIAN_HEAP_MAX 134217728)
 
+# Crash reports name the build they came from.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS symbian.toml)
+file(READ symbian.toml OOT3D_TOML)
+if(NOT OOT3D_TOML MATCHES "\nversion = [[]([0-9]+), ([0-9]+), ([0-9]+)[]]")
+  message(FATAL_ERROR "symbian.toml has no version")
+endif()
+target_compile_definitions(oot3d PRIVATE
+  OOT3D_VERSION="${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+
 target_compile_options(oot3d PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2>)
 
 # Thumb-1 cannot encode VFP operations and slows tight 32-bit inner loops.

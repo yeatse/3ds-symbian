@@ -412,6 +412,8 @@ Target& GetTarget(const uint32_t* regs) {
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                               GL_RENDERBUFFER, t.depth_rb);
   }
+  CheckGlAlloc("render target allocate", t.fb_width, t.fb_height, color_format,
+               t.fb_width * t.fb_height * 8);
   const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
   if (status != GL_FRAMEBUFFER_COMPLETE) {
     Fatal("render target incomplete", status);
@@ -1726,6 +1728,17 @@ void InvalidateGlState() { gGl.Invalidate(); }
 
 void NoteGlClean() { gCleanCheckDraw = gTotalDraws; }
 
+void CheckGlAlloc(const char* kind, uint32_t width, uint32_t height, uint32_t format,
+                  uint32_t bytes) {
+  ++gLastInfo.allocations;
+  gLastInfo.alloc_kind = kind;
+  gLastInfo.alloc_width = width;
+  gLastInfo.alloc_height = height;
+  gLastInfo.alloc_format = format;
+  gLastInfo.alloc_bytes = bytes;
+  CheckGl(kind);
+}
+
 void BindCachedTexture(uint32_t unit, bool cube, GLuint texture) {
   gGl.BindTexture(unit, cube, texture);
 }
@@ -1798,7 +1811,7 @@ GlFailureInfo LastGlFailureInfo() {
   info.vertex_bytes = gVertexBytes;
   info.vertex_buffers = static_cast<uint32_t>(gVertexBuffers.size());
   info.index_bytes = gIndexBytes;
-  info.texture_bytes = gPerfGauges.tex_vram_bytes;
+  TextureCacheSize(&info.texture_count, &info.texture_bytes);
   info.clean_check_draw = gCleanCheckDraw;
   return info;
 }

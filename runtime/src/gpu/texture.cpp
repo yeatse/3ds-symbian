@@ -378,6 +378,7 @@ void Upload(Entry& e, uint32_t face, GLenum target) {
   } else {
     glTexImage2D(face_target, 0, info.gl_format, e.key.width, e.key.height, 0,
                  info.gl_format, info.gl_type, gScratch.data());
+    CheckGlAlloc("texture allocate", e.key.width, e.key.height, e.key.format, face_bytes);
     e.allocated[face] = true;
     e.gpu_bytes += face_bytes;
     gTotalTexBytes += face_bytes;
@@ -404,6 +405,11 @@ GLenum Wrap(uint32_t mode, bool pot) {
 }
 
 }  // namespace
+
+void TextureCacheSize(uint32_t* count, uint32_t* bytes) {
+  *count = static_cast<uint32_t>(gTextures.size());
+  *bytes = gTotalTexBytes;
+}
 
 void EndTextureFrame() {
   if (gTotalTexBytes > kMaxTexBudgetBytes) {

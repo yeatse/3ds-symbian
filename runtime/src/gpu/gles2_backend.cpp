@@ -92,7 +92,7 @@ struct GpuMemory {
 
 GpuMemory QueryGpuMemory() {
   GpuMemory m;
-  const auto query = reinterpret_cast<PFNEGLQUERYPROFILINGDATANOKPROC>(
+  static const auto query = reinterpret_cast<PFNEGLQUERYPROFILINGDATANOKPROC>(
       eglGetProcAddress("eglQueryProfilingDataNOK"));
   const EGLDisplay display = eglGetCurrentDisplay();
   if (!query || display == EGL_NO_DISPLAY) return m;
@@ -125,6 +125,51 @@ GpuMemory QueryGpuMemory() {
   return m;
 }
 
+// GPU memory and cache sizes every 32 frames, for the trend before a failure.
+struct MemorySample {
+  uint32_t frame, used_kb, mine_kb, tex_kb, textures, vbo_kb, vbos, programs;
+};
+constexpr int kMemoryHistory = 24;
+MemorySample gMemoryFirst{};
+MemorySample gMemoryHistory[kMemoryHistory];
+uint32_t gMemorySamples = 0;
+
+uint32_t Kb(long long bytes) { return bytes < 0 ? 0 : static_cast<uint32_t>(bytes >> 10); }
+
+void SampleMemory() {
+  const GpuMemory mem = QueryGpuMemory();
+  const GlFailureInfo info = LastGlFailureInfo();
+  const MemorySample sample{
+      gFrames,
+      Kb(mem.used),
+      Kb((mem.mine_private > 0 ? mem.mine_private : 0) +
+         (mem.mine_shared > 0 ? mem.mine_shared : 0)),
+      info.texture_bytes >> 10,
+      info.texture_count,
+      info.vertex_bytes >> 10,
+      info.vertex_buffers,
+      info.programs,
+  };
+  if (!gMemorySamples) gMemoryFirst = sample;
+  gMemoryHistory[gMemorySamples++ % kMemoryHistory] = sample;
+}
+
+int AppendMemoryHistory(char* out, size_t size) {
+  int len = std::snprintf(out, size,
+                          "memory every 32 frames (KiB): frame used mine tex/n vbo/n programs\n");
+  auto line = [&](const char* tag, const MemorySample& m) {
+    if (len < 0 || static_cast<size_t>(len) >= size) return;
+    const int n = std::snprintf(out + len, size - len, "%s %u %u %u %u/%u %u/%u %u\n", tag, m.frame,
+                                m.used_kb, m.mine_kb, m.tex_kb, m.textures, m.vbo_kb, m.vbos,
+                                m.programs);
+    if (n > 0) len += n;
+  };
+  if (gMemorySamples > kMemoryHistory) line("first", gMemoryFirst);
+  const uint32_t start = gMemorySamples > kMemoryHistory ? gMemorySamples - kMemoryHistory : 0;
+  for (uint32_t i = start; i < gMemorySamples; ++i) line(" ", gMemoryHistory[i % kMemoryHistory]);
+  return len < 0 ? 0 : len < static_cast<int>(size) ? len : static_cast<int>(size) - 1;
+}
+
 [[noreturn]] void AbortOnGlError(const char* stage, uint32_t error) {
   gAborting.store(true, std::memory_order_relaxed);
   const GlFailureInfo info = LastGlFailureInfo();
@@ -151,10 +196,10 @@ GpuMemory QueryGpuMemory() {
       static_cast<unsigned>(info.cn_count), static_cast<unsigned>(info.count),
       static_cast<unsigned>(info.max_index));
 
-  char report[2048];
+  char report[4096];
   int n = std::snprintf(
       report, sizeof(report),
-      "OOT3D GL_ERROR stage=%s err=%u (0x%04x)\n"
+      "OOT3D GL_ERROR stage=%s err=%u (0x%04x) version=" OOT3D_VERSION "\n"
       "uptime_us=%lld frames=%u draws=%u programs=%u targets=%u\n"
       "program=%u key=%08x%08x split=%d path=%u skin=0x%x in=0x%x out=0x%x\n"
       "vs_bytes=%u fs_bytes=%u vs_dyn_reads=%u uniforms c=%u cb=%u cn=%u\n"
@@ -162,8 +207,9 @@ GpuMemory QueryGpuMemory() {
       "target=%ux%u color_fmt=%u depth_fmt=%u\n"
       "heap size=%d max=%d avail=%d largest=%d\n"
       "gpu_mem total=%lld used=%lld mine_private=%lld mine_shared=%lld\n"
-      "caches vbo=%u (%u buffers) ebo=%u tex=%u\n"
-      "last clean check at draw %u\n",
+      "caches vbo=%u (%u buffers) ebo=%u tex=%u (%u textures)\n"
+      "last clean check at draw %u\n"
+      "allocations=%u last=%s %ux%u format=%u bytes=%u\n",
       stage ? stage : "", static_cast<unsigned>(error),
       static_cast<unsigned>(error), static_cast<long long>(uptime_us),
       static_cast<unsigned>(gFrames), static_cast<unsigned>(info.draws),
@@ -193,13 +239,18 @@ GpuMemory QueryGpuMemory() {
       static_cast<unsigned>(info.vertex_buffers),
       static_cast<unsigned>(info.index_bytes),
       static_cast<unsigned>(info.texture_bytes),
-      static_cast<unsigned>(info.clean_check_draw));
+      static_cast<unsigned>(info.texture_count),
+      static_cast<unsigned>(info.clean_check_draw),
+      static_cast<unsigned>(info.allocations), info.alloc_kind ? info.alloc_kind : "none",
+      static_cast<unsigned>(info.alloc_width), static_cast<unsigned>(info.alloc_height),
+      static_cast<unsigned>(info.alloc_format), static_cast<unsigned>(info.alloc_bytes));
   if (n < 0) {
     n = 0;
   }
   int len = n < static_cast<int>(sizeof(report))
                 ? n
                 : static_cast<int>(sizeof(report)) - 1;
+  len += AppendMemoryHistory(report + len, sizeof(report) - static_cast<size_t>(len));
   if (info.info_log && info.info_log[0] &&
       len < static_cast<int>(sizeof(report)) - 1) {
     const int extra =
@@ -858,15 +909,12 @@ TInt GpuThread(TAny*) {
       ++gFrames;
       if ((gFrames & 31u) == 0) {
         CheckFrame("present draw");
+        SampleMemory();
+        const MemorySample& m = gMemoryHistory[(gMemorySamples - 1) % kMemoryHistory];
+        gPerfGauges.gpu_used_kb = m.used_kb;
+        gPerfGauges.gpu_mine_kb = m.mine_kb;
       }
       EndFrame();
-      if (PerfEnabled() && (gFrames & 31u) == 0) {
-        const GpuMemory mem = QueryGpuMemory();
-        gPerfGauges.gpu_used_kb = mem.used < 0 ? 0 : static_cast<uint32_t>(mem.used >> 10);
-        const long long mine = (mem.mine_private > 0 ? mem.mine_private : 0) +
-                               (mem.mine_shared > 0 ? mem.mine_shared : 0);
-        gPerfGauges.gpu_mine_kb = static_cast<uint32_t>(mine >> 10);
-      }
       if (PerfEnabled()) {
         PerfOnFrameEnd(hud_line1, sizeof(hud_line1), hud_line2,
                        sizeof(hud_line2));

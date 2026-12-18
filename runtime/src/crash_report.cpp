@@ -53,7 +53,7 @@ void OnFault(TExcType type) {
     name[i] = static_cast<char>(thread_name[i]);
   }
   int len = std::snprintf(gReport, sizeof(gReport),
-                          "OOT3D CRASH thread=%s exc=%d sp=0x%08x\n"
+                          "OOT3D CRASH version=" OOT3D_VERSION " thread=%s exc=%d sp=0x%08x\n"
                           "exe code 0x%08x-0x%08x, WatchFaults at h:%x, guest delta 0x%08x\n"
                           "stack words, then code addresses on it (h: exe offset, g: guest original):\n",
                           name, static_cast<int>(type), sp, code_lo, code_hi,
