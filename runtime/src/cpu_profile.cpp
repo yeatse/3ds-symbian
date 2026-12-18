@@ -267,8 +267,9 @@ TInt SamplerMain(TAny*) {
 }  // namespace
 
 void Start(int delay_s) {
-  if (delay_s <= 0 || gStarted) return;
+  if (delay_s < 0 || gStarted) return;
   gDelay = delay_s;
+  gStop.store(false, std::memory_order_relaxed);
   if (gSampler.Create(_L("profile"), SamplerMain, 0x4000, 0x1000, 0x100000, nullptr) !=
       KErrNone) {
     Fatal("profile thread", 0);
@@ -277,6 +278,8 @@ void Start(int delay_s) {
   gStarted = true;
   gSampler.Resume();
 }
+
+bool Running() { return gStarted; }
 
 void Stop() {
   if (!gStarted) return;

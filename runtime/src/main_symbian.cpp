@@ -34,7 +34,7 @@ int main() {
     gpu::ConfigurePerf(config.show_fps, config.perf_log);
     gpu::ConfigureCull(config.cull_px);
     motion::Configure(config.motion_scale);
-    profile::Start(config.cpu_profile);
+    if (config.cpu_profile > 0) profile::Start(config.cpu_profile);
     err = InitSlots(kSlotCount);
   }
   if (err == KErrNone) {

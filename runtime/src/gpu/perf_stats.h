@@ -17,6 +17,9 @@ extern PerfCounters gPerfAccum;
 extern PerfGauges gPerfGauges;
 
 void ConfigurePerf(int show_fps, int perf_log);
+// Switches the HUD and perf.csv while running; GPU thread only.
+void SetPerfModes(int show_fps, int perf_log);
+int PerfLogMode();
 
 inline bool PerfEnabled() { return gPerfEnabled; }
 inline bool PerfDetailed() { return gPerfDetailed; }     // stage times

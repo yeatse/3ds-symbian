@@ -16,8 +16,11 @@
 
 #include "audio/audio_out.h"
 #include "controls.h"
+#include "cpu_profile.h"
+#include "menu.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
+#include "gpu/menu_overlay.h"
 #include "gpu/pad_overlay.h"
 #include "gpu/perf_hud.h"
 #include "gpu/perf_stats.h"
@@ -240,6 +243,33 @@ void Check(const absl::Status& status, const char* what) {
   }
 }
 
+// E:\oot3d\events.log: End key, focus and close events with their times,
+// to learn what the phone does around the End key. Rare, so each line is
+// flushed.
+void LogEvent(const char* what, int detail = 0) {
+  static RFs fs;
+  static RFile file;
+  static bool open = false, failed = false;
+  if (failed) return;
+  if (!open) {
+    if (fs.Connect() != KErrNone ||
+        file.Replace(fs, _L("E:\\oot3d\\events.log"), EFileWrite) != KErrNone) {
+      RDebug::Printf("OOT3D events.log could not be opened");
+      failed = true;
+      return;
+    }
+    open = true;
+  }
+  TTime now;
+  now.UniversalTime();
+  char line[96];
+  const int n = std::snprintf(line, sizeof(line), "%lld ms frame %u %s %d\n",
+                              static_cast<long long>((now.Int64() - gStartUs) / 1000),
+                              static_cast<unsigned>(gFrames), what, detail);
+  file.Write(TPtrC8(reinterpret_cast<const TUint8*>(line), n));
+  file.Flush();
+}
+
 // GL_OUT_OF_MEMORY leaves the context state undefined. Never submit another frame.
 void CheckFrame(const char* stage) {
   if (const GLenum error = glGetError()) {
@@ -457,7 +487,7 @@ class Presenter {
     std::snprintf(hud_line2_, sizeof(hud_line2_), "%s", line2 ? line2 : "");
   }
 
-  void Draw(const Layout& layout, const ScreenSource& top,
+  void Draw(const Layout& layout, const menu::Menu& menu, const ScreenSource& top,
             const ScreenSource& bottom, const input::Controls& controls) {
     PrepareClientArrays();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -488,11 +518,13 @@ class Presenter {
     if (PerfHudMode() > 0) {
       hud_.Draw(hud_line1_, hud_line2_, layout.sideways);
     }
+    menu_.Draw(menu, layout.sideways);
     InvalidateGlState();
   }
 
  private:
   PadOverlay pad_;
+  MenuOverlay menu_;
   PerfHud hud_;
   char hud_line1_[64]{};
   char hud_line2_[64]{};
@@ -683,9 +715,41 @@ TInt GpuThread(TAny*) {
   Layout layout;
   layout.Update(size->width, size->height);
   input::Controls controls;
+  menu::Menu menu;
+  // perf_log's mode from the config file, or 1, for switching it back on.
+  const int perf_log_mode = PerfLogMode() ? PerfLogMode() : 1;
   bool call_held = false;
+  auto open_menu = [&] {
+    controls.Cancel();
+    input::ReleaseKeys();
+    menu.Open({PerfHudMode(), PerfLogMode() > 0, profile::Running()});
+  };
+  auto quit = [&] {
+    gAborting.store(true, std::memory_order_relaxed);
+    PerfClose();
+    if (gContext) {
+      gContext->Close();
+    }
+    if (gWindow) {
+      gWindow->Close();
+    }
+    RProcess().Kill(KErrNone);
+  };
+  auto apply_menu = [&](menu::Action action) {
+    if (action == menu::Action::Quit) {
+      LogEvent("menu quit");
+      quit();
+    }
+    if (action != menu::Action::Changed) return;
+    const menu::Settings& s = menu.settings();
+    SetPerfModes(s.show_fps, s.perf_log ? perf_log_mode : 0);
+    if (s.cpu_profile && !profile::Running()) profile::Start(0);
+    if (!s.cpu_profile && profile::Running()) profile::Stop();
+    LogEvent("menu settings",
+             s.show_fps | (s.perf_log ? 4 : 0) | (s.cpu_profile ? 8 : 0));
+  };
   SetBottomVisible(controls.ShowsBottom());
-  presenter->Draw(layout, {}, {}, controls);
+  presenter->Draw(layout, menu, {}, {}, controls);
   Check((*context)->Swap(), "startup swap");
   CheckFrame("startup draw");
   gReady.Signal();
@@ -738,7 +802,7 @@ TInt GpuThread(TAny*) {
         swap();
       }
       const uint64_t pres_t0 = detailed ? PerfNowUs() : 0;
-      presenter->Draw(layout, top, bottom, controls);
+      presenter->Draw(layout, menu, top, bottom, controls);
       if (detailed) PerfAccum().present_us += PerfNowUs() - pres_t0;
       swap_pending = true;
       ++gFrames;
@@ -791,6 +855,17 @@ TInt GpuThread(TAny*) {
             if (down) {
               audio::VolumeKey(in.scan_code == EStdKeyIncVolume ? 1 : -1);
             }
+          } else if (in.scan_code == EStdKeyNo) {
+            LogEvent(down ? "end down" : "end up", in.repeats);
+            if (down && in.repeats == 0) {
+              if (menu.IsOpen()) {
+                menu.Close();
+              } else {
+                open_menu();
+              }
+            }
+          } else if (menu.IsOpen()) {
+            if (down) apply_menu(menu.Key(in.scan_code));
           } else if (in.scan_code == EStdKeyYes) {
             if (down && !call_held && !in.repeats) controls.NextLayout();
             call_held = down;
@@ -813,6 +888,12 @@ TInt GpuThread(TAny*) {
                               : in.kind == display::WindowInputKind::kPointerUp
                                   ? input::Action::Up
                                   : input::Action::Move;
+          if (menu.IsOpen()) {
+            if (action == input::Action::Down) {
+              apply_menu(menu.Tap(x * 640 / layout.view_w, y * 360 / layout.view_h));
+            }
+            break;
+          }
           int bx = 0, by = 0;
           const bool on_lcd = layout.ToBottom(in.x, in.y, &bx, &by);
           controls.Pointer(action, in.pointer, x * 640 / layout.view_w,
@@ -821,21 +902,16 @@ TInt GpuThread(TAny*) {
         }
         case display::WindowInputKind::kCloseRequested:
           RDebug::Printf("OOT3D window close requested");
-          gAborting.store(true, std::memory_order_relaxed);
-          PerfClose();
-          if (gContext) {
-            gContext->Close();
-          }
-          if (gWindow) {
-            gWindow->Close();
-          }
-          RProcess().Kill(KErrNone);
+          LogEvent("close requested");
+          quit();
           return KErrNone;
         case display::WindowInputKind::kFocusGained:
+          LogEvent("focus gained");
           audio::VolumeFocus(true);
           gPerfGauges.unfocused = 0;
           break;
         case display::WindowInputKind::kFocusLost:
+          LogEvent("focus lost");
           audio::VolumeFocus(false);
           call_held = false;
           controls.Cancel();

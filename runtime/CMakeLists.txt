@@ -10,6 +10,7 @@ symbian_add_executable(oot3d
   src/cpu_profile.cpp
   src/crash_report.cpp
   src/loader.cpp
+  src/menu.cpp
   src/motion.cpp
   src/stack_tls.cpp
   src/trampolines.S
@@ -18,6 +19,7 @@ symbian_add_executable(oot3d
   src/gpu/gles2_backend.cpp
   src/gpu/lighting.cpp
   src/gpu/geometry.cpp
+  src/gpu/menu_overlay.cpp
   src/gpu/pad_overlay.cpp
   src/gpu/perf_hud.cpp
   src/gpu/perf_stats.cpp
@@ -45,9 +47,12 @@ target_link_libraries(oot3d PRIVATE Symbian::FileServer Symbian::GlesDisplay
   Symbian::GLES2)
 symbian_enable_pcm16(oot3d)
 symbian_enable_volume_keys(oot3d)
-symbian_enable_native_leaves(oot3d SOURCES src/audio/audio_out.cpp src/motion.cpp)
+symbian_enable_native_leaves(oot3d SOURCES src/audio/audio_out.cpp src/motion.cpp
+  src/gpu/menu_overlay.cpp)
 target_link_libraries(oot3d PRIVATE
-  "${SYMBIAN_SDK_PREFIX}/proxies/sensrvclient/sensrvclient.dso")
+  "${SYMBIAN_SDK_PREFIX}/proxies/sensrvclient/sensrvclient.dso"
+  "${SYMBIAN_SDK_PREFIX}/proxies/fbscli/fbscli.dso"
+  "${SYMBIAN_SDK_PREFIX}/proxies/bitgdi/bitgdi.dso")
 set_target_properties(oot3d PROPERTIES SYMBIAN_HEAP_MAX 134217728)
 
 target_compile_options(oot3d PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2>)

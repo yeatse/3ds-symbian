@@ -171,11 +171,10 @@ void PerfSetDspCpuUs(int64_t cpu_us) {
   gDspCpuUs.store(cpu_us, std::memory_order_relaxed);
 }
 
-void PerfInitOnGpuThread() {
-  if (!gPerfEnabled) return;
-  gStartUs = gHud.start_us = gCsv.start_us = static_cast<int64_t>(PerfNowUs());
-  gHud.cpu = gCsv.cpu = ReadCpuTimes();
-  if (!gPerfLogMode) return;
+namespace {
+
+void OpenCsv() {
+  if (gFileOpen) return;
   if (gFs.Connect() == KErrNone) {
     if (gFile.Replace(gFs, _L("E:\\oot3d\\perf.csv"), EFileWrite) == KErrNone) {
       gFileOpen = true;
@@ -189,6 +188,44 @@ void PerfInitOnGpuThread() {
   }
   RDebug::Printf("OOT3D perf_log could not open E:\\oot3d\\perf.csv");
 }
+
+}  // namespace
+
+void PerfInitOnGpuThread() {
+  if (!gPerfEnabled) return;
+  gStartUs = gHud.start_us = gCsv.start_us = static_cast<int64_t>(PerfNowUs());
+  gHud.cpu = gCsv.cpu = ReadCpuTimes();
+  if (gPerfLogMode) OpenCsv();
+}
+
+void SetPerfModes(int show_fps, int perf_log) {
+  const bool was_enabled = gPerfEnabled;
+  const int old_hud = gPerfHudMode, old_log = gPerfLogMode;
+  ConfigurePerf(show_fps, perf_log);
+  const auto now = static_cast<int64_t>(PerfNowUs());
+  const CpuTimes cpu = ReadCpuTimes();
+  if (!gStartUs && gPerfEnabled) gStartUs = now;
+  if (!was_enabled) gPerfAccum = {};
+  // Each switch-on starts a fresh window rather than averaging in the time
+  // spent switched off.
+  if (gPerfHudMode && !old_hud) {
+    gHud = {};
+    gHud.start_us = now;
+    gHud.cpu = cpu;
+  }
+  if (gPerfLogMode && !old_log) {
+    gCsv = {};
+    gCsv.start_us = now;
+    gCsv.cpu = cpu;
+#define X(name) gShared.name.store(0, std::memory_order_relaxed);
+    OOT3D_PERF_SHARED(X)
+#undef X
+    OpenCsv();  // the first switch-on of a run replaces perf.csv; later ones append
+  }
+  if (!gPerfLogMode && old_log && gFileOpen) gFile.Flush();
+}
+
+int PerfLogMode() { return gPerfLogMode; }
 
 void PerfClose() {
   profile::Stop();
