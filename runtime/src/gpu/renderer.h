@@ -15,6 +15,9 @@ void InitRenderer();
 int MaxVertexAttribs();
 
 void SetBottomVisible(bool visible);
+// While set, draws and clears into targets that already hold an image are
+// skipped (frame_skip.h).
+void SetSkipFrame(bool skip);
 void PrepareClientArrays();
 void InvalidateGlState();
 void BindCachedTexture(std::uint32_t unit, bool cube, GLuint texture);

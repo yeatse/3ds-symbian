@@ -105,7 +105,7 @@ CPU 后端用 dyncom（只有它的陷阱 PC 精确），并带上 `OOT3D_TRAP_E
 `perf.csv` 每行约一秒，列由 `runtime/src/gpu/perf_format.h` 里的一张表生成。`*_us` 是墙钟时间，含调度和等待；
 `tex_us` 包含 `lut_us` 和 `hash_us`。`cmd_cpu_us` 是处理命令列表时渲染线程实际用掉的 CPU，`swap_long` 是 Swap 阻塞超过 5 ms 的次数。`draw_cpu_us`、`uniform_cpu_us` 是 GL 绘制调用和常量上传期间渲染线程的 CPU 时间，和 `draw_us`、`uniform_us` 的墙钟对比，差值是卡在驱动或被抢占的时间；`uniform_calls`、`uniform_bytes` 是每个窗口的 `glUniform*` 调用次数和字节数（不含采样器绑定），`bone_rows` 是上传的骨骼位置矩阵行数。`draw_cpu_zero` 统计 CPU 时间没前进的绘制调用，数值很大说明时钟精度不够。`draw_timing=0` 的行里 `prog_us` 到 `draw_us` 没有测量，不能计入均值。
 `culled_outside`、`culled_small` 是跳过的绘制次数，`cull_px` 列是当时的阈值，`cull_untested` 是无法判断（位置不是单一输入的仿射链、蒙皮等）的次数，`cull_cpu_us` 是判断本身的渲染线程 CPU 时间（含约一次读时钟的开销，约 1 µs/次）。`draws` 只计真正提交的绘制。
-`vb_gap3` 是跨了三个 VBlank 的帧数。`probe_cpu_us` 是一段固定运算的 CPU 时间，变大说明 CPU 变慢。
+`frames` 和 `fps` 是游戏帧（呈现请求），含自动跳过没画的帧，`skipped_frames` 是其中没画的，`skipped_draws` 是因此或因下屏隐藏而跳过的绘制；HUD 上的 `SKIP:N` 是每秒跳过的帧数。按帧平均的列也按游戏帧算。`vb_gap3` 是跨了三个 VBlank 的帧数。`probe_cpu_us` 是一段固定运算的 CPU 时间，变大说明 CPU 变慢。
 0.4.67 及以前的 CSV 是 199 列的旧格式，分析脚本和各自版本一起归档在 `$PHONE/full04NN/`。
 
 ## 剖析

@@ -19,6 +19,7 @@
 #include "cpu_profile.h"
 #include "menu.h"
 #include "gpu/dirty_pages.h"
+#include "gpu/frame_skip.h"
 #include "gpu/gpu.h"
 #include "gpu/menu_overlay.h"
 #include "gpu/pad_overlay.h"
@@ -660,12 +661,13 @@ bool PopCommand(uint32_t* command) {
   return any;
 }
 
-bool TakePresent(ScreenSource* top, ScreenSource* bottom) {
+bool TakePresent(ScreenSource* top, ScreenSource* bottom, uint32_t* vblank) {
   gQueueLock.Wait();
   if (!gPresent.Take()) {
     gQueueLock.Signal();
     return false;
   }
+  *vblank = gPresentVBlank;
   if (PerfDetailed()) {
     auto& acc = PerfAccum();
     if (gCount) ++acc.presents_with_backlog;
@@ -759,6 +761,7 @@ TInt GpuThread(TAny*) {
   // Compose at the present request and swap once idle, so the next frame's
   // lists need not queue behind a blocking eglSwapBuffers.
   bool swap_pending = false;
+  FrameSkip frame_skip;
   auto swap = [&] {
     const bool timed = PerfDetailed();
     const uint64_t start = timed ? PerfNowUs() : 0;
@@ -796,15 +799,21 @@ TInt GpuThread(TAny*) {
       Execute(command);
     }
     ScreenSource top, bottom;
-    if (batch < 32 && TakePresent(&top, &bottom)) {
-      if (swap_pending) {
-        if (PerfEnabled()) ++PerfAccum().forced_swaps;
-        swap();
+    uint32_t vblank = 0;
+    if (batch < 32 && TakePresent(&top, &bottom, &vblank)) {
+      if (frame_skip.Present(vblank)) {
+        if (swap_pending) {
+          if (PerfEnabled()) ++PerfAccum().forced_swaps;
+          swap();
+        }
+        const uint64_t pres_t0 = detailed ? PerfNowUs() : 0;
+        presenter->Draw(layout, menu, top, bottom, controls);
+        if (detailed) PerfAccum().present_us += PerfNowUs() - pres_t0;
+        swap_pending = true;
+      } else if (PerfEnabled()) {
+        ++PerfAccum().skipped_frames;
       }
-      const uint64_t pres_t0 = detailed ? PerfNowUs() : 0;
-      presenter->Draw(layout, menu, top, bottom, controls);
-      if (detailed) PerfAccum().present_us += PerfNowUs() - pres_t0;
-      swap_pending = true;
+      SetSkipFrame(frame_skip.Skipping());
       ++gFrames;
       if ((gFrames & 31u) == 0) {
         CheckFrame("present draw");
@@ -994,8 +1003,8 @@ void Present(const ScreenSource& top, const ScreenSource& bottom,
     return;
   }
   gQueueLock.Wait();
+  gPresentVBlank = vblank;
   if (PerfDetailed()) {
-    gPresentVBlank = vblank;
     gPresentTime = PerfNowUs();
     if (gPresent.pending) ++gMerged;
   }

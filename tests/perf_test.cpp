@@ -66,6 +66,13 @@ void TestHud() {
   assert(std::string(l1) == "20.0 FPS 50MS D:90 V:250");
   assert(std::string(l2) == "CMD:11 DRW:5 TX:2 SWP:8 CPU:--");
 
+  c.skipped_frames = 7;
+  oot3d::gpu::FormatHudLines(s, 1, l1, sizeof(l1), l2, sizeof(l2));
+  assert(std::string(l1) == "20.0 FPS  50MS SKIP:7");
+  oot3d::gpu::FormatHudLines(s, 2, l1, sizeof(l1), l2, sizeof(l2));
+  assert(std::string(l1) == "20.0 FPS 50MS D:90 V:250 SKIP:7");
+  c.skipped_frames = 0;
+
   s.sec_ms = 0;
   s.frames = 0;
   oot3d::gpu::FormatHudLines(s, 1, l1, sizeof(l1), l2, sizeof(l2));
@@ -98,7 +105,7 @@ void TestCsv() {
   assert(header.starts_with("uptime_ms,sec_ms,frames,fps,draw_timing,"));
   assert(header.find(",uniform_cpu_us,culled_outside,culled_small,cull_untested,cull_cpu_us,svcs,") != std::string::npos);
   assert(header.ends_with(",unfocused,cull_px\n"));
-  char row[1024];
+  char row[oot3d::gpu::kPerfCsvRowMax];
   const int n = oot3d::gpu::FormatPerfCsvRow(s, row, sizeof(row));
   assert(n > 0 && row[n - 1] == '\n' && !row[n]);
   const std::string text = row;

@@ -275,6 +275,12 @@ std::unordered_map<uint64_t, Program> gPrograms;
 std::unordered_map<uint64_t, uint32_t> gDecisionMasks;
 GlStateCache gGl;
 bool gBottomVisible = false;
+bool gSkipFrame = false;
+
+// Hidden or skipped targets keep their last image.
+bool KeepsImage(const Target& t) {
+  return t.has_rendered && (gSkipFrame || (!gBottomVisible && t.is_bottom));
+}
 uint32_t gCodeGeneration = ~0u;
 uint64_t gCodeHash = 0;
 ProgramHashSlot gProgramHashes[128];
@@ -1709,6 +1715,8 @@ bool SetAttributes(const PicaState& state, const Program& p,
 
 void SetBottomVisible(bool visible) { gBottomVisible = visible; }
 
+void SetSkipFrame(bool skip) { gSkipFrame = skip; }
+
 void PrepareClientArrays() {
   gGl.BindElements(0);
   gGl.BindArray(0);
@@ -1816,9 +1824,9 @@ void ConfigureCull(int pixels) { gCullPx = pixels > 0 ? pixels : 0; }
 void Draw(const PicaState& state, bool indexed) {
   const uint32_t* regs = state.regs;
   Target& target = GetTarget(regs);
-  if (!gBottomVisible && target.is_bottom && target.has_rendered) {
+  if (KeepsImage(target)) {
     if (PerfEnabled()) {
-      ++PerfAccum().skipped_bottom;
+      ++PerfAccum().skipped_draws;
     }
     return;
   }
@@ -2086,7 +2094,7 @@ void FillTargetsPair(uint32_t s0, uint32_t v0, uint32_t e0, uint32_t c0,
     if (!c0_hit && !d0_hit && !c1_hit && !d1_hit) {
       continue;
     }
-    if (!gBottomVisible && t.is_bottom && t.has_rendered) {
+    if (KeepsImage(t)) {
       continue;
     }
     GLbitfield mask = 0;

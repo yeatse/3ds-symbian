@@ -21,14 +21,15 @@ constexpr bool DrawTimingForWindow(int mode, std::uint32_t window) {
 // did not advance, which flags a coarse clock. quiet_* count re-reads of
 // cached data whose pages saw no flush or DMA, and those that found a change.
 #define OOT3D_PERF_COUNTERS(X)                                               \
-  X(cmd_lists) X(cmd_bytes) X(draws) X(skipped_bottom) X(gs_draws) X(verts)  \
+  X(cmd_lists) X(cmd_bytes) X(draws) X(skipped_draws) X(gs_draws) X(verts)  \
   X(vbuf_bytes) X(skin_draws) X(skin_verts) X(fog_draws) X(blend_draws)      \
   X(prog_switches) X(compiles) X(program_hash_hits) X(uniform_rows)          \
   X(saved_rows) X(tex_binds) X(tex_hashes) X(tex_hash_bytes) X(tex_uploads)  \
   X(tex_upload_bytes) X(tex_evictions) X(vbo_check_bytes)                    \
   X(vbo_upload_bytes) X(vbo_reuse_bytes) X(ebo_upload_bytes)                 \
   X(ebo_reuse_bytes) X(index_reuse) X(index_scan_bytes) X(index_cmp_bytes)   \
-  X(vb_gap1) X(vb_gap2) X(vb_gap3) X(vb_gap4plus) X(merged_presents)         \
+  X(vb_gap1) X(vb_gap2) X(vb_gap3) X(vb_gap4plus) X(skipped_frames)          \
+  X(merged_presents)                                                         \
   X(presents_with_backlog) X(idle_swaps) X(forced_swaps) X(focus_lost_n)     \
   X(swap_long) X(cmd_cpu_us) X(uniform_calls) X(uniform_bytes) X(bone_rows)   \
   X(cmd_us) X(other_gsp_us) X(present_us) X(present_queue_us) X(swap_us)     \
@@ -102,15 +103,22 @@ inline void FormatHudLines(const PerfWindow& w, int mode, char* line1,
   const auto& c = w.counters;
   const unsigned fps = w.FpsTenths();
   const unsigned ms = w.PerFrame(w.sec_ms ? w.sec_ms : 1);
+  // FPS counts game frames; SKIP the ones not shown, per second.
+  char skip[12] = "";
+  if (c.skipped_frames) {
+    const std::uint32_t sec = w.sec_ms ? w.sec_ms : 1;
+    std::snprintf(skip, sizeof(skip), " SKIP:%u",
+                  unsigned((std::uint64_t{c.skipped_frames} * 1000 + sec / 2) / sec));
+  }
   if (mode == 1) {
-    std::snprintf(line1, n1, "%u.%u FPS  %uMS", fps / 10, fps % 10, ms);
+    std::snprintf(line1, n1, "%u.%u FPS  %uMS%s", fps / 10, fps % 10, ms, skip);
     return;
   }
   const unsigned verts = w.PerFrame(c.verts);
   const bool thousands = verts >= 1000;
-  std::snprintf(line1, n1, "%u.%u FPS %uMS D:%u V:%u%s", fps / 10, fps % 10, ms,
+  std::snprintf(line1, n1, "%u.%u FPS %uMS D:%u V:%u%s%s", fps / 10, fps % 10, ms,
                 unsigned(w.PerFrame(c.draws)), thousands ? (verts + 500) / 1000 : verts,
-                thousands ? "K" : "");
+                thousands ? "K" : "", skip);
   const unsigned cmd = w.PerFrameMs(c.cmd_us), swap = w.PerFrameMs(c.swap_us);
   if (!w.draw_timing) {
     std::snprintf(line2, n2, "CMD:%u DRW:-- TX:-- SWP:%u", cmd, swap);
@@ -132,6 +140,9 @@ inline const char* PerfCsvHeader() {
              OOT3D_PERF_SHARED(X) OOT3D_PERF_GAUGES(X) "\n";
 #undef X
 }
+
+// Buffer that holds a row with every column at its widest.
+constexpr std::size_t kPerfCsvRowMax = 1280;
 
 // Returns the length written, or 0 if the row does not fit.
 inline int FormatPerfCsvRow(const PerfWindow& w, char* out, std::size_t cap) {
