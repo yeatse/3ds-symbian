@@ -110,4 +110,25 @@ int main() {
   ClickHardKey(HardKey::kVolumeUpRemote);
   ReleaseKeys();
   assert(!Snapshot().buttons);
+
+  // RemCon reports hold L and queue up for events.log; a reader that falls
+  // behind keeps the last sixteen.
+  std::uint32_t cursor = 0;
+  RemoteAction action;
+  assert(!NextRemoteEvent(&cursor, &action));
+  RemoteVolumeUp(RemoteAction::kPress);
+  assert(HardKeysHeld() && Snapshot().buttons == kL);
+  RemoteVolumeUp(RemoteAction::kRelease);
+  assert(!HardKeysHeld());
+  assert(NextRemoteEvent(&cursor, &action) && action == RemoteAction::kPress);
+  assert(NextRemoteEvent(&cursor, &action) && action == RemoteAction::kRelease);
+  assert(!NextRemoteEvent(&cursor, &action));
+  for (int i = 0; i < 20; ++i) RemoteVolumeUp(RemoteAction::kClick);
+  int queued = 0;
+  while (NextRemoteEvent(&cursor, &action)) {
+    assert(action == RemoteAction::kClick);
+    ++queued;
+  }
+  assert(queued == 16 && HardKeysHeld());
+  ReleaseKeys();
 }

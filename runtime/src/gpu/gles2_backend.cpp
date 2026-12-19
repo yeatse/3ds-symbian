@@ -823,6 +823,10 @@ TInt GpuThread(TAny*) {
   // perf_log's mode from the config file, or 1, for switching it back on.
   const int perf_log_mode = PerfLogMode() ? PerfLogMode() : 1;
   bool call_held = false;
+  // Touches are logged while a hard key holds its button and for a while
+  // after, to see whether the phone keeps delivering them.
+  std::uint32_t remote_cursor = 0;
+  long long last_hard_ms = -1000000;
   auto open_menu = [&] {
     controls.Cancel();
     input::ReleaseKeys();
@@ -956,6 +960,12 @@ TInt GpuThread(TAny*) {
     }
     const auto prev_layout = controls.Layout();
     const uint64_t poll_t0 = detailed ? PerfNowUs() : 0;
+    for (input::RemoteAction remote; input::NextRemoteEvent(&remote_cursor, &remote);) {
+      LogEvent(remote == input::RemoteAction::kPress     ? "remote volume press"
+               : remote == input::RemoteAction::kRelease ? "remote volume release"
+                                                         : "remote volume click");
+      last_hard_ms = UptimeMs();
+    }
     for (;;) {
       auto polled = (*window)->PollInput();
       Check(polled.status(), "poll input");
@@ -974,6 +984,7 @@ TInt GpuThread(TAny*) {
                                                      : input::HardKey::kCount;
           if (hard != input::HardKey::kCount || in.scan_code == EStdKeyDecVolume) {
             if (!in.repeats) LogEvent(down ? "hard key down" : "hard key up", in.scan_code);
+            last_hard_ms = UptimeMs();
             if (hard != input::HardKey::kCount && !menu.IsOpen()) input::SetHardKey(hard, down);
           } else if (in.scan_code == EStdKeyNo) {
             LogEvent(down ? "end down" : "end up", in.repeats);
@@ -1002,6 +1013,12 @@ TInt GpuThread(TAny*) {
                               : in.kind == display::WindowInputKind::kPointerUp
                                   ? input::Action::Up
                                   : input::Action::Move;
+          if (action != input::Action::Move &&
+              (input::HardKeysHeld() || UptimeMs() - last_hard_ms < 3000)) {
+            LogEvent(action == input::Action::Down ? "touch down near hard key"
+                                                   : "touch up near hard key",
+                     in.pointer);
+          }
           if (menu.IsOpen()) {
             if (action == input::Action::Down) {
               apply_menu(menu.Tap(x * 640 / layout.view_w, y * 360 / layout.view_h));

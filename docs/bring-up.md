@@ -131,7 +131,10 @@ capstone 5.0.7 把 `bx lr` 当成不读 LR、把 `svc` 当成写 LR，解码器�
   映射：全按 `EStdKeyDevice7`，半按对焦 `EStdKeyApplication19`，两者都算 R，所以半按就开始举盾。音量键可能走窗口按键，
   也可能被系统转成 RemCon 命令，两条路都接：SDK 的 `OpenVolumeKeyEventsL` 报告按下、松开和单击，单击按住 4 次采样
   （约 67 ms）。每个来源单独记按住状态（`input.cpp` 的 `HardKey`），松开一个不会放掉另一个。808 上实际走哪条路看
-  `events.log` 的 `hard key` 行：没有这些行而 L 仍然生效，就是走了 RemCon。
+  `events.log` 的 `hard key` 行：没有这些行而 L 仍然生效，就是走了 RemCon。0.4.98 真机：抢键成功，但音量加没有 `hard key`
+  行，确实走 RemCon；相机半按是 226（`EStdKeyApplication19`）。按住音量加时触摸键失灵，原因未查清；0.4.99 起 RemCon 的
+  按下、松开、单击记为 `remote volume ...`，硬键按住期间和松开后 3 秒内的触摸记为 `touch ... near hard key`（后面是触点号），
+  用来区分是触摸事件没送到窗口，还是送到了没生效。
   菜单用手机自带字体（Series 60 Sans，抗锯齿）画进 Gray256 位图，再和面板合成为亮度+透明度纹理，只在菜单变化时重画。SDK 的 E32 写出器最多接受 16 个导入 DLL，
   所以不链接 `gdi.dll`：`TFontSpec` 手工清零构造，宽度和字体度量走 `CFbsFont`。
 

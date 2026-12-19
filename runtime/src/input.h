@@ -32,6 +32,16 @@ enum class HardKey { kVolumeUp, kVolumeUpRemote, kCameraFocus, kCameraShutter, k
 void SetHardKey(HardKey key, bool down);
 // RemCon may report a short press as one click: it holds for a few samples.
 void ClickHardKey(HardKey key);
+// True while any hard key holds its button.
+bool HardKeysHeld();
+
+// Volume up as RemCon reports it, from the audio thread: press and release
+// hold L, a click taps it. Each report is queued for events.log.
+enum class RemoteAction { kRelease, kPress, kClick };
+void RemoteVolumeUp(RemoteAction action);
+// The next queued report after *cursor, which starts at 0. Reports older
+// than the last 16 are dropped.
+bool NextRemoteEvent(std::uint32_t* cursor, RemoteAction* action);
 
 // A bottom-screen touch in its 320x240 pixels; `down` false lifts it.
 void Touch(bool down, int x, int y);

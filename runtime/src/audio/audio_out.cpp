@@ -66,12 +66,9 @@ class Player final : public MDevSoundObserver {
   // RemCon delivers the volume keys on this thread; up is the L button.
   static void RemoteKey(void*, int direction, symbian::VolumeKeyAction action) {
     if (direction < 0) return;
-    if (action == symbian::VolumeKeyAction::kClick) {
-      input::ClickHardKey(input::HardKey::kVolumeUpRemote);
-    } else {
-      input::SetHardKey(input::HardKey::kVolumeUpRemote,
-                        action == symbian::VolumeKeyAction::kPress);
-    }
+    input::RemoteVolumeUp(action == symbian::VolumeKeyAction::kClick   ? input::RemoteAction::kClick
+                          : action == symbian::VolumeKeyAction::kPress ? input::RemoteAction::kPress
+                                                                       : input::RemoteAction::kRelease);
   }
 
   void ApplyVolume() {

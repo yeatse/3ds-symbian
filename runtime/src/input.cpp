@@ -115,6 +115,44 @@ void ClickHardKey(HardKey key) {
   __atomic_store_n(&gHardClicks[static_cast<int>(key)], kClickSamples, __ATOMIC_SEQ_CST);
 }
 
+bool HardKeysHeld() {
+  if (__atomic_load_n(&gHardHeld, __ATOMIC_SEQ_CST)) return true;
+  for (auto& clicks : gHardClicks) {
+    if (__atomic_load_n(&clicks, __ATOMIC_SEQ_CST)) return true;
+  }
+  return false;
+}
+
+namespace {
+constexpr std::uint32_t kRemoteLogSize = 16;
+// Each slot holds its sequence number above the action, so a reader can tell
+// a slot that is not written yet or already reused.
+std::uint32_t gRemoteLog[kRemoteLogSize] = {};
+std::uint32_t gRemoteNext = 0;
+}  // namespace
+
+void RemoteVolumeUp(RemoteAction action) {
+  if (action == RemoteAction::kClick) {
+    ClickHardKey(HardKey::kVolumeUpRemote);
+  } else {
+    SetHardKey(HardKey::kVolumeUpRemote, action == RemoteAction::kPress);
+  }
+  const std::uint32_t seq = __atomic_fetch_add(&gRemoteNext, 1, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&gRemoteLog[seq % kRemoteLogSize],
+                   (seq + 1) << 4 | static_cast<std::uint32_t>(action), __ATOMIC_SEQ_CST);
+}
+
+bool NextRemoteEvent(std::uint32_t* cursor, RemoteAction* action) {
+  const std::uint32_t next = __atomic_load_n(&gRemoteNext, __ATOMIC_SEQ_CST);
+  if (next - *cursor > kRemoteLogSize) *cursor = next - kRemoteLogSize;
+  if (*cursor == next) return false;
+  const std::uint32_t slot = __atomic_load_n(&gRemoteLog[*cursor % kRemoteLogSize], __ATOMIC_SEQ_CST);
+  if (slot >> 4 != *cursor + 1) return false;  // still being written
+  *action = static_cast<RemoteAction>(slot & 15);
+  ++*cursor;
+  return true;
+}
+
 void SetPad(Pad pad) {
   const auto word = pad.buttons |
                     (static_cast<std::uint32_t>(pad.x + 512) << 12) |
