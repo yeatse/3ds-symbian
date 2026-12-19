@@ -46,8 +46,8 @@ constexpr TInt kPollUs = 8000;
 constexpr int kKeyCapturePriority = 0x7FFFFFFF;
 
 // Phone keys taken from the system while in front (needs SwEvent): End opens
-// the menu, volume up is L, the camera key R. Volume down is taken too, so it
-// does not change the phone's volume under the game.
+// the menu, the camera key is L. The volume keys stay with the system: the
+// 808 turns them into RemCon commands for the audio thread.
 struct CapturedKey {
   int scan_code;
   TUint key_code;
@@ -55,8 +55,6 @@ struct CapturedKey {
 };
 constexpr CapturedKey kCapturedKeys[] = {
     {EStdKeyNo, EKeyNo, "end"},
-    {EStdKeyIncVolume, EKeyIncVolume, "volume up"},
-    {EStdKeyDecVolume, EKeyDecVolume, "volume down"},
     {EStdKeyDevice7, EKeyDevice7, "camera"},
     {EStdKeyApplication19, EKeyApplication19, "camera focus"},
 };
@@ -823,14 +821,10 @@ TInt GpuThread(TAny*) {
   // perf_log's mode from the config file, or 1, for switching it back on.
   const int perf_log_mode = PerfLogMode() ? PerfLogMode() : 1;
   bool call_held = false;
-  // Touches are logged while a hard key holds its button and for a while
-  // after, to see whether the phone keeps delivering them.
-  std::uint32_t remote_cursor = 0;
-  long long last_hard_ms = -1000000;
   auto open_menu = [&] {
     controls.Cancel();
     input::ReleaseKeys();
-    menu.Open({PerfHudMode(), PerfLogMode() > 0, profile::Running(), audio::VolumeLevel()});
+    menu.Open({PerfHudMode(), PerfLogMode() > 0, profile::Running()});
   };
   auto end_signal = [&] {
     if (!end_key.Signal(UptimeMs())) return;
@@ -861,9 +855,7 @@ TInt GpuThread(TAny*) {
     SetPerfModes(s.show_fps, s.perf_log ? perf_log_mode : 0);
     if (s.cpu_profile && !profile::Running()) profile::Start(0);
     if (!s.cpu_profile && profile::Running()) profile::Stop();
-    audio::SetVolume(s.volume);
-    LogEvent("menu settings",
-             s.show_fps | (s.perf_log ? 4 : 0) | (s.cpu_profile ? 8 : 0) | s.volume << 4);
+    LogEvent("menu settings", s.show_fps | (s.perf_log ? 4 : 0) | (s.cpu_profile ? 8 : 0));
   };
   SetBottomVisible(controls.ShowsBottom());
   presenter->Draw(layout, menu, {}, {}, controls);
@@ -960,12 +952,6 @@ TInt GpuThread(TAny*) {
     }
     const auto prev_layout = controls.Layout();
     const uint64_t poll_t0 = detailed ? PerfNowUs() : 0;
-    for (input::RemoteAction remote; input::NextRemoteEvent(&remote_cursor, &remote);) {
-      LogEvent(remote == input::RemoteAction::kPress     ? "remote volume press"
-               : remote == input::RemoteAction::kRelease ? "remote volume release"
-                                                         : "remote volume click");
-      last_hard_ms = UptimeMs();
-    }
     for (;;) {
       auto polled = (*window)->PollInput();
       Check(polled.status(), "poll input");
@@ -978,14 +964,14 @@ TInt GpuThread(TAny*) {
         case display::WindowInputKind::kKeyUp: {
           const bool down = in.kind == display::WindowInputKind::kKeyDown;
           const input::HardKey hard =
-              in.scan_code == EStdKeyIncVolume       ? input::HardKey::kVolumeUp
-              : in.scan_code == EStdKeyDevice7       ? input::HardKey::kCameraShutter
+              in.scan_code == EStdKeyDevice7         ? input::HardKey::kCameraShutter
               : in.scan_code == EStdKeyApplication19 ? input::HardKey::kCameraFocus
                                                      : input::HardKey::kCount;
-          if (hard != input::HardKey::kCount || in.scan_code == EStdKeyDecVolume) {
+          if (in.scan_code == EStdKeyIncVolume || in.scan_code == EStdKeyDecVolume) {
+            if (down) audio::VolumeKey(in.scan_code == EStdKeyIncVolume ? 1 : -1);
+          } else if (hard != input::HardKey::kCount) {
             if (!in.repeats) LogEvent(down ? "hard key down" : "hard key up", in.scan_code);
-            last_hard_ms = UptimeMs();
-            if (hard != input::HardKey::kCount && !menu.IsOpen()) input::SetHardKey(hard, down);
+            if (!menu.IsOpen()) input::SetHardKey(hard, down);
           } else if (in.scan_code == EStdKeyNo) {
             LogEvent(down ? "end down" : "end up", in.repeats);
             if (down && in.repeats == 0) end_signal();
@@ -1013,12 +999,6 @@ TInt GpuThread(TAny*) {
                               : in.kind == display::WindowInputKind::kPointerUp
                                   ? input::Action::Up
                                   : input::Action::Move;
-          if (action != input::Action::Move &&
-              (input::HardKeysHeld() || UptimeMs() - last_hard_ms < 3000)) {
-            LogEvent(action == input::Action::Down ? "touch down near hard key"
-                                                   : "touch up near hard key",
-                     in.pointer);
-          }
           if (menu.IsOpen()) {
             if (action == input::Action::Down) {
               apply_menu(menu.Tap(x * 640 / layout.view_w, y * 360 / layout.view_h));
@@ -1043,11 +1023,13 @@ TInt GpuThread(TAny*) {
         case display::WindowInputKind::kFocusGained:
           LogEvent("focus gained");
           capture_keys(true);
+          audio::VolumeFocus(true);
           gPerfGauges.unfocused = 0;
           break;
         case display::WindowInputKind::kFocusLost:
           LogEvent("focus lost");
           capture_keys(false);
+          audio::VolumeFocus(false);
           call_held = false;
           controls.Cancel();
           input::ReleaseKeys();

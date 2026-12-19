@@ -31,7 +31,6 @@ const char16_t* RowLabel(const Menu& m, int row) {
     case kFps: return u"FPS overlay";
     case kPerf: return u"Perf log";
     case kProfile: return u"CPU profile";
-    case kVolume: return u"Volume";
     default: return m.confirming_quit() ? u"Tap again to quit" : u"Quit game";
   }
 }
@@ -87,21 +86,7 @@ TInt DrawLabelsL(const Menu& m, CFbsBitmap* bitmap) {
     const Rect r = RowRect(row);
     const int x = r.x - kPanel.x, y = r.y - kPanel.y + r.h / 2 + centre;
     gc->DrawText(Text(RowLabel(m, row)), TPoint(x + 12, y));
-    if (row == kVolume) {
-      static const char16_t* const kLevels[] = {u"0", u"1", u"2", u"3", u"4", u"5",
-                                                u"6", u"7", u"8", u"9", u"10"};
-      static_assert(sizeof(kLevels) / sizeof(kLevels[0]) == kVolumeSteps + 1);
-      const struct {
-        const char16_t* text;
-        int centre;
-      } parts[] = {{u"-", VolumeMinusX()},
-                   {kLevels[m.settings().volume], VolumeLevelX()},
-                   {u"+", VolumePlusX()}};
-      for (const auto& part : parts) {
-        const int w = font->TextWidthInPixels(Text(part.text));
-        gc->DrawText(Text(part.text), TPoint(part.centre - kPanel.x - w / 2, y));
-      }
-    } else if (const char16_t* value = RowValue(m, row)) {
+    if (const char16_t* value = RowValue(m, row)) {
       const int w = font->TextWidthInPixels(Text(value));
       gc->DrawText(Text(value), TPoint(x + r.w - 12 - w, y));
     }

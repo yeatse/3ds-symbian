@@ -8,9 +8,9 @@
 
 namespace oot3d::audio {
 
-// Playback volume in Volume::kSteps steps.
-void SetVolume(int level);
-int VolumeLevel();
+void VolumeKey(int direction);
+void VolumeFocus(bool focused);
+int VolumeIndicator();
 
 // Also writes the first seconds of output to E:\oot3d\audio.raw (s16 stereo
 // at kSampleRate), when config.ini sets dump_audio=<seconds>.

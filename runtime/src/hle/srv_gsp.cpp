@@ -22,6 +22,9 @@ constexpr uint32_t kQueueSlots = 0x34;
 constexpr uint32_t kPdcQueueLimit = 0x20;
 constexpr uint32_t kCommandSlots = 0xF;
 constexpr TInt kVBlankUs = 16667;
+// A frame that just misses its VBlank would otherwise wait a whole extra one.
+constexpr TInt kLateVBlankUs = 3000;
+constexpr TInt kLatePollUs = 500;
 
 enum Interrupt : uint8_t {
   kPsc0 = 0,
@@ -259,6 +262,8 @@ class Gsp : public Service {
     screens_dirty_ = true;
     if (screen == 0) {
       ++swaps_;
+      latched_ = vblanks_;
+      lists_at_latch_ = command_lists_;
     }
   }
 
@@ -295,6 +300,15 @@ class Gsp : public Service {
     }
   }
 
+  // A 30 FPS frame latches on the second VBlank after the previous one. Worth
+  // holding that VBlank back when the frame has no new image yet but has
+  // already submitted its main command lists. Called with the lock held.
+  bool FrameAlmostDone() const {
+    if (!block_ || !block_->host || vblanks_ - latched_ != 2) return false;
+    if (FramebufferUpdate(block_->host, 0, 0)[1]) return false;
+    return command_lists_ - lists_at_latch_ >= 2;
+  }
+
   static TInt VBlankThread(TAny* self) {
     auto* gsp = static_cast<Gsp*>(self);
     TTime next;
@@ -311,6 +325,21 @@ class Gsp : public Service {
         next = now;
       }
       Lock();
+      // Later VBlanks keep the 60 Hz schedule: re-phasing them after a
+      // hold slows the game when it would have caught up on its own.
+      if (gsp->FrameAlmostDone()) {
+        TTime start;
+        start.UniversalTime();
+        TInt delay = 0;
+        do {
+          Unlock();
+          const TInt left = kLateVBlankUs - delay;
+          User::AfterHighRes(left < kLatePollUs ? left : kLatePollUs);
+          Lock();
+          now.UniversalTime();
+          delay = static_cast<TInt>(now.MicroSecondsFrom(start).Int64());
+        } while (gsp->FrameAlmostDone() && delay < kLateVBlankUs);
+      }
       gsp->VBlank();
       Unlock();
     }
@@ -330,6 +359,8 @@ class Gsp : public Service {
   uint32_t last_swaps_ = 0;
   bool dumped_ = false;
   uint32_t command_lists_ = 0;
+  uint32_t latched_ = 0;         // vblanks_ when the top screen last changed
+  uint32_t lists_at_latch_ = 0;  // command_lists_ at that point
 };
 
 void CompleteOnGpu(uint8_t interrupt) {

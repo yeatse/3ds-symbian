@@ -90,45 +90,15 @@ int main() {
   c.Cancel();
   assert(!Snapshot().buttons);
 
-  // Phone keys: each source holds its button on its own; a click lasts four
-  // samples.
-  SetHardKey(HardKey::kVolumeUp, true);
-  SetHardKey(HardKey::kVolumeUpRemote, true);
-  SetHardKey(HardKey::kVolumeUp, false);
-  assert(Snapshot().buttons == kL);
-  SetHardKey(HardKey::kVolumeUpRemote, false);
+  // The camera key: either stage holds L, and releasing one leaves the
+  // other held.
   SetHardKey(HardKey::kCameraFocus, true);
   SetHardKey(HardKey::kCameraShutter, true);
-  SetHardKey(HardKey::kCameraShutter, false);
-  assert(Snapshot().buttons == kR);
   SetHardKey(HardKey::kCameraFocus, false);
+  assert(Snapshot().buttons == kL);
+  SetHardKey(HardKey::kCameraShutter, false);
   assert(!Snapshot().buttons);
-  ClickHardKey(HardKey::kVolumeUpRemote);
-  for (int i = 0; i < 4; ++i) assert(Snapshot().buttons == kL);
-  assert(!Snapshot().buttons);
-  SetHardKey(HardKey::kCameraShutter, true);
-  ClickHardKey(HardKey::kVolumeUpRemote);
+  SetHardKey(HardKey::kCameraFocus, true);
   ReleaseKeys();
   assert(!Snapshot().buttons);
-
-  // RemCon reports hold L and queue up for events.log; a reader that falls
-  // behind keeps the last sixteen.
-  std::uint32_t cursor = 0;
-  RemoteAction action;
-  assert(!NextRemoteEvent(&cursor, &action));
-  RemoteVolumeUp(RemoteAction::kPress);
-  assert(HardKeysHeld() && Snapshot().buttons == kL);
-  RemoteVolumeUp(RemoteAction::kRelease);
-  assert(!HardKeysHeld());
-  assert(NextRemoteEvent(&cursor, &action) && action == RemoteAction::kPress);
-  assert(NextRemoteEvent(&cursor, &action) && action == RemoteAction::kRelease);
-  assert(!NextRemoteEvent(&cursor, &action));
-  for (int i = 0; i < 20; ++i) RemoteVolumeUp(RemoteAction::kClick);
-  int queued = 0;
-  while (NextRemoteEvent(&cursor, &action)) {
-    assert(action == RemoteAction::kClick);
-    ++queued;
-  }
-  assert(queued == 16 && HardKeysHeld());
-  ReleaseKeys();
 }

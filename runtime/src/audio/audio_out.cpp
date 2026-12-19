@@ -18,13 +18,18 @@
 #include "runtime.h"
 #include "crash_report.h"
 #include "host_thread.h"
-#include "input.h"
 
 namespace oot3d::audio {
 
 namespace {
 
 Volume gVolume;
+
+std::uint32_t Milliseconds() {
+  TTime now;
+  now.UniversalTime();
+  return static_cast<std::uint32_t>(now.Int64() / 1000);
+}
 
 Refill gRefill = nullptr;
 void* gRefillContext = nullptr;
@@ -63,12 +68,10 @@ class Player final : public MDevSoundObserver {
   }
 
  private:
-  // RemCon delivers the volume keys on this thread; up is the L button.
-  static void RemoteKey(void*, int direction, symbian::VolumeKeyAction action) {
-    if (direction < 0) return;
-    input::RemoteVolumeUp(action == symbian::VolumeKeyAction::kClick   ? input::RemoteAction::kClick
-                          : action == symbian::VolumeKeyAction::kPress ? input::RemoteAction::kPress
-                                                                       : input::RemoteAction::kRelease);
+  static void RemoteKey(void* context, int direction) {
+    if (gVolume.Change(direction, Volume::Remote, Milliseconds())) {
+      static_cast<Player*>(context)->ApplyVolume();
+    }
   }
 
   void ApplyVolume() {
@@ -100,7 +103,7 @@ class Player final : public MDevSoundObserver {
     CleanupStack::PushL(device_);
     device_->InitializeL(*this, TFourCC(KMMFFourCCCodePCM16), EMMFStatePlaying);
     CBase* listener = nullptr;
-    TRAPD(key_error, listener = symbian::OpenVolumeKeyEventsL(RemoteKey, this));
+    TRAPD(key_error, listener = symbian::OpenVolumeKeysL(RemoteKey, this));
     RDebug::Printf("OOT3D RemCon volume listener status=%d", key_error);
     if (listener) {
       CleanupStack::PushL(listener);
@@ -272,9 +275,17 @@ Dump* gDump = nullptr;
 
 }  // namespace
 
-void SetVolume(int level) { gVolume.Set(level); }
+void VolumeKey(int direction) {
+  gVolume.Change(direction, Volume::Window, Milliseconds());
+}
 
-int VolumeLevel() { return gVolume.Level(); }
+void VolumeFocus(bool focused) {
+  gVolume.Focus(focused);
+}
+
+int VolumeIndicator() {
+  return gVolume.Indicator(Milliseconds());
+}
 
 static void StartOutput() {
   auto* player = new Player;

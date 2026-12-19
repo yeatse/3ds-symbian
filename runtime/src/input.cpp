@@ -44,28 +44,7 @@ constexpr Mapping kMap[] = {
     {kUpArrow, 0, kStickUp},       {kDownArrow, 0, kStickDown},
 };
 
-constexpr std::uint32_t kHardButton[] = {kL, kL, kR, kR};
-static_assert(sizeof(kHardButton) / sizeof(kHardButton[0]) ==
-              static_cast<int>(HardKey::kCount));
-// Snapshots a click stays down for: hid:USER samples at 60 Hz.
-constexpr std::uint32_t kClickSamples = 4;
-
 std::uint32_t gHardHeld = 0;  // one bit per HardKey
-std::uint32_t gHardClicks[static_cast<int>(HardKey::kCount)] = {};
-
-std::uint32_t HardButtons() {
-  const std::uint32_t held = __atomic_load_n(&gHardHeld, __ATOMIC_SEQ_CST);
-  std::uint32_t buttons = 0;
-  for (int i = 0; i < static_cast<int>(HardKey::kCount); ++i) {
-    std::uint32_t clicks = __atomic_load_n(&gHardClicks[i], __ATOMIC_SEQ_CST);
-    while (clicks &&
-           !__atomic_compare_exchange_n(&gHardClicks[i], &clicks, clicks - 1, false,
-                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-    }
-    if (held >> i & 1 || clicks) buttons |= kHardButton[i];
-  }
-  return buttons;
-}
 
 std::uint32_t gButtons = 0;
 std::uint32_t gPad = 0;  // 12 buttons and two biased 10-bit axes
@@ -111,48 +90,6 @@ void SetHardKey(HardKey key, bool down) {
   Update(&gHardHeld, 1u << static_cast<int>(key), down);
 }
 
-void ClickHardKey(HardKey key) {
-  __atomic_store_n(&gHardClicks[static_cast<int>(key)], kClickSamples, __ATOMIC_SEQ_CST);
-}
-
-bool HardKeysHeld() {
-  if (__atomic_load_n(&gHardHeld, __ATOMIC_SEQ_CST)) return true;
-  for (auto& clicks : gHardClicks) {
-    if (__atomic_load_n(&clicks, __ATOMIC_SEQ_CST)) return true;
-  }
-  return false;
-}
-
-namespace {
-constexpr std::uint32_t kRemoteLogSize = 16;
-// Each slot holds its sequence number above the action, so a reader can tell
-// a slot that is not written yet or already reused.
-std::uint32_t gRemoteLog[kRemoteLogSize] = {};
-std::uint32_t gRemoteNext = 0;
-}  // namespace
-
-void RemoteVolumeUp(RemoteAction action) {
-  if (action == RemoteAction::kClick) {
-    ClickHardKey(HardKey::kVolumeUpRemote);
-  } else {
-    SetHardKey(HardKey::kVolumeUpRemote, action == RemoteAction::kPress);
-  }
-  const std::uint32_t seq = __atomic_fetch_add(&gRemoteNext, 1, __ATOMIC_SEQ_CST);
-  __atomic_store_n(&gRemoteLog[seq % kRemoteLogSize],
-                   (seq + 1) << 4 | static_cast<std::uint32_t>(action), __ATOMIC_SEQ_CST);
-}
-
-bool NextRemoteEvent(std::uint32_t* cursor, RemoteAction* action) {
-  const std::uint32_t next = __atomic_load_n(&gRemoteNext, __ATOMIC_SEQ_CST);
-  if (next - *cursor > kRemoteLogSize) *cursor = next - kRemoteLogSize;
-  if (*cursor == next) return false;
-  const std::uint32_t slot = __atomic_load_n(&gRemoteLog[*cursor % kRemoteLogSize], __ATOMIC_SEQ_CST);
-  if (slot >> 4 != *cursor + 1) return false;  // still being written
-  *action = static_cast<RemoteAction>(slot & 15);
-  ++*cursor;
-  return true;
-}
-
 void SetPad(Pad pad) {
   const auto word = pad.buttons |
                     (static_cast<std::uint32_t>(pad.x + 512) << 12) |
@@ -164,12 +101,12 @@ void ReleaseKeys() {
   __atomic_store_n(&gButtons, 0u, __ATOMIC_SEQ_CST);
   __atomic_store_n(&gStick, 0u, __ATOMIC_SEQ_CST);
   __atomic_store_n(&gHardHeld, 0u, __ATOMIC_SEQ_CST);
-  for (auto& clicks : gHardClicks) __atomic_store_n(&clicks, 0u, __ATOMIC_SEQ_CST);
 }
 
 State Snapshot() {
   State s;
-  s.buttons = __atomic_load_n(&gButtons, __ATOMIC_SEQ_CST) | HardButtons();
+  s.buttons = __atomic_load_n(&gButtons, __ATOMIC_SEQ_CST) |
+              (__atomic_load_n(&gHardHeld, __ATOMIC_SEQ_CST) ? kL : 0);
   const std::uint32_t stick = __atomic_load_n(&gStick, __ATOMIC_SEQ_CST);
   s.circle_x = Axis(stick, kStickLeft, kStickRight);
   s.circle_y = Axis(stick, kStickDown, kStickUp);
