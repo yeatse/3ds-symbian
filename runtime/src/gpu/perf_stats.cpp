@@ -8,6 +8,8 @@
 #include <cstring>
 
 #include "cpu_profile.h"
+#include "gpu/stall_trace.h"
+#include "hle/ipc.h"
 #include "hle/kernel.h"
 
 namespace oot3d::gpu {
@@ -38,7 +40,7 @@ struct Accumulator {
 };
 
 int gPerfLogMode = 0;
-uint32_t gTimingWindow = 0;
+uint32_t gLastDspMix = 0;
 int64_t gStartUs = 0;
 Accumulator gHud, gCsv;
 
@@ -62,18 +64,6 @@ CpuTimes ReadCpuTimes() {
   return {ThreadCpuUs(), GuestCpuTimeUs(), gDspCpuUs.load(std::memory_order_relaxed)};
 }
 
-int32_t ProbeCpuUs() {
-  const auto start = ThreadCpuUs();
-  if (start < 0) return -1;
-  uint32_t x = 0x3715u;
-  for (unsigned i = 0; i < 32768; ++i) {
-    x = (x ^ (x >> 13)) * 0x9e3779b9u + i;
-    __asm__ volatile("" : "+r"(x));
-  }
-  const auto end = ThreadCpuUs();
-  return end > start ? static_cast<int32_t>(end - start) : -1;
-}
-
 int32_t Percent(int64_t from, int64_t to, int64_t wall_us) {
   if (from < 0 || to < from || wall_us <= 0) return -1;
   const int64_t pct = ((to - from) * 100 + wall_us / 2) / wall_us;
@@ -89,7 +79,6 @@ PerfWindow Finish(Accumulator& a, int64_t now_us, const CpuTimes& cpu) {
   w.frames = a.frames;
   w.draw_timing = a.fully_timed;
   w.counters = a.counters;
-  w.gauges = gPerfGauges;
   w.gpu_cpu_pct = Percent(a.cpu.gpu, cpu.gpu, wall);
   w.guest_cpu_pct = Percent(a.cpu.guest, cpu.guest, wall);
   w.dsp_cpu_pct = Percent(a.cpu.dsp, cpu.dsp, wall);
@@ -109,13 +98,20 @@ void WriteRow(PerfWindow& w) {
   OOT3D_PERF_SHARED(X)
 #undef X
   if (!gFileOpen) return;
-  w.probe_cpu_us = ProbeCpuUs();
+  stall::Collect();
+  const auto mixes = DspMixCount();
+  w.dsp_mixes = mixes - gLastDspMix;
+  gLastDspMix = mixes;
+  w.gauges = gPerfGauges;
   const uint64_t start = PerfNowUs();
   char row[kPerfCsvRowMax];
   const int len = FormatPerfCsvRow(w, row, sizeof(row));
   if (!len) RDebug::Printf("OOT3D perf row too long");
   // Flushed on close: the write itself belongs to the next window.
-  const TInt err = gFile.Write(TPtrC8(reinterpret_cast<const TUint8*>(row), len));
+  TInt err;
+  stall::Measure(stall::Kind::Write, 1, -1, [&] {
+    err = gFile.Write(TPtrC8(reinterpret_cast<const TUint8*>(row), len));
+  });
   if (err != KErrNone) RDebug::Printf("OOT3D perf write error %d", err);
   gPerfAccum.csv_write_us += PerfNowUs() - start;
 }
@@ -127,11 +123,10 @@ void ConfigurePerf(int show_fps, int perf_log) {
   gPerfLogMode = perf_log > 0 ? perf_log : 0;
   gPerfEnabled = gPerfHudMode > 0 || gPerfLogMode > 0;
   gPerfDetailed = gPerfHudMode >= 2 || gPerfLogMode > 0;
-  gDrawTiming = gPerfDetailed && DrawTimingForWindow(gPerfLogMode, 0);
+  gDrawTiming = DrawTiming(gPerfHudMode, gPerfLogMode);
 }
 
 int64_t PerfStartUs() { return gStartUs; }
-
 
 int64_t ThreadCpuUs() {
   TTimeIntervalMicroSeconds cpu;
@@ -144,27 +139,11 @@ uint64_t PerfNowUs() {
   return static_cast<uint64_t>(now.Int64());
 }
 
-void PerfRecordSvc(uint32_t number) {
-  Count(gShared.svcs);
-  if (number == 0x28) {
-    Count(gShared.tick_svcs);
-  } else if (number == 0x32) {
-    Count(gShared.ipc_svcs);
-  } else if (number == 0x22 || number == 0x24 || number == 0x25) {
-    Count(gShared.wait_svcs);
-  }
-}
-
 void PerfRecordFsRead(uint32_t bytes, bool hit, uint32_t io_us) {
   Count(gShared.fs_reads);
   Count(gShared.fs_hits, hit);
   Count(gShared.fs_bytes, bytes);
   Count(gShared.fs_io_us, io_us);
-}
-
-void PerfRecordDspMix(uint32_t us) {
-  Count(gShared.dsp_mixes);
-  Count(gShared.dsp_mix_us, us);
 }
 
 void PerfSetDspCpuUs(int64_t cpu_us) {
@@ -174,6 +153,7 @@ void PerfSetDspCpuUs(int64_t cpu_us) {
 namespace {
 
 void OpenCsv() {
+  gLastDspMix = DspMixCount();
   if (gFileOpen) return;
   if (gFs.Connect() == KErrNone) {
     if (gFile.Replace(gFs, _L("E:\\oot3d\\perf.csv"), EFileWrite) == KErrNone) {
@@ -195,20 +175,27 @@ void PerfInitOnGpuThread() {
   if (!gPerfEnabled) return;
   gStartUs = gHud.start_us = gCsv.start_us = static_cast<int64_t>(PerfNowUs());
   gHud.cpu = gCsv.cpu = ReadCpuTimes();
-  if (gPerfLogMode) OpenCsv();
+  if (gPerfLogMode) {
+    OpenCsv();
+    if (gFileOpen) stall::Start(gFs);
+  }
 }
 
 void SetPerfModes(int show_fps, int perf_log) {
   const bool was_enabled = gPerfEnabled;
+  const bool was_timed = gDrawTiming;
   const int old_hud = gPerfHudMode, old_log = gPerfLogMode;
   ConfigurePerf(show_fps, perf_log);
   const auto now = static_cast<int64_t>(PerfNowUs());
   const CpuTimes cpu = ReadCpuTimes();
   if (!gStartUs && gPerfEnabled) gStartUs = now;
   if (!was_enabled) gPerfAccum = {};
+  if (gPerfLogMode && old_log && gDrawTiming != was_timed) {
+    gCsv.fully_timed = false;
+  }
   // Each switch-on starts a fresh window rather than averaging in the time
   // spent switched off.
-  if (gPerfHudMode && !old_hud) {
+  if (gPerfHudMode && gPerfHudMode != old_hud) {
     gHud = {};
     gHud.start_us = now;
     gHud.cpu = cpu;
@@ -221,13 +208,18 @@ void SetPerfModes(int show_fps, int perf_log) {
     OOT3D_PERF_SHARED(X)
 #undef X
     OpenCsv();  // the first switch-on of a run replaces perf.csv; later ones append
+    if (gFileOpen) stall::Start(gFs);
   }
-  if (!gPerfLogMode && old_log && gFileOpen) gFile.Flush();
+  if (!gPerfLogMode && old_log && gFileOpen) {
+    stall::Stop(false);
+    gFile.Flush();
+  }
 }
 
 int PerfLogMode() { return gPerfLogMode; }
 
 void PerfClose() {
+  stall::Stop(true);
   profile::Stop();
   if (gFileOpen) {
     gFile.Flush();
@@ -239,10 +231,16 @@ void PerfClose() {
 
 void PerfOnFrameEnd(char* line1, std::size_t n1, char* line2, std::size_t n2) {
   if (!gPerfEnabled) return;
-  for (auto* a : {&gHud, &gCsv}) {
-    a->fully_timed &= gDrawTiming;
-    ++a->frames;
-    a->counters.Add(gPerfAccum);
+  if (gPerfHudMode) {
+    ++gHud.frames;
+    if (gPerfHudMode >= 2) {
+      gHud.counters.Add(gPerfAccum);
+    }
+  }
+  if (gPerfLogMode) {
+    ++gCsv.frames;
+    gCsv.fully_timed &= gDrawTiming;
+    gCsv.counters.Add(gPerfAccum);
   }
   gPerfAccum = {};
 
@@ -257,7 +255,6 @@ void PerfOnFrameEnd(char* line1, std::size_t n1, char* line2, std::size_t n2) {
   if (csv) {
     PerfWindow w = Finish(gCsv, now_us, cpu);
     WriteRow(w);
-    gDrawTiming = DrawTimingForWindow(gPerfLogMode, ++gTimingWindow);
   }
 }
 

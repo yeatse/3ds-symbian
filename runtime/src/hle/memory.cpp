@@ -119,6 +119,15 @@ void CommitWindow(uint32_t addr, uint32_t size) {
 
 uint32_t LinearBase() { return gLinear.Base(); }
 
+bool InCommittedHeap(uint32_t addr, uint32_t size, bool linear_only) {
+  const auto inside = [&](Arena& arena) {
+    const auto base = arena.Base();
+    const auto bytes = static_cast<uint32_t>(arena.Size());
+    return addr >= base && size <= bytes && addr - base <= bytes - size;
+  };
+  return inside(gLinear) || (!linear_only && inside(gHeap));
+}
+
 uint32_t CommittedMemory() {
   return static_cast<uint32_t>(gHeap.Size() + gLinear.Size());
 }

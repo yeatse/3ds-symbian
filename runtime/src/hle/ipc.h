@@ -10,6 +10,7 @@
 namespace oot3d {
 
 void DumpDspProgress();
+uint32_t DspMixCount();
 
 inline constexpr uint32_t kResultNotFound = 0xD8E06406;
 

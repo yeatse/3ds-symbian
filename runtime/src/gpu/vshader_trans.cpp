@@ -186,45 +186,125 @@ void UnwrapVec4Scalar(string* line) {
   }
 }
 
-bool UsesHazard(const string& expr, const uint8_t hazard[16]) {
-  for (size_t i = 0; i < expr.size(); ++i) {
-    if (expr[i] != 'r' || (i > 0 && IsIdentChar(expr[i - 1]))) {
+// GLSL register references emitted by Store and SplitSkin. A bare register
+// reads all four lanes. For chained swizzles the first mask is conservative.
+template <typename Visit>
+bool VisitRegisters(const string& text, size_t start, char prefix,
+                    Visit visit) {
+  for (size_t i = start; i + 1 < text.size(); ++i) {
+    if (text[i] != prefix || (i && IsIdentChar(text[i - 1])) ||
+        !IsDigit(text[i + 1])) {
       continue;
     }
     size_t j = i + 1;
-    if (j >= expr.size() || !IsDigit(expr[j])) {
-      continue;
-    }
     uint32_t reg = 0;
-    while (j < expr.size() && IsDigit(expr[j])) {
-      reg = reg * 10 + static_cast<uint32_t>(expr[j] - '0');
+    while (j < text.size() && IsDigit(text[j])) {
+      reg = reg * 10 + (text[j++] - '0');
+    }
+    if (reg >= 16 || (j < text.size() && IsIdentChar(text[j]))) {
+      continue;
+    }
+    uint8_t lanes = 0;
+    if (j < text.size() && text[j] == '.') {
       ++j;
-    }
-    if (reg >= 16 || (j < expr.size() && IsIdentChar(expr[j]))) {
-      continue;
-    }
-    if (!hazard[reg]) {
-      continue;
-    }
-    if (j < expr.size() && expr[j] == '.') {
-      uint8_t used = 0;
-      size_t k = j + 1;
-      while (k < expr.size()) {
-        const uint8_t bit = LaneMaskBits(expr[k]);
-        if (!bit) {
-          break;
-        }
-        used |= bit;
-        ++k;
+      while (j < text.size() && LaneMaskBits(text[j])) {
+        lanes |= LaneMaskBits(text[j++]);
       }
-      if (used & hazard[reg]) {
-        return true;
-      }
-    } else {
+    }
+    if (visit(reg, lanes ? lanes : 15)) {
       return true;
     }
+    i = j - 1;
   }
   return false;
+}
+
+bool UsesHazard(const string& expr, const uint8_t hazard[16]) {
+  return VisitRegisters(expr, 0, 'r', [&](unsigned reg, uint8_t lanes) {
+    return hazard[reg] & lanes;
+  });
+}
+
+uint32_t RegisterMask(const string& text, char prefix) {
+  uint32_t mask = 0;
+  VisitRegisters(text, 0, prefix, [&](unsigned reg, uint8_t) {
+    mask |= 1u << reg;
+    return false;
+  });
+  return mask;
+}
+
+// Store and SplitSkin write "rN.mask = expr;" or "rN.mask += expr;".
+struct RegisterStore {
+  char target;
+  unsigned reg;
+  uint8_t lanes;
+  bool accumulate;
+  size_t rhs;
+
+  bool Parse(const string& line) {
+    size_t i = line.find_first_not_of(' ');
+    if (i == string::npos || i + 1 == line.size()) {
+      return false;
+    }
+    target = line[i++];
+    if ((target != 'r' && target != 'o') || !IsDigit(line[i])) {
+      return false;
+    }
+    reg = 0;
+    while (i < line.size() && IsDigit(line[i])) {
+      reg = reg * 10 + (line[i++] - '0');
+    }
+    if (reg >= 16 || i == line.size() || line[i++] != '.') {
+      return false;
+    }
+    lanes = 0;
+    while (i < line.size() && LaneMaskBits(line[i])) {
+      lanes |= LaneMaskBits(line[i++]);
+    }
+    accumulate = line.compare(i, 4, " += ") == 0;
+    if (!lanes || (!accumulate && line.compare(i, 3, " = ") != 0)) {
+      return false;
+    }
+    rhs = i + (accumulate ? 4 : 3);
+    return true;
+  }
+};
+
+// PICA outputs cannot be source registers. Only discard whole, pure stores
+// in a single basic block. Address updates and skinning locals stay in order.
+void PruneStores(std::vector<string>& lines, const string& outputs) {
+  for (const auto& line : lines) {
+    if (line.find_first_of("{}") != string::npos ||
+        HasIdentifier(line, "break") || HasIdentifier(line, "return")) {
+      return;
+    }
+  }
+  uint8_t live[16]{}, out[16]{};
+  VisitRegisters(outputs, 0, 'o', [&](unsigned reg, uint8_t lanes) {
+    out[reg] |= lanes;
+    return false;
+  });
+  for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+    auto& line = *it;
+    RegisterStore store;
+    size_t rhs = 0;
+    if (store.Parse(line)) {
+      auto& needed = store.target == 'r' ? live[store.reg] : out[store.reg];
+      if (!(needed & store.lanes)) {
+        line.clear();
+        continue;
+      }
+      if (!store.accumulate) {
+        needed &= ~store.lanes;
+      }
+      rhs = store.rhs;
+    }
+    VisitRegisters(line, rhs, 'r', [&](unsigned reg, uint8_t lanes) {
+      live[reg] |= lanes;
+      return false;
+    });
+  }
 }
 
 bool AnyHazard(const uint8_t hazard[16]) {
@@ -283,39 +363,11 @@ void RewritePicaMulLine(string* line, uint8_t hazard[16], bool* force_keep_mul) 
       }
     }
   }
-  // Parse assignment "rN.mask [= or +=] rhs;" to update lane hazards.
-  const string updated = TrimSpaces(*line);
-  if (updated.size() < 6 || updated[0] != 'r' || !IsDigit(updated[1])) {
+  RegisterStore store;
+  if (!store.Parse(*line) || store.target != 'r') {
     return;
   }
-  size_t idx = 1;
-  uint32_t reg = 0;
-  while (idx < updated.size() && IsDigit(updated[idx])) {
-    reg = reg * 10 + static_cast<uint32_t>(updated[idx] - '0');
-    ++idx;
-  }
-  if (reg >= 16 || idx >= updated.size() || updated[idx] != '.') {
-    return;
-  }
-  ++idx;
-  uint8_t wmask = 0;
-  while (idx < updated.size() && LaneMaskBits(updated[idx])) {
-    wmask |= LaneMaskBits(updated[idx]);
-    ++idx;
-  }
-  if (!wmask) {
-    return;
-  }
-  bool accumulate = false;
-  if (updated.compare(idx, 3, " = ") == 0) {
-    idx += 3;
-  } else if (updated.compare(idx, 4, " += ") == 0) {
-    accumulate = true;
-    idx += 4;
-  } else {
-    return;
-  }
-  const string rhs = updated.substr(idx);
+  const string rhs = line->substr(store.rhs);
   const bool rhs_haz = *force_keep_mul ||
                        rhs.find("inversesqrt(") != string::npos ||
                        rhs.find("1.0 /") != string::npos ||
@@ -323,9 +375,9 @@ void RewritePicaMulLine(string* line, uint8_t hazard[16], bool* force_keep_mul) 
                        rhs.find("exp2(") != string::npos ||
                        UsesHazard(rhs, hazard);
   if (rhs_haz) {
-    hazard[reg] |= wmask;
-  } else if (!accumulate) {
-    hazard[reg] &= static_cast<uint8_t>(~wmask);
+    hazard[store.reg] |= store.lanes;
+  } else if (!store.accumulate) {
+    hazard[store.reg] &= static_cast<uint8_t>(~store.lanes);
   }
 }
 
@@ -333,40 +385,46 @@ class Translator {
  public:
   explicit Translator(const VertexShaderKey& key) : key_(key) {}
 
-  string Run(VertexConstants* constants, VertexPath path, SkinDecisions skin) {
+  string Run(VertexConstants* constants, VertexPath path, SkinDecisions skin,
+             uint32_t varyings) {
+    varyings_ = varyings;
+    Outputs(&outputs_);
     skin_ = skin;
     ResetMoves();
     path_ = path;
-    constants_ = constants;
     if (constants) {
       *constants = {};
     }
     body_.reserve(8192);
     Emit(key_.entry, kShaderCodeWords, 1);
     if (path_ != VertexPath::Dynamic) Fatal("unmatched vertex selector", key_.entry);
-    // Relative indexing needs the original register numbers throughout.
-    if (constants && indirect_) {
-      body_.clear();
-      path_ = path;
-      inner_ = false;
-      known_ = -1;
-      ResetMoves();
-      constants_ = nullptr;
-      Emit(key_.entry, kShaderCodeWords, 1);
-      constants->count = kFloatUniforms;
-      for (uint32_t i = 0; i < kFloatUniforms; ++i) constants->source[i] = i;
-    }
+    // Emit once with original register numbers, even when the first
+    // relative reference is near the end of the program.
     bool inline_main = false;
-    bool cleaned = false;
-    // Split 3/4-bone skinning across cb/cn/cs; CleanBody handles the rest.
-    if (skin_.bits && constants && CountDynamicReads(body_) >= 16) {
-      SplitSkin(constants, &inline_main);
-    } else if (skin_.bits) {
+    const bool cleaned = skin_.bits || varyings_ != kAllVaryings;
+    if (skin_.bits && constants &&
+        ((skin_.bits & SkinDecisions::kPreblend) || skin_.LiveSlots() ||
+         CountDynamicReads(body_) >= 16)) {
+      if (!SplitSkin(constants, &inline_main)) {
+        inline_main = CleanBody();
+      }
+    } else if (cleaned) {
       inline_main = CleanBody();
-      cleaned = true;
     }
-    string outputs;
-    Outputs(&outputs);
+    if (constants && !constants->split_skin) {
+      if (indirect_ && (skin_.bits & SkinDecisions::kRigidPalette) &&
+          CompactStaticUniforms(constants, false, true)) {
+        constants->rigid_palette = true;
+      } else if (indirect_) {
+        constants->count = kFloatUniforms;
+        for (uint32_t i = 0; i < kFloatUniforms; ++i) {
+          constants->source[i] = i;
+        }
+      } else if (!CompactStaticUniforms(constants, false)) {
+        Fatal("invalid static vertex constant", key_.entry);
+      }
+    }
+    const auto& outputs = outputs_;
     const bool split = constants && constants->split_skin;
     const bool prune = split || cleaned;
     string out;
@@ -382,35 +440,45 @@ class Translator {
       if (count) out += Format("uniform vec4 c[%u];\n", count);
     }
     out += "uniform vec2 u_depth;\n";
+    const uint32_t inputs =
+        prune ? key_.input_mask & RegisterMask(body_, 'v') : key_.input_mask;
     for (uint32_t i = 0; i < 16; ++i) {
-      if ((key_.input_mask & (1u << i)) &&
-          (!prune || HasIdentifier(body_, Format("v%u", i)))) {
+      if (inputs & (1u << i)) {
         out += Format("attribute vec4 v%u;\n", i);
       }
     }
-    out +=
-        "varying vec4 v_color;\nvarying vec4 v_tc0;\nvarying vec4 v_tc12;\n"
-        "varying vec4 v_quat;\nvarying vec3 v_view;\n";
-    const string combined = prune ? body_ + outputs : string();
+    if (varyings_ & kVaryColor) {
+      out += "varying vec4 v_color;\n";
+    }
+    if (varyings_ & 1) {
+      out += "varying vec4 v_tc0;\n";
+    }
+    if (varyings_ & 6) {
+      out += "varying vec4 v_tc12;\n";
+    }
+    if (varyings_ & kVaryLighting) {
+      out += "varying vec4 v_quat;\nvarying vec3 v_view;\n";
+    }
+    const uint32_t temps = prune ? RegisterMask(body_, 'r') : 0xffff;
+    const uint32_t written =
+        prune ? RegisterMask(body_, 'o') | RegisterMask(outputs, 'o') : 0xffff;
     const char* decl_indent = inline_main ? "  " : "";
     string decls;
     for (uint32_t i = 0; i < 16; ++i) {
-      const string r = Format("r%u", i);
-      if (!prune || HasIdentifier(combined, r)) {
-        decls += Format("%svec4 %s = vec4(0.0);\n", decl_indent, r.c_str());
+      if (temps & (1u << i)) {
+        decls += Format("%svec4 r%u = vec4(0.0);\n", decl_indent, i);
       }
-      const string o = Format("o%u", i);
-      if (!prune || HasIdentifier(combined, o)) {
-        decls += Format("%svec4 %s = vec4(0.0);\n", decl_indent, o.c_str());
+      if (written & (1u << i)) {
+        decls += Format("%svec4 o%u = vec4(0.0);\n", decl_indent, i);
       }
     }
-    if (!prune || HasIdentifier(combined, "a0")) {
+    if (!prune || HasIdentifier(body_, "a0")) {
       decls += Format("%sivec2 a0 = ivec2(0);\n", decl_indent);
     }
-    if (!prune || HasIdentifier(combined, "aL")) {
+    if (!prune || HasIdentifier(body_, "aL")) {
       decls += Format("%sint aL = 0;\n", decl_indent);
     }
-    if (!prune || HasIdentifier(combined, "cc")) {
+    if (!prune || HasIdentifier(body_, "cc")) {
       decls += Format("%sbvec2 cc = bvec2(false);\n", decl_indent);
     }
     if (!inline_main) {
@@ -452,7 +520,6 @@ vec4 picaMul(vec4 a, vec4 b) {
     path_ = path;
     inner_ = false;
     known_ = -1;
-    constants_ = nullptr;
     Emit(key_.entry, kShaderCodeWords, 1);
     mask_out_ = nullptr;
     if (path_ != VertexPath::Dynamic) {
@@ -464,6 +531,8 @@ vec4 picaMul(vec4 a, vec4 b) {
  private:
   struct SkinBlock {
     string indent;
+    size_t start = 0;
+    char lane = 0;
     size_t a0y_start = 0;
     size_t dots_start = 0;
     size_t block_end = 0;
@@ -550,10 +619,10 @@ vec4 picaMul(vec4 a, vec4 b) {
         has_acc = true;
         block_end = cursor;
       }
-      blocks.push_back({indent, a0y_start, dots_start, block_end, has_acc});
+      blocks.push_back({indent, pos, lane, a0y_start, dots_start, block_end, has_acc});
       pos = block_end;
     }
-    if ((blocks.size() != 3 && blocks.size() != 4) ||
+    if (blocks.size() < 2 || blocks.size() > 4 ||
         CountDynamicReads(body_) != 6 * blocks.size()) {
       return false;
     }
@@ -565,8 +634,39 @@ vec4 picaMul(vec4 a, vec4 b) {
 
     const string saved_body = body_;
     const bool four_bone = blocks.size() == 4;
+    const bool blend = skin_.bits & SkinDecisions::kPreblend;
+    const unsigned live_slots = skin_.LiveSlots();
+    if (blend || live_slots) {
+      if (four_bone || !blocks.front().has_acc || live_slots > blocks.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].lane != "xyz"[i]) {
+          return false;
+        }
+      }
+    } else if (blocks.size() == 2) {
+      return false;
+    }
     for (size_t i = blocks.size(); i-- > 0;) {
       const auto& b = blocks[i];
+      if (blend || (live_slots && i >= live_slots)) {
+        string replacement;
+        if (blend && i == 0) {
+          // The replacement v6 is a byte offset in rows, not a bone number.
+          replacement = b.indent + "a0.x = int(v6.x);\n";
+          for (int k = 0; k < 3; ++k) {
+            replacement +=
+                b.indent +
+                Format("r8.%c += dot(cb[a0.x + %d], r15);\n", "xyz"[k], k);
+            replacement +=
+                b.indent +
+                Format("r11.%c += dot(cn[a0.x + %d], r14.xyz);\n", "xyz"[k], k);
+          }
+        }
+        body_.replace(b.start, b.block_end - b.start, replacement);
+        continue;
+      }
       string repl;
       for (int k = 0; k < 3; ++k) {
         const string idx = k ? Format(" + %d", k) : string();
@@ -617,10 +717,11 @@ vec4 picaMul(vec4 a, vec4 b) {
     }
 
     bool can_inline = CleanBody();
-    if (!CompactStaticUniforms(constants)) {
+    if (!CompactStaticUniforms(constants, true)) {
       body_ = saved_body;
       return false;
     }
+    constants->preblend = blend;
     *inline_main = can_inline;
     return true;
   }
@@ -648,11 +749,11 @@ vec4 picaMul(vec4 a, vec4 b) {
       lines.pop_back();
     }
     auto is_cc_write = [](const string& line) {
-      const string t = TrimSpaces(line);
-      if (t.rfind("cc.x = ", 0) != 0 && t.rfind("cc.y = ", 0) != 0) {
-        return false;
-      }
-      return !HasIdentifier(t.substr(7), "cc");
+      const size_t pos = line.find_first_not_of(' ');
+      return pos != string::npos &&
+             (line.compare(pos, 7, "cc.x = ") == 0 ||
+              line.compare(pos, 7, "cc.y = ") == 0) &&
+             line.find("cc", pos + 7) == string::npos;
     };
     bool cc_read = false;
     for (const auto& line : lines) {
@@ -661,80 +762,140 @@ vec4 picaMul(vec4 a, vec4 b) {
         break;
       }
     }
-    string cleaned;
-    cleaned.reserve(body_.size());
+    if (!cc_read) {
+      for (auto& line : lines) {
+        if (is_cc_write(line)) {
+          line.clear();
+        }
+      }
+    }
+    if (can_inline && (skin_.bits & SkinDecisions::kNoDiffuse)) {
+      // Only remove the RGB add fed by a known zero diffuse product.
+      // The product's alpha, ambient term and any normal-based UVs stay live.
+      bool zero_rgb = false;
+      for (auto& line : lines) {
+        if (line.find_first_of("{}") != string::npos) {
+          zero_rgb = false;
+          continue;
+        }
+        RegisterStore store;
+        if (!store.Parse(line) || store.target != 'r') {
+          continue;
+        }
+        if (store.reg == 4 && (store.lanes & 7)) {
+          const auto s = TrimSpaces(line);
+          zero_rgb =
+              s == "r4.xyzw = (picaMul((c[81].xyzw), (r0.xyzw))).xyzw;" ||
+              s == "r4.xyzw = (picaMul((c[84].xyzw), (r0.xyzw))).xyzw;";
+        } else if (zero_rgb && store.reg == 10) {
+          const auto s = TrimSpaces(line);
+          if (s == "r10.xyz = ((r3.xxxx) * (r4.xyzz) + (r10.xyzz)).xyz;" ||
+              s == "r10.xyz = ((r3.yyyy) * (r4.xyzz) + (r10.xyzz)).xyz;") {
+            line.clear();
+          }
+        }
+      }
+    }
+    if (can_inline && varyings_ != kAllVaryings) {
+      PruneStores(lines, outputs_);
+    }
+    body_.clear();
     uint8_t hazard[16]{};
     bool force_keep_mul = false;
     for (string& line : lines) {
-      if (!cc_read && is_cc_write(line)) {
+      if (line.empty()) {
         continue;
       }
-      UnwrapVec4Scalar(&line);
-      RewritePicaMulLine(&line, hazard, &force_keep_mul);
-      cleaned += line;
-      cleaned += '\n';
+      if (skin_.bits) {
+        UnwrapVec4Scalar(&line);
+        RewritePicaMulLine(&line, hazard, &force_keep_mul);
+      }
+      body_ += line;
+      body_ += '\n';
     }
-    body_.swap(cleaned);
     return can_inline;
   }
 
-  bool CompactStaticUniforms(VertexConstants* constants) {
-    bool used[kFloatUniforms]{};
-    for (size_t i = 0; i < body_.size(); ++i) {
-      if (body_[i] != 'c' || (i > 0 && IsIdentChar(body_[i - 1])) ||
-          i + 2 >= body_.size() || body_[i + 1] != '[') {
-        continue;
-      }
-      const size_t close = body_.find(']', i + 2);
-      if (close == string::npos || close == i + 2) {
-        return false;
-      }
-      uint32_t idx = 0;
-      for (size_t k = i + 2; k < close; ++k) {
-        if (!IsDigit(body_[k])) {
-          return false;
-        }
-        idx = idx * 10 + static_cast<uint32_t>(body_[k] - '0');
-        if (idx >= kFloatUniforms) {
-          return false;
-        }
-      }
-      used[idx] = true;
-    }
-    int slot_of[kFloatUniforms];
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < kFloatUniforms; ++i) {
-      if (used[i]) {
-        slot_of[i] = static_cast<int>(count);
-        constants->source[count++] = static_cast<uint8_t>(i);
-      } else {
-        slot_of[i] = -1;
-      }
-    }
-    if (2 * kSkinBoneRows + count + 1 > 128) {
-      return false;
-    }
+  bool CompactStaticUniforms(VertexConstants* constants, bool split,
+                             bool rigid = false) {
+    uint8_t slots[kFloatUniforms]{};  // One-based, zero means unseen.
+    VertexConstants packed;
+
+    // Keep the palette last so a draw can leave unused bones untouched.
+    // Its base is known only once all direct references have been packed.
+    struct Fixup {
+      size_t pos;
+      uint32_t row;
+    } fixups[6];
+
+    unsigned fixup_count = 0;
     string rebuilt;
     rebuilt.reserve(body_.size());
-    for (size_t i = 0; i < body_.size();) {
-      if (body_[i] == 'c' && (i == 0 || !IsIdentChar(body_[i - 1])) &&
-          i + 2 < body_.size() && body_[i + 1] == '[') {
-        const size_t close = body_.find(']', i + 2);
-        uint32_t idx = 0;
-        for (size_t k = i + 2; k < close; ++k) {
-          idx = idx * 10 + static_cast<uint32_t>(body_[k] - '0');
+    size_t start = 0;
+    for (size_t i = body_.find("c["); i != string::npos;
+         i = body_.find("c[", start)) {
+      size_t j = i + 2;
+      if (j == body_.size() || !IsDigit(body_[j])) {
+        return false;
+      }
+      uint32_t index = 0;
+      while (j < body_.size() && IsDigit(body_[j])) {
+        index = index * 10 + (body_[j++] - '0');
+        if (index >= kFloatUniforms) {
+          return false;
         }
-        rebuilt += Format("cs[%d]", slot_of[idx]);
-        i = close + 1;
+      }
+      if (j == body_.size()) {
+        return false;
+      }
+      rebuilt.append(body_, start, i - start);
+      rebuilt += split ? "cs[" : "c[";
+      if (body_[j] == ']') {
+        if (!slots[index]) {
+          packed.source[packed.count++] = index;
+          slots[index] = packed.count;
+        }
+        rebuilt += std::to_string(slots[index] - 1);
+        rebuilt += ']';
+        start = j + 1;
       } else {
-        rebuilt += body_[i++];
+        if (!rigid || fixup_count == 6 || index < kSkinBoneBase ||
+            index >= kSkinBoneBase + 3 ||
+            (body_.compare(j, 8, " + a0.x]") &&
+             body_.compare(j, 8, " + a0.y]"))) {
+          return false;
+        }
+        fixups[fixup_count++] = {rebuilt.size(), index - kSkinBoneBase};
+        rebuilt += '0';
+        rebuilt.append(body_, j, 8);
+        start = j + 8;
       }
     }
-    body_.swap(rebuilt);
-    constants->count = count;
-    constants->split_skin = true;
-    constants->bone_base = kSkinBoneBase;
-    constants->bone_rows = kSkinBoneRows;
+    if (rigid) {
+      if (!fixup_count || packed.count + kSkinBoneRows > kFloatUniforms) {
+        return false;
+      }
+      while (fixup_count) {
+        const auto& f = fixups[--fixup_count];
+        rebuilt.replace(f.pos, 1, std::to_string(packed.count + f.row));
+      }
+      for (uint32_t row = 0; row < kSkinBoneRows; ++row) {
+        packed.source[packed.count++] = kSkinBoneBase + row;
+      }
+    }
+    if (split) {
+      if (2 * kSkinBoneRows + packed.count + 1 > 128) {
+        return false;
+      }
+      packed.split_skin = true;
+      packed.bone_base = kSkinBoneBase;
+      packed.bone_rows = kSkinBoneRows;
+    }
+    if (start) {
+      rebuilt.append(body_, start, string::npos);
+      body_.swap(rebuilt);
+    }
+    *constants = packed;
     return true;
   }
 
@@ -763,12 +924,6 @@ vec4 picaMul(vec4 a, vec4 b) {
       Fatal("vertex shader reads a float uniform past c95", reg);
     }
     if (address) indirect_ = true;
-    if (constants_ && !address) {
-      uint32_t slot = 0;
-      while (slot < constants_->count && constants_->source[slot] != index) ++slot;
-      if (slot == constants_->count) constants_->source[constants_->count++] = index;
-      return Format("c[%u]", slot);
-    }
     switch (address) {
       case 0:
         return Format("c[%u]", index);
@@ -843,6 +998,21 @@ vec4 picaMul(vec4 a, vec4 b) {
     const uint32_t pattern = key_.swizzle[Bits(word, 0, 7)];
     const bool inverted = op >= kDphi && op <= kSlti;
     const uint32_t address = Bits(word, 19, 2);
+    const uint32_t dest = Bits(word, 21, 5);
+    if (op != kMova) {
+      const int reg = Bits(word, 12, 7);
+      TrackStore(dest, pattern,
+                 op == kMov && !address && !(pattern & 16) && reg >= 32
+                     ? reg - 32
+                     : -1);
+    }
+    if (mask_out_) {
+      if (op > kSlti || (op > kMov && op < kDphi) ||
+          (op > kRsq && op < kMova) || op == 7) {
+        Fatal("unsupported vertex shader instruction", word);
+      }
+      return;
+    }
     string a, b;
     if (inverted) {
       a = Source(Bits(word, 14, 5), 0, pattern, 1);
@@ -851,11 +1021,24 @@ vec4 picaMul(vec4 a, vec4 b) {
       a = Source(Bits(word, 12, 7), address, pattern, 1);
       b = Source(Bits(word, 7, 5), 0, pattern, 2);
     }
-    const uint32_t dest = Bits(word, 21, 5);
-    if (op != kMova) {
-      const int reg = Bits(word, 12, 7);
-      TrackStore(dest, pattern, op == kMov && !address && !(pattern & 16) && reg >= 32
-                                    ? reg - 32 : -1);
+    if ((op == kDp3 || op == kDp4) && !address &&
+        (pattern & 0x3ffff0) == 0x6c360) {
+      // Unnegated identity swizzles on both sources, before uniform compaction.
+      const auto row = Bits(word, 12, 7) - 32;
+      const auto flags = skin_.bits;
+      if ((row >= 4 && row <= 6 && (flags & SkinDecisions::kViewIdentity)) ||
+          (row >= 10 && row <= 11 && (flags & SkinDecisions::kUvIdentity))) {
+        const char lane = "xyzw"[row >= 10 ? row - 10 : row - 4];
+        return Store(depth, dest, pattern, "vec4(" + b + "." + lane + ")");
+      }
+      if (row < 4 && op == kDp4 && (flags & SkinDecisions::kSparseProjection)) {
+        const char lane = "yxzz"[row];
+        string sum = a + "." + lane + " * " + b + "." + lane;
+        if (row == 2) {
+          sum += " + " + a + ".w * " + b + ".w";
+        }
+        return Store(depth, dest, pattern, "vec4(" + sum + ")");
+      }
     }
     switch (op) {
       case kAdd:
@@ -968,14 +1151,17 @@ vec4 picaMul(vec4 a, vec4 b) {
   void Compare(int depth, uint32_t word) {
     static const char* const kOps[] = {"==", "!=", "<", "<=", ">", ">="};
     const uint32_t pattern = key_.swizzle[Bits(word, 0, 7)];
-    const string a = Source(Bits(word, 12, 7), Bits(word, 19, 2), pattern, 1);
-    const string b = Source(Bits(word, 7, 5), 0, pattern, 2);
     known_ = Decision(word, pattern);
     const uint32_t ops[2] = {Bits(word, 24, 3), Bits(word, 21, 3)};
+    if (ops[0] > 5 || ops[1] > 5) {
+      Fatal("unknown vertex shader compare", word);
+    }
+    if (mask_out_) {
+      return;
+    }
+    const string a = Source(Bits(word, 12, 7), Bits(word, 19, 2), pattern, 1);
+    const string b = Source(Bits(word, 7, 5), 0, pattern, 2);
     for (int i = 0; i < 2; ++i) {
-      if (ops[i] > 5) {
-        Fatal("unknown vertex shader compare", word);
-      }
       const char c = "xy"[i];
       Line(depth, Format("cc.%c = %s.%c %s %s.%c;", c, a.c_str(), c, kOps[ops[i]],
                          b.c_str(), c));
@@ -985,6 +1171,10 @@ vec4 picaMul(vec4 a, vec4 b) {
   void MultiplyAdd(int depth, uint32_t word, bool inverted) {
     const uint32_t pattern = key_.swizzle[Bits(word, 0, 5)];
     const uint32_t address = Bits(word, 22, 2);
+    TrackStore(Bits(word, 24, 5), pattern);
+    if (mask_out_) {
+      return;
+    }
     const string a = Source(Bits(word, 17, 5), 0, pattern, 1);
     string b, c;
     if (inverted) {
@@ -994,7 +1184,6 @@ vec4 picaMul(vec4 a, vec4 b) {
       b = Source(Bits(word, 10, 7), address, pattern, 2);
       c = Source(Bits(word, 5, 5), 0, pattern, 3);
     }
-    TrackStore(Bits(word, 24, 5), pattern);
     Store(depth, Bits(word, 24, 5), pattern, a + " * " + b + " + " + c);
   }
 
@@ -1191,21 +1380,37 @@ vec4 picaMul(vec4 a, vec4 b) {
     *out +=
         "  gl_Position = vec4(p.xy, 2.0 * (u_depth.x * p.z + u_depth.y * p.w) - p.w, "
         "p.w);\n";
-    *out += "  v_color = min(abs(vec4(" + get(kColorR, "0.0") + ", " + get(kColorR + 1, "0.0") +
-            ", " + get(kColorR + 2, "0.0") + ", " + get(kColorR + 3, "0.0") +
-            ")), vec4(1.0));\n";
-    *out += "  v_tc0 = vec4(" + get(kTc0U, "0.0") + ", " + get(kTc0V, "0.0") + ", " +
-            get(kTc0W, "0.0") + ", 0.0);\n";
-    *out += "  v_tc12 = vec4(" + get(kTc1U, "0.0") + ", " + get(kTc1V, "0.0") + ", " +
-            get(kTc2U, "0.0") + ", " + get(kTc2V, "0.0") + ");\n";
-    *out += "  v_quat = vec4(" + get(kQuatX, "0.0") + ", " + get(kQuatX + 1, "0.0") + ", " +
-            get(kQuatX + 2, "0.0") + ", " + get(kQuatX + 3, "0.0") + ");\n";
-    *out += "  v_view = vec3(" + get(kViewX, "0.0") + ", " + get(kViewX + 1, "0.0") + ", " +
-            get(kViewX + 2, "0.0") + ");\n";
+    if (varyings_ & kVaryColor) {
+      *out += "  v_color = min(abs(vec4(" + get(kColorR, "0.0") + ", " +
+              get(kColorR + 1, "0.0") + ", " + get(kColorR + 2, "0.0") + ", " +
+              get(kColorR + 3, "0.0") + ")), vec4(1.0));\n";
+    }
+    if (varyings_ & 1) {
+      *out += "  v_tc0 = vec4(" + get(kTc0U, "0.0") + ", " + get(kTc0V, "0.0") +
+              ", " + get(kTc0W, "0.0") + ", 0.0);\n";
+    }
+    if (varyings_ & 6) {
+      auto tex = [&](uint32_t semantic, const char* fallback) {
+        return (varyings_ & (semantic < kTc2U ? 2 : 4))
+                   ? get(semantic, fallback)
+                   : string(fallback);
+      };
+      *out += "  v_tc12 = vec4(" + tex(kTc1U, "0.0") + ", " +
+              tex(kTc1V, "0.0") + ", " + tex(kTc2U, "0.0") + ", " +
+              tex(kTc2V, "0.0") + ");\n";
+    }
+    if (varyings_ & kVaryLighting) {
+      *out += "  v_quat = vec4(" + get(kQuatX, "0.0") + ", " +
+              get(kQuatX + 1, "0.0") + ", " + get(kQuatX + 2, "0.0") + ", " +
+              get(kQuatX + 3, "0.0") + ");\n";
+      *out += "  v_view = vec3(" + get(kViewX, "0.0") + ", " +
+              get(kViewX + 1, "0.0") + ", " + get(kViewX + 2, "0.0") + ");\n";
+    }
   }
 
   const VertexShaderKey& key_;
-  VertexConstants* constants_ = nullptr;
+  uint32_t varyings_ = kAllVaryings;
+  string outputs_;
   bool indirect_ = false;
   VertexPath path_ = VertexPath::Dynamic;
   bool inner_ = false;
@@ -1218,19 +1423,68 @@ vec4 picaMul(vec4 a, vec4 b) {
 
 }  // namespace
 
-SkinDecisions SkinDecisions::From(const float (*c)[4]) {
-  SkinDecisions result{1u << 17};
-  for (int i = 0; i < 2; ++i) {
-    result.bits |= unsigned(c[95][i] <= c[92][3]) << i;
-    for (int j = 0; j < 3; ++j) {
-      result.bits |= unsigned(c[95][i] == c[92][j]) << (5 + 2*j + i);
-      result.bits |= unsigned(c[93][i] == c[89][j]) << (11 + 2*j + i);
+void SkinDecisions::Specialize(const float (*c)[4], uint32_t varyings) {
+  auto identity = [&](unsigned base, unsigned rows) {
+    for (unsigned i = 0; i < rows; ++i) {
+      for (unsigned j = 0; j < 4; ++j) {
+        if (c[base + i][j] != float(i == j)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (identity(4, 3)) {
+    bits |= kViewIdentity;
+  }
+  if ((varyings & 7) && identity(10, 2)) {
+    bits |= kUvIdentity;
+  }
+  if (c[0][0] == 0 && c[0][2] == 0 && c[0][3] == 0 && c[1][1] == 0 &&
+      c[1][2] == 0 && c[1][3] == 0 && c[2][0] == 0 && c[2][1] == 0 &&
+      c[3][0] == 0 && c[3][1] == 0 && c[3][3] == 0) {
+    bits |= kSparseProjection;
+  }
+  if ((varyings & kVaryColor) && c[81][0] == 0 && c[81][1] == 0 &&
+      c[81][2] == 0 && c[84][0] == 0 && c[84][1] == 0 && c[84][2] == 0) {
+    bits |= kNoDiffuse;
+  }
+}
+
+uint32_t SkinDecisions::MaskForTexCoords(uint32_t decisions, uint32_t coords) {
+  for (unsigned j = 0; j < 3; ++j) {
+    if (!(coords & (1u << j))) {
+      decisions &= ~((3u << 5 | 3u << 11) << (2 * j));
     }
   }
-  for (int j = 0; j < 3; ++j) {
-    result.bits |= unsigned(c[93][1] == c[80 + 3*j][3]) << (2 + j);
+  return decisions;
+}
+
+SkinDecisions SkinDecisions::From(const float (*c)[4], uint32_t mask) {
+  uint32_t bits = 0;
+  if (mask & 3) {
+    bits =
+        unsigned(c[95][0] <= c[92][3]) | (unsigned(c[95][1] <= c[92][3]) << 1);
   }
-  return result;
+  for (unsigned j = 0; j < 3; ++j) {
+    if (mask & (1u << (2 + j))) {
+      bits |= unsigned(c[93][1] == c[80 + 3 * j][3]) << (2 + j);
+    }
+    const unsigned mode = 5 + 2 * j, uv = 11 + 2 * j;
+    if (mask & (3u << mode)) {
+      bits |= unsigned(c[95][0] == c[92][j]) << mode;
+      bits |= unsigned(c[95][1] == c[92][j]) << (mode + 1);
+      // TCj reads the UV selector only if neither mode comparison matched.
+      if (bits & mask & (3u << mode)) {
+        continue;
+      }
+    }
+    if (mask & (3u << uv)) {
+      bits |= unsigned(c[93][0] == c[89][j]) << uv;
+      bits |= unsigned(c[93][1] == c[89][j]) << (uv + 1);
+    }
+  }
+  return {(bits & mask) | (1u << 17)};
 }
 
 bool HasVertexSelector(const VertexShaderKey& key) {
@@ -1270,9 +1524,10 @@ uint32_t SkinDecisionMask(const VertexShaderKey& key, VertexPath path) {
   return Translator(key).CollectDecisionMask(path);
 }
 
-string TranslateVertexShader(const VertexShaderKey& key, VertexConstants* constants,
-                             VertexPath path, SkinDecisions skin) {
-  return Translator(key).Run(constants, path, skin);
+string TranslateVertexShader(const VertexShaderKey& key,
+                             VertexConstants* constants, VertexPath path,
+                             SkinDecisions skin, uint32_t varyings) {
+  return Translator(key).Run(constants, path, skin, varyings);
 }
 
 }  // namespace oot3d::gpu

@@ -1,0 +1,179 @@
+diff --git a/src/emu/common/include/common/guest_trap.h b/src/emu/common/include/common/guest_trap.h
+index 941da65..61b23b1 100644
+--- a/src/emu/common/include/common/guest_trap.h
++++ b/src/emu/common/include/common/guest_trap.h
+@@ -19,6 +19,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <string>
+ 
+@@ -48,6 +49,9 @@ namespace eka2l1::common::guest_trap {
+ 
+     bool enabled();
+ 
++    extern std::atomic<bool> trace_edges;
++    void record_edge(std::uint32_t pc, std::uint32_t target);
++
+     // Parses an "OOT3D_TRAP ..." debug print. Returns true if the trap window changed.
+     bool handle_marker(const std::string &line);
+ 
+diff --git a/src/emu/common/src/guest_trap.cpp b/src/emu/common/src/guest_trap.cpp
+index e48461e..4ff47eb 100644
+--- a/src/emu/common/src/guest_trap.cpp
++++ b/src/emu/common/src/guest_trap.cpp
+@@ -27,6 +27,7 @@
+ 
+ namespace eka2l1::common::guest_trap {
+     std::uint32_t armed_image_end = 0;
++    std::atomic<bool> trace_edges{ false };
+ 
+     namespace {
+         constexpr std::size_t MAX_UNIQUE_REPORTS = 4096;
+@@ -40,6 +41,7 @@ namespace eka2l1::common::guest_trap {
+             bool break_on_hit = false;
+             bool pending_break = false;
+             bool limit_reported = false;
++            std::unordered_set<std::uint64_t> edge_seen;
+             std::unordered_set<std::uint64_t> reloc_seen;
+             std::unordered_set<std::uint32_t> tls_seen;
+         };
+@@ -109,6 +111,7 @@ namespace eka2l1::common::guest_trap {
+         const std::lock_guard<std::mutex> guard(s.lock);
+ 
+         if (line.find(" off") != std::string::npos) {
++            trace_edges = false;
+             armed_image_end = 0;
+             s.chunk_base = s.chunk_end = s.delta = 0;
+             LOG_ERROR(MEMORY, "OOT3D_TRAP disarmed");
+@@ -133,6 +136,8 @@ namespace eka2l1::common::guest_trap {
+         s.break_on_hit = env_flag("OOT3D_TRAP_BREAK");
+         s.pending_break = false;
+         s.limit_reported = false;
++        s.edge_seen.clear();
++        trace_edges = env_flag("OOT3D_TRACE_EDGES");
+         s.reloc_seen.clear();
+         s.tls_seen.clear();
+         armed_image_end = image_end;
+@@ -142,6 +147,25 @@ namespace eka2l1::common::guest_trap {
+         return true;
+     }
+ 
++    void record_edge(const std::uint32_t pc, const std::uint32_t target) {
++        trap_state &s = state();
++        const std::lock_guard<std::mutex> guard(s.lock);
++        if (!in_chunk(s, pc) || !trace_edges) {
++            return;
++        }
++
++        const std::uint64_t key = (static_cast<std::uint64_t>(pc) << 32) | target;
++        if (!s.edge_seen.insert(key).second) {
++            return;
++        }
++        if (s.edge_seen.size() > 32768) {
++            trace_edges = false;
++            LOG_ERROR(MEMORY, "OOT3D_EDGE limit reached");
++            return;
++        }
++        LOG_INFO(MEMORY, "OOT3D_EDGE src=0x{:08X} dst=0x{:08X}", original_pc(s, pc), original_pc(s, target));
++    }
++
+     access_action check_access(const std::uint32_t addr, const std::uint32_t pc, const std::uint32_t lr,
+         const access_kind kind, const bool mapped) {
+         trap_state &s = state();
+diff --git a/src/emu/cpu/src/dyncom/arm_dyncom_interpreter.cpp b/src/emu/cpu/src/dyncom/arm_dyncom_interpreter.cpp
+index 93e5c8b..49cdaad 100644
+--- a/src/emu/cpu/src/dyncom/arm_dyncom_interpreter.cpp
++++ b/src/emu/cpu/src/dyncom/arm_dyncom_interpreter.cpp
+@@ -23,6 +23,7 @@
+ #include <cstring>
+ 
+ #include <cpu/arm_interface.h>
++#include <common/guest_trap.h>
+ 
+ #define RM BITS(sht_oper, 0, 3)
+ #define RS BITS(sht_oper, 8, 11)
+@@ -2911,6 +2912,7 @@ ADD_INST : {
+ 
+         bool carry;
+         bool overflow;
++        const std::uint32_t at = cpu->Reg[15];
+         RD = AddWithCarry(rn_val, SHIFTER_OPERAND, 0, &carry, &overflow);
+ 
+         if (inst_cream->S && (inst_cream->Rd == 15)) {
+@@ -2926,6 +2928,8 @@ ADD_INST : {
+             cpu->VFlag = overflow;
+         }
+         if (inst_cream->Rd == 15) {
++            if (eka2l1::common::guest_trap::trace_edges.load(std::memory_order_relaxed))
++                eka2l1::common::guest_trap::record_edge(at, RD);
+             INC_PC(sizeof(add_inst));
+             goto DISPATCH;
+         }
+@@ -3051,6 +3055,8 @@ BLX_INST : {
+         unsigned int inst = inst_cream->inst;
+         if (BITS(inst, 20, 27) == 0x12 && BITS(inst, 4, 7) == 0x3) {
+             const std::uint32_t jump_address = cpu->Reg[inst_cream->val.Rm];
++            if (eka2l1::common::guest_trap::trace_edges.load(std::memory_order_relaxed))
++                eka2l1::common::guest_trap::record_edge(cpu->Reg[15], jump_address);
+             cpu->Reg[14] = (cpu->Reg[15] + cpu->GetInstructionSize());
+             if (cpu->TFlag)
+                 cpu->Reg[14] |= 0x1;
+@@ -3090,6 +3096,8 @@ BXJ_INST : {
+         if (inst_cream->Rm == 15)
+             address += 2 * cpu->GetInstructionSize();
+ 
++        if (inst_cream->Rm != 14 && eka2l1::common::guest_trap::trace_edges.load(std::memory_order_relaxed))
++            eka2l1::common::guest_trap::record_edge(cpu->Reg[15], address);
+         cpu->TFlag = address & 1;
+         cpu->Reg[15] = address & 0xfffffffe;
+         link = &inst_cream->link[0];
+@@ -3232,8 +3240,11 @@ CPY_INST : {
+     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
+         mov_inst *inst_cream = (mov_inst *)inst_base->component;
+ 
++        const std::uint32_t at = cpu->Reg[15];
+         RD = SHIFTER_OPERAND;
+         if (inst_cream->Rd == 15) {
++            if (inst_cream->shifter_operand != 14 && eka2l1::common::guest_trap::trace_edges.load(std::memory_order_relaxed))
++                eka2l1::common::guest_trap::record_edge(at, RD);
+             INC_PC(sizeof(mov_inst));
+             goto DISPATCH;
+         }
+@@ -3379,6 +3390,8 @@ LDR_INST : {
+     LS_GET_ADDR(addr);
+ 
+     unsigned int value = cpu->ReadMemory32(addr);
++    if (BITS(inst_cream->inst, 12, 15) == 15 && eka2l1::common::guest_trap::trace_edges.load(std::memory_order_relaxed))
++        eka2l1::common::guest_trap::record_edge(cpu->Reg[15], value);
+     cpu->Reg[BITS(inst_cream->inst, 12, 15)] = value;
+ 
+     if (BITS(inst_cream->inst, 12, 15) == 15) {
+@@ -3400,6 +3413,8 @@ LDRCOND_INST : {
+         LS_GET_ADDR(addr);
+ 
+         unsigned int value = cpu->ReadMemory32(addr);
++        if (BITS(inst_cream->inst, 12, 15) == 15 && eka2l1::common::guest_trap::trace_edges.load(std::memory_order_relaxed))
++            eka2l1::common::guest_trap::record_edge(cpu->Reg[15], value);
+         cpu->Reg[BITS(inst_cream->inst, 12, 15)] = value;
+ 
+         if (BITS(inst_cream->inst, 12, 15) == 15) {
+@@ -3688,6 +3703,7 @@ MOV_INST : {
+     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
+         mov_inst *inst_cream = (mov_inst *)inst_base->component;
+ 
++        const std::uint32_t at = cpu->Reg[15];
+         RD = SHIFTER_OPERAND;
+         if (inst_cream->S && (inst_cream->Rd == 15)) {
+             if (cpu->CurrentModeHasSPSR()) {
+@@ -3701,6 +3717,8 @@ MOV_INST : {
+             UPDATE_CFLAG_WITH_SC;
+         }
+         if (inst_cream->Rd == 15) {
++            if (eka2l1::common::guest_trap::trace_edges.load(std::memory_order_relaxed))
++                eka2l1::common::guest_trap::record_edge(at, RD);
+             INC_PC(sizeof(mov_inst));
+             goto DISPATCH;
+         }

@@ -11,7 +11,7 @@ def inspect_run(log: str) -> tuple[int, int]:
     if log.count("OOT3D runtime start") != 1:
         raise ValueError("expected one runtime start")
     before, run = log.split("OOT3D runtime start")
-    backends = re.findall(r"iOS CPU backend: (\w+)", before)
+    backends = re.findall(r"(?:iOS|Desktop) CPU backend: (\w+)", before)
     if not backends or backends[-1] != "dyncom":
         raise ValueError("missing dyncom boot evidence")
     error = re.search(

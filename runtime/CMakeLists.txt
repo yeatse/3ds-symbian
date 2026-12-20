@@ -23,8 +23,11 @@ symbian_add_executable(oot3d
   src/gpu/pad_overlay.cpp
   src/gpu/perf_hud.cpp
   src/gpu/perf_stats.cpp
+  src/gpu/program_warmup.cpp
+  src/gpu/stall_trace.cpp
   src/gpu/pica_cmd.cpp
   src/gpu/position_bound.cpp
+  src/gpu/draw_specialization.cpp
   src/gpu/renderer.cpp
   src/gpu/shader_dump.cpp
   src/gpu/tev_shader_gen.cpp
@@ -41,6 +44,7 @@ symbian_add_executable(oot3d
   src/hle/srv_gsp.cpp
   src/hle/srv_hid.cpp
   src/hle/srv_misc.cpp
+  src/hle/srv_y2r.cpp
   src/hle/svc_dispatch.cpp)
 target_include_directories(oot3d PRIVATE src)
 target_link_libraries(oot3d PRIVATE Symbian::FileServer Symbian::GlesDisplay
@@ -71,10 +75,10 @@ target_compile_options(oot3d PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-O2>)
 if(SYMBIAN_TARGET_FPU STREQUAL "vfpv2")
   set_property(SOURCE src/audio/dsp_core.cpp src/audio/audio_out.cpp
     src/gpu/renderer.cpp src/gpu/vshader_trans.cpp src/gpu/geometry.cpp src/gpu/position_bound.cpp
-    src/gpu/texture.cpp src/gpu/transfer.cpp src/gpu/pica_cmd.cpp
-    src/gpu/perf_stats.cpp src/gpu/lighting.cpp src/gpu/tev_shader_gen.cpp src/controls.cpp
+    src/gpu/texture.cpp src/gpu/transfer.cpp src/gpu/pica_cmd.cpp src/gpu/draw_specialization.cpp
+    src/gpu/perf_stats.cpp src/gpu/stall_trace.cpp src/gpu/lighting.cpp src/gpu/tev_shader_gen.cpp src/controls.cpp
     src/hle/memory.cpp src/hle/kernel.cpp src/hle/svc_dispatch.cpp
     src/hle/ipc_router.cpp src/hle/srv_dsp.cpp src/hle/srv_gsp.cpp
-    src/hle/srv_fs.cpp
+    src/hle/srv_fs.cpp src/hle/srv_y2r.cpp
     APPEND PROPERTY COMPILE_OPTIONS "-marm")
 endif()

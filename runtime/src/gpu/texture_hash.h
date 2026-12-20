@@ -15,6 +15,17 @@ inline uint32_t HashRotate(uint32_t word) {
 #endif
 }
 
+// Keep the state before rotation so ARM can fold it into the next EOR.
+template <unsigned Shift>
+inline uint32_t HashXor(uint32_t state, uint32_t word) {
+#if defined(__arm__) && !defined(__thumb__)
+  __asm__("eor %0, %1, %0, ror %2" : "+r"(state) : "r"(word), "I"(32 - Shift));
+  return state;
+#else
+  return HashRotate<Shift>(state) ^ word;
+#endif
+}
+
 // The freestanding SDK emits an external call for each std::memcpy.
 template <bool Aligned>
 inline uint64_t HashBytes(const uint8_t* data, uint32_t size) {
@@ -23,13 +34,15 @@ inline uint64_t HashBytes(const uint8_t* data, uint32_t size) {
   }
   uint32_t h0 = 0x811C9DC5u ^ size;
   uint32_t h1 = 0x9E3779B9u ^ (size << 7);
+  h0 = HashRotate<19>(h0);
+  h1 = HashRotate<21>(h1);
   uint32_t i = 0;
   auto pair = [&](uint32_t pos) {
     uint32_t w0, w1;
     __builtin_memcpy(&w0, data + pos, 4);
     __builtin_memcpy(&w1, data + pos + 4, 4);
-    h0 = HashRotate<13>((h0 ^ w0) * 0x01000193u);
-    h1 = HashRotate<11>((h1 ^ w1) * 0x85EBCA6Bu);
+    h0 = HashXor<13>(h0, w0) * 0x01000193u;
+    h1 = HashXor<11>(h1, w1) * 0x85EBCA6Bu;
   };
   if constexpr (Aligned) {
     for (; size - i >= 32; i += 32) {
@@ -43,6 +56,8 @@ inline uint64_t HashBytes(const uint8_t* data, uint32_t size) {
   for (; size - i >= 8; i += 8) {
     pair(i);
   }
+  h0 = HashRotate<13>(h0);
+  h1 = HashRotate<11>(h1);
   if (size - i >= 4) {
     uint32_t w0;
     __builtin_memcpy(&w0, data + i, 4);

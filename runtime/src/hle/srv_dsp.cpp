@@ -3,7 +3,6 @@
 // result. Protocol and DSP RAM layout follow Citra/Azahar's HLE DSP.
 
 #include <e32debug.h>
-#include <hal.h>
 
 #include <atomic>
 
@@ -21,13 +20,9 @@ namespace oot3d {
 
 namespace {
 
-std::atomic<uint32_t> gRefills{0};
 std::atomic<uint32_t> gRefillTimeouts{0};
 std::atomic<uint32_t> gSkipped{0};
 std::atomic<uint32_t> gMixCount{0};
-std::atomic<uint32_t> gInterruptCount{0};
-std::atomic<uint32_t> gRegionPair{0};
-std::atomic<uint32_t> gDspPhase{0};
 
 constexpr TInt kDspRamSize = 0x80000;
 constexpr uint32_t kDspRamProcessOffset = 0x40000;  // DSP word 0 -> byte
@@ -260,7 +255,6 @@ class Dsp : public Service {
       dsp->pending_.store(false, std::memory_order_release);
       if (dsp->on_ && dsp->events_[kPipeAudio]) {
         dsp->Signal(kPipeAudio);
-        ++gInterruptCount;
       }
       Unlock();
     }
@@ -273,13 +267,13 @@ class Dsp : public Service {
     start.UniversalTime();
     int64_t frames = 0;
     unsigned paced = 0;
-    uint64_t ticks = 0;
+    unsigned ticks = 0;
     WatchFaults();
     oot3d_set_runfast();
     for (;;) {
-      gDspPhase.store(1, std::memory_order_relaxed);
       User::AfterHighRes(kAudioFrameUs);
-      if (gpu::PerfDetailed() && (++ticks % 20u) == 0u) {
+      if (gpu::PerfDetailed() && ++ticks == 20) {
+        ticks = 0;
         TTimeIntervalMicroSeconds cpu;
         if (RThread().GetCpuTime(cpu) == KErrNone && cpu.Int64() >= 0) {
           gpu::PerfSetDspCpuUs(cpu.Int64());
@@ -313,12 +307,10 @@ class Dsp : public Service {
           paced = 0;
         }
         ++frames;
-        gDspPhase.store(2, std::memory_order_relaxed);
         dsp->mixer_lock_.Wait();
         mixed |= dsp->MixLocked();
         dsp->mixer_lock_.Signal();
       }
-      gDspPhase.store(5, std::memory_order_relaxed);
       if (mixed && !dsp->pending_.exchange(true, std::memory_order_acq_rel)) {
         dsp->interrupt_ready_.Signal();
       }
@@ -345,7 +337,6 @@ class Dsp : public Service {
       ++mixed;
     }
     dsp->credit_.fetch_add(mixed, std::memory_order_relaxed);
-    gRefills.fetch_add(mixed, std::memory_order_relaxed);
     dsp->mixer_lock_.Signal();
     if (mixed && !dsp->pending_.exchange(true, std::memory_order_acq_rel)) {
       dsp->interrupt_ready_.Signal();
@@ -356,25 +347,8 @@ class Dsp : public Service {
     const bool on = on_;
     if (on) {
       uint8_t* ram = ram_.Base();
-      gDspPhase.store(3, std::memory_order_relaxed);
-      auto counter = [ram](uint32_t region) {
-        return *reinterpret_cast<const uint16_t*>(ram + region + audio::kRegionFrameCounter);
-      };
-      gRegionPair.store((uint32_t{counter(kRegion0)} << 16) | counter(kRegion1),
-                        std::memory_order_relaxed);
-      if (gpu::PerfEnabled() && counter_hz_ > 0) {
-        const uint32_t t0 = User::FastCounter();
-        core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
-        // Whole microseconds of the running total, so short mixes still count.
-        mix_ticks_ += User::FastCounter() - t0;
-        const uint64_t us = mix_ticks_ * 1000000u / static_cast<uint32_t>(counter_hz_);
-        gpu::PerfRecordDspMix(static_cast<uint32_t>(us - mix_us_));
-        mix_us_ = us;
-      } else {
-        core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
-      }
-      ++gMixCount;
-      gDspPhase.store(4, std::memory_order_relaxed);
+      core_.Tick(ram + kRegion0, ram + kRegion1, frame_);
+      gMixCount.fetch_add(1, std::memory_order_relaxed);
       audio::PushOutput(frame_, audio::kFrameSamples);
     }
     return on;
@@ -385,10 +359,6 @@ class Dsp : public Service {
       return;
     }
     ticking_ = true;
-    if (HAL::Get(HALData::EFastCounterFrequency, counter_hz_) != KErrNone) {
-      counter_hz_ = 0;
-    }
-    RDebug::Printf("OOT3D dsp fast counter %d Hz", counter_hz_);
     audio::SetRefill(Refill, this);
     if (interrupt_ready_.CreateLocal(0) != KErrNone) {
       Fatal("DSP interrupt semaphore", 0);
@@ -425,17 +395,15 @@ class Dsp : public Service {
   uint32_t pipe_read_[kPipes] = {};
   bool on_ = false;
   bool ticking_ = false;
-  TInt counter_hz_ = 0;
-  uint64_t mix_ticks_ = 0;  // FastCounter ticks inside Core::Tick
-  uint64_t mix_us_ = 0;
 };
 
 }  // namespace
 
+uint32_t DspMixCount() { return gMixCount.load(std::memory_order_relaxed); }
+
 void DumpDspProgress() {
-  RDebug::Printf("OOT3D dsp mixes=%u interrupts=%u regions=0x%08x phase=%u skipped=%u refills=%u timeouts=%u",
-                 gMixCount.load(), gInterruptCount.load(), gRegionPair.load(), gDspPhase.load(),
-                 gSkipped.load(), gRefills.load(), gRefillTimeouts.load());
+  RDebug::Printf("OOT3D dsp mixes=%u skipped=%u refill timeouts=%u",
+                 DspMixCount(), gSkipped.load(), gRefillTimeouts.load());
 }
 
 Service* NewDspService() { return new Dsp; }

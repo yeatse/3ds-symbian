@@ -7,20 +7,26 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <e32debug.h>
 
-#include "gpu/geometry.h"
+#include "gpu/constant_upload.h"
 #include "gpu/dirty_pages.h"
-#include "gpu/program_hash.h"
+#include "gpu/draw_specialization.h"
+#include "gpu/geometry.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
 #include "gpu/position_bound.h"
+#include "gpu/program_hash.h"
+#include "gpu/program_warmup.h"
 #include "gpu/shader_dump.h"
+#include "gpu/stall_trace.h"
 #include "gpu/tev_shader_gen.h"
 #include "gpu/vertex_cache.h"
 #include "gpu/vshader_trans.h"
@@ -68,22 +74,38 @@ struct Alias {
 };
 
 constexpr GLint kFogUnit = 3;
-constexpr uint32_t kFogTexels = 256;
+FogTable gFogTable;
 
-struct Program {
-  VertexConstants constants;
+using ShaderCache = std::unordered_map<std::string, GLuint>;
+using Shader = ShaderCache::value_type;
+
+struct VertexAnalysis {
+  VertexPath path = VertexPath::Dynamic;
+  uint32_t decisions = 0;
   PositionSlice position;
+};
+
+struct ProgramDesc {
+  VertexConstants constants;
   uint32_t number = 0;
   uint64_t key = 0;
   uint32_t vs_bytes = 0, fs_bytes = 0, vs_dyn_reads = 0;
   uint32_t skin_bits = 0, vs_path = 0, input_mask = 0, output_mask = 0;
-  bool tested = false;
+  GLint c_count = kFloatUniforms, cb_count = kSkinBoneRows,
+        cn_count = kSkinBoneRows;
+};
+
+struct Program : ProgramDesc {
+  const Shader* vertex = nullptr;
+  const Shader* fragment = nullptr;
+  uint32_t link_cost = 0;
+  bool pending = false;
+  bool drawn = false;
   bool cs_uses_bones = false;
-  bool c_valid = false;
-  uint32_t c_versions[kFloatUniforms] = {};
+  ConstantUpload upload;
   GLint row_locations[kFloatUniforms] = {};  // Encoded as location + 2.
-  GLfloat packed[kFloatUniforms][4] = {};
   bool bone_valid = false;
+  uint32_t palette_version = 0, weight_version = 0;
   uint32_t bone_versions[kSkinBoneRows] = {};
   GLint cb_rows[kSkinBoneRows] = {};  // Encoded as location + 2.
   GLint cn_rows[kSkinBoneRows] = {};
@@ -91,12 +113,11 @@ struct Program {
   GLuint id = 0;
   GLint c = -1, cb = -1, cn = -1, depth = -1, constant = -1, buffer_color = -1,
         alpha_ref = -1, border = -1, fog_sampler = -1;
-  GLint c_count = 96, cb_count = 0, cn_count = 0, constant_count = 6,
-        border_count = 3;
+  GLint constant_count = 6, border_count = 3;
   GLint tex[3] = {-1, -1, -1};
   GLint fog_color = -1, lights = -1, gas = -1;
-  int location[16];  // GL attribute location of each input register, -1 if unused
-  uint32_t uniform_generation = 0;
+  int location
+      [16];  // GL attribute location of each input register, -1 if unused
   uint32_t bone_generation = 0;
   uint32_t cached_depth_regs[3] = {};
   uint32_t cached_const_regs[6] = {};
@@ -213,9 +234,6 @@ struct GlStateCache {
       glUseProgram(id);
       program = id;
       program_valid = true;
-      if (PerfEnabled()) {
-        ++PerfAccum().prog_switches;
-      }
     }
   }
 
@@ -271,19 +289,49 @@ struct GlStateCache {
 
 std::vector<Target> gTargets;
 std::vector<Alias> gAliases;
-std::unordered_map<uint64_t, Program> gPrograms;
-std::unordered_map<uint64_t, uint32_t> gDecisionMasks;
+// Many PICA keys may select one GL program. Its uniforms and the shadow
+// copies tracking them must always have exactly one owner.
+std::deque<Program> gLinked;
+std::unordered_map<uint64_t, Program*> gPrograms;
+// Programs, vertex analyses and compiled shaders live for the GL context.
+// unordered_map rehash preserves references. The short lookup tables below
+// borrow those entries and never own a second copy of source or position code.
+std::unordered_map<uint64_t, VertexAnalysis> gVertexAnalyses;
+
+struct ProgramSlot : ProgramHashSlot {
+  uint64_t vertex_hash = 0;
+  uint32_t skin_bits = 0;
+  bool selector = false, skip_fog = false;
+  uint32_t decision_mask = 0;
+  const VertexAnalysis* analysis = nullptr;
+  Program* program = nullptr;
+};
+
+struct VertexStage {
+  const Program* program = nullptr;
+  const VertexAnalysis* analysis = nullptr;
+  uint32_t skin_bits = 0;
+  uint32_t varyings = 0;
+  const Shader* shader = nullptr;
+};
+
+struct FragmentStage {
+  FragmentKey key{};
+  const Shader* shader = nullptr;
+};
+
+VertexStage gVertices[64];
+FragmentStage gFragments[64];
 GlStateCache gGl;
 bool gBottomVisible = false;
-bool gSkipFrame = false;
 
-// Hidden or skipped targets keep their last image.
-bool KeepsImage(const Target& t) {
-  return t.has_rendered && (gSkipFrame || (!gBottomVisible && t.is_bottom));
+// Keep the hidden bottom screen's last complete image for layout changes.
+bool KeepHiddenBottom(const Target& t) {
+  return !gBottomVisible && t.is_bottom && t.has_rendered;
 }
 uint32_t gCodeGeneration = ~0u;
 uint64_t gCodeHash = 0;
-ProgramHashSlot gProgramHashes[128];
+ProgramSlot gProgramHashes[128];
 uint32_t gProgramOrdinal = 0;
 GlAbortFn gAbortHandler = nullptr;
 uint32_t gTotalDraws = 0;
@@ -307,7 +355,7 @@ size_t CountAnyDynReads(const std::string& src) {
   return n;
 }
 
-void RecordProgramInfo(const Program& p) {
+void RecordProgramInfo(const ProgramDesc& p) {
   gLastInfo.programs = static_cast<uint32_t>(gPrograms.size());
   gLastInfo.targets = static_cast<uint32_t>(gTargets.size());
   gLastInfo.program_number = p.number;
@@ -331,18 +379,6 @@ void RecordProgramInfo(const Program& p) {
     gLastInfo.fs_source = nullptr;
   }
   gLastInfo.info_log = nullptr;
-}
-
-uint32_t gCleanCheckDraw = 0;
-
-void CheckGl(const char* stage) {
-  if (const GLenum err = glGetError()) {
-    if (gAbortHandler) {
-      gAbortHandler(stage, err);
-    }
-    Fatal(stage, err);
-  }
-  gCleanCheckDraw = gTotalDraws;
 }
 
 uint64_t Fnv(const void* data, size_t size, uint64_t h = 1469598103934665603ull) {
@@ -412,7 +448,7 @@ Target& GetTarget(const uint32_t* regs) {
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                               GL_RENDERBUFFER, t.depth_rb);
   }
-  CheckGlAlloc("render target allocate", t.fb_width, t.fb_height, color_format,
+  RecordGlAlloc("render target allocate", t.fb_width, t.fb_height, color_format,
                t.fb_width * t.fb_height * 8);
   const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
   if (status != GL_FRAMEBUFFER_COMPLETE) {
@@ -427,12 +463,15 @@ Target& GetTarget(const uint32_t* regs) {
   return gTargets.back();
 }
 
-GLuint Compile(GLenum type, const std::string& source) {
+const Shader* Compile(GLenum type, const std::string& source,
+                      bool warming = false) {
   // Each linked program keeps its own uniforms, but stages can be shared.
-  static std::unordered_map<std::string, GLuint> vertices, fragments;
+  static ShaderCache vertices, fragments;
   auto& cache = type == GL_VERTEX_SHADER ? vertices : fragments;
   const auto it = cache.find(source);
-  if (it != cache.end()) return it->second;
+  if (it != cache.end()) {
+    return &*it;
+  }
   const GLuint shader = glCreateShader(type);
   const char* text = source.c_str();
   glShaderSource(shader, 1, &text, nullptr);
@@ -443,6 +482,10 @@ GLuint Compile(GLenum type, const std::string& source) {
     char log[512] = {};
     glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
     RDebug::Printf("OOT3D gpu shader compile failed: %s", log);
+    if (warming) {
+      glDeleteShader(shader);
+      return nullptr;
+    }
     DumpShader(type == GL_VERTEX_SHADER ? "fail.vert" : "fail.frag", source);
     gLastInfoLog = log;
     gLastInfo.info_log = gLastInfoLog.c_str();
@@ -458,8 +501,7 @@ GLuint Compile(GLenum type, const std::string& source) {
     }
     Fatal("compile generated shader", type);
   }
-  cache.emplace(source, shader);
-  return shader;
+  return &*cache.emplace(source, shader).first;
 }
 
 uint32_t InputMask(const uint32_t* regs) {
@@ -484,140 +526,30 @@ void UsePassthrough(VertexShaderKey& vs, uint32_t outputs) {
   vs.output_mask = vs.input_mask = (1u << outputs) - 1;
 }
 
-const Program& GetProgram(const PicaState& state) {
-  const uint32_t* regs = state.regs;
-  if (gCodeGeneration != state.code_generation) {
-    gCodeGeneration = state.code_generation;
-    gCodeHash = Fnv(state.swizzle, sizeof(state.swizzle), Fnv(state.code, sizeof(state.code)));
-  }
-  VertexShaderKey vs{};
-  vs.code = state.code;
-  vs.swizzle = state.swizzle;
-  vs.entry = regs[kRegVsEntryPoint] & 0xFFFF;
-  vs.bools = regs[kRegVsBoolUniform] & 0xFFFF;
-  for (uint32_t i = 0; i < 4; ++i) {
-    vs.ints[i] = regs[kRegVsIntUniform0 + i] & 0xFFFFFF;
-  }
-  vs.output_mask = regs[kRegVsOutputMask] & 0xFFFF;
-  for (uint32_t i = 0; i < 7; ++i) {
-    vs.outmap[i] = regs[kRegOutmap0 + i];
-  }
-  vs.input_mask = InputMask(regs);
-  // A geometry draw uploads one already transformed attribute per outmap.
-  const bool expanded = (regs[kRegGeostageConfig] & 3) == 2;
-  if (expanded) {
-    uint32_t outputs = 0;
-    for (unsigned m = regs[kRegGsMask] & 65535; m; m >>= 1) {
-      outputs += m & 1;
-    }
-    if (!outputs || outputs > 7) {
-      Fatal("geometry outmap size", outputs);
-    }
-    UsePassthrough(vs, outputs);
-  }
-  const FragmentKey fs = MakeFragmentKey(regs);
-  const auto seed = expanded ? 0x4753454d4954ULL : gCodeHash;
-  auto& slot = gProgramHashes[gProgramOrdinal++ & 127];
-  uint64_t key = slot.hash;
-  if (!slot.Matches(seed, vs, fs)) {
-    key = Fnv(&vs.entry, sizeof(vs) - offsetof(VertexShaderKey, entry), seed);
-    key = Fnv(&fs, sizeof(fs), key);
-    slot.Store(seed, vs, fs, key);
-  } else if (PerfEnabled()) {
-    ++PerfAccum().program_hash_hits;
-  }
-  VertexPath path = VertexPath::Dynamic;
-  SkinDecisions skin;
-  if (!expanded && HasVertexSelector(vs)) {
-    // The first two IFs compare c89.w with c93.x and c93.y for every vertex.
-    path = SelectVertexPath(state.uniforms[89][3], state.uniforms[93][0],
-                            state.uniforms[93][1]);
-    key = Fnv(&path, sizeof(path), key);
-    auto mask_it = gDecisionMasks.find(key);
-    if (mask_it == gDecisionMasks.end()) {
-      mask_it = gDecisionMasks.emplace(key, SkinDecisionMask(vs, path)).first;
-    }
-    const uint32_t decision_mask = mask_it->second;
-    if (decision_mask != 0) {
-      const uint32_t tc_mask = FragmentTexCoordMask(fs);
-      uint32_t bits =
-          SkinDecisions::From(state.uniforms).bits & (decision_mask | (1u << 17));
-      for (int j = 0; j < 3; ++j) {
-        if (!(tc_mask & (1u << j))) {
-          bits &= ~(3u << (5 + 2 * j));
-          bits &= ~(3u << (11 + 2 * j));
-        } else if ((decision_mask & (3u << (5 + 2 * j))) &&
-                   (bits & (3u << (5 + 2 * j)))) {
-          // TCj only reads UV-source bits when its mode (c92.xyz) is 0.
-          bits &= ~(3u << (11 + 2 * j));
-        }
-      }
-      skin.bits = bits;
-      key = Fnv(&skin.bits, sizeof(skin.bits), key);
-    }
-  }
-  auto found = gPrograms.find(key);
-  if (found != gPrograms.end()) {
-    return found->second;
-  }
-  const bool detailed = PerfDetailed();
-  const uint64_t compile_t0 = detailed ? PerfNowUs() : 0;
-  if (PerfEnabled()) {
-    ++PerfAccum().compiles;
-    gPerfGauges.total_programs = gPrograms.size() + 1;
-  }
-  Program p;
-  const std::string vs_source =
-      TranslateVertexShader(vs, &p.constants, path, skin);
-  p.c_count = static_cast<GLint>(p.constants.count);
-  p.cb_count = p.constants.split_skin ? static_cast<GLint>(p.constants.bone_rows) : 0;
-  p.cn_count = p.constants.split_skin ? static_cast<GLint>(p.constants.bone_rows) : 0;
-  const std::string fs_source = GenerateFragmentShader(fs);
-  p.number = static_cast<uint32_t>(gPrograms.size());
-  p.key = key;
-  p.vs_bytes = static_cast<uint32_t>(vs_source.size());
-  p.fs_bytes = static_cast<uint32_t>(fs_source.size());
-  p.vs_dyn_reads = static_cast<uint32_t>(CountAnyDynReads(vs_source));
-  p.skin_bits = skin.bits;
-  p.vs_path = static_cast<uint32_t>(path);
-  p.input_mask = vs.input_mask;
-  p.output_mask = vs.output_mask;
-  if (!expanded) p.position = ExtractPositionSlice(vs, path);
-  gLastCompiledKey = key;
-  gLastCompiledVs = vs_source;
-  gLastCompiledFs = fs_source;
-  gLastInfoLog.clear();
-  RecordProgramInfo(p);
-  DumpShader(key, "vert", vs_source);
-  DumpShader(key, "frag", fs_source);
-  p.id = glCreateProgram();
-  glAttachShader(p.id, Compile(GL_VERTEX_SHADER, vs_source));
-  glAttachShader(p.id, Compile(GL_FRAGMENT_SHADER, fs_source));
-  int next = 0;
+struct DrawPlan {
+  const uint8_t* indices;
+  uint32_t count, first, end;
+  bool shorts;
+  const SkinBatch* batch = nullptr;
+  uint32_t palette_version = 0;
+  uint32_t rigid_rows = 0;
+  bool skip_fog = false;
+};
+
+bool PrepareDraw(const PicaState& state, const ProgramSlot& slot,
+                 SkinDecisions& skin, DrawPlan& plan, uint32_t fog);
+
+void Reflect(Program& p) {
+  // Prebinding fixes the numbering but does not make a dead input active.
   for (uint32_t reg = 0; reg < 16; ++reg) {
-    p.location[reg] = -1;
-    if (vs.input_mask & (1u << reg)) {
-      if (next >= gMaxAttribs) {
-        Fatal("vertex shader needs more attributes than GL offers", vs.input_mask);
-      }
-      p.location[reg] = next;
-      const std::string name = "v" + std::to_string(reg);
-      glBindAttribLocation(p.id, next++, name.c_str());
+    if (p.location[reg] < 0) {
+      continue;
     }
-  }
-  glLinkProgram(p.id);
-  GLint ok = 0;
-  glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
-  if (!ok) {
-    char log[512] = {};
-    glGetProgramInfoLog(p.id, sizeof(log), nullptr, log);
-    RDebug::Printf("OOT3D gpu program link failed: %s", log);
-    gLastInfoLog = log;
-    gLastInfo.info_log = gLastInfoLog.c_str();
-    if (gAbortHandler) {
-      gAbortHandler("link program", 0);
+    const std::string name = "v" + std::to_string(reg);
+    p.location[reg] = glGetAttribLocation(p.id, name.c_str());
+    if (p.location[reg] >= gMaxAttribs) {
+      Fatal("invalid attribute location", reg);
     }
-    Fatal("link generated program", 0);
   }
   // Some drivers reject uploads past the last active array element.
   GLint active = 0;
@@ -656,13 +588,6 @@ const Program& GetProgram(const PicaState& state) {
     p.cb = glGetUniformLocation(p.id, "cb");
     p.cn = glGetUniformLocation(p.id, "cn");
   }
-  p.cs_uses_bones = !p.constants.split_skin && p.vs_dyn_reads > 0;
-  for (int i = 0; !p.cs_uses_bones && i < p.c_count; ++i) {
-    const uint32_t src = p.constants.source[i];
-    if (src >= kSkinBoneBase && src < kSkinBoneBase + kSkinBoneRows) {
-      p.cs_uses_bones = true;
-    }
-  }
   p.depth = glGetUniformLocation(p.id, "u_depth");
   p.constant = glGetUniformLocation(p.id, "u_const");
   p.buffer_color = glGetUniformLocation(p.id, "u_buffer_color");
@@ -686,12 +611,279 @@ const Program& GetProgram(const PicaState& state) {
   }
   p.gas = glGetUniformLocation(p.id, "u_gas");
   p.fog_color = glGetUniformLocation(p.id, "u_fog_color");
-  RDebug::Printf("OOT3D gpu program %u: key %08x%08x", static_cast<uint32_t>(gPrograms.size()),
-                 static_cast<uint32_t>(key >> 32), static_cast<uint32_t>(key));
+}
+
+bool Link(Program& p, bool warming) {
+  const auto begin = warming ? 0 : PerfNowUs();
+  p.id = glCreateProgram();
+  glAttachShader(p.id, p.vertex->second);
+  glAttachShader(p.id, p.fragment->second);
+  int next = 0;
+  for (uint32_t reg = 0; reg < 16; ++reg) {
+    p.location[reg] = -1;
+    if (p.input_mask & (1u << reg)) {
+      if (next >= gMaxAttribs) {
+        Fatal("vertex shader needs more attributes than GL offers",
+              p.input_mask);
+      }
+      p.location[reg] = next;
+      const std::string name = "v" + std::to_string(reg);
+      glBindAttribLocation(p.id, next++, name.c_str());
+    }
+  }
+  auto measure = [&](stall::Kind kind, uint32_t& elapsed, auto call) {
+    const bool detailed = !warming && PerfDetailed();
+    const auto t0 = detailed ? PerfNowUs() : 0;
+    stall::Measure(kind, p.number, stall::gEnabled ? ThreadCpuUs() : -1, call);
+    if (detailed) {
+      elapsed += PerfNowUs() - t0;
+    }
+  };
+  auto& acc = PerfAccum();
+  measure(stall::Kind::Link, acc.link_us, [&] { glLinkProgram(p.id); });
+  GLint ok = 0;
+  measure(stall::Kind::LinkStatus, acc.link_status_us,
+          [&] { glGetProgramiv(p.id, GL_LINK_STATUS, &ok); });
+  if (!ok) {
+    char log[512] = {};
+    glGetProgramInfoLog(p.id, sizeof(log), nullptr, log);
+    RDebug::Printf("OOT3D gpu program link failed: %s", log);
+    if (warming) {
+      glDeleteProgram(p.id);
+      return false;
+    }
+    gLastInfoLog = log;
+    gLastInfo.info_log = gLastInfoLog.c_str();
+    if (gAbortHandler) {
+      gAbortHandler("link program", 0);
+    }
+    Fatal("link generated program", 0);
+  }
+  measure(stall::Kind::Reflect, acc.reflect_us, [&] { Reflect(p); });
+  if (!warming) {
+    const auto duration = PerfNowUs() - begin;
+    p.link_cost = static_cast<uint32_t>(std::min<uint64_t>(duration, 10000000));
+    if (PerfDetailed()) {
+      ++acc.links;
+    }
+  }
+  return true;
+}
+
+// Compiled stage pointers are interned by exact source text. A warm link has
+// no PICA mapping until first use. Once assigned, only identical row mappings
+// may share the same version checks and packed data.
+Program* FindLink(const Shader* vs, const Shader* fs, uint32_t mask,
+                  const VertexConstants& constants) {
+  for (auto& p : gLinked) {
+    if (p.vertex == vs && p.fragment == fs && p.input_mask == mask &&
+        p.constants.split_skin == constants.split_skin &&
+        (p.pending || p.constants == constants)) {
+      return &p;
+    }
+  }
+  return nullptr;
+}
+
+void SetConstantLayout(Program& p, ProgramDesc& desc) {
+  // A prewarmed program already knows the driver's active array bounds.
+  desc.c_count = std::min(p.c_count, desc.c_count);
+  desc.cb_count = std::min(p.cb_count, desc.cb_count);
+  desc.cn_count = std::min(p.cn_count, desc.cn_count);
+  static_cast<ProgramDesc&>(p) = desc;
+  p.cs_uses_bones = !p.constants.split_skin && p.vs_dyn_reads > 0;
+  for (int i = 0; !p.cs_uses_bones && i < p.c_count; ++i) {
+    const uint32_t src = p.constants.source[i];
+    if (src >= kSkinBoneBase && src < kSkinBoneBase + kSkinBoneRows) {
+      p.cs_uses_bones = true;
+    }
+  }
+}
+
+Program* GetProgram(const PicaState& state, DrawPlan& plan) {
+  const uint32_t* regs = state.regs;
+  if (gCodeGeneration != state.code_generation) {
+    gCodeGeneration = state.code_generation;
+    gCodeHash = Fnv(state.swizzle, sizeof(state.swizzle), Fnv(state.code, sizeof(state.code)));
+  }
+  VertexShaderKey vs{};
+  vs.code = state.code;
+  vs.swizzle = state.swizzle;
+  vs.entry = regs[kRegVsEntryPoint] & 0xFFFF;
+  vs.bools = regs[kRegVsBoolUniform] & 0xFFFF;
+  for (uint32_t i = 0; i < 4; ++i) {
+    vs.ints[i] = regs[kRegVsIntUniform0 + i] & 0xFFFFFF;
+  }
+  vs.output_mask = regs[kRegVsOutputMask] & 0xFFFF;
+  for (uint32_t i = 0; i < 7; ++i) {
+    vs.outmap[i] = regs[kRegOutmap0 + i];
+  }
+  vs.input_mask = InputMask(regs);
+  // A geometry draw uploads one already transformed attribute per outmap.
+  const bool expanded = (regs[kRegGeostageConfig] & 3) == 2;
+  if (expanded) {
+    uint32_t outputs = 0;
+    for (unsigned m = regs[kRegGsMask] & 65535; m; m >>= 1) {
+      outputs += m & 1;
+    }
+    if (!outputs || outputs > 7) {
+      Fatal("geometry outmap size", outputs);
+    }
+    UsePassthrough(vs, outputs);
+  }
+  FragmentKey fs = MakeFragmentKey(regs);
+  const auto seed = expanded ? 0x4753454d4954ULL : gCodeHash;
+  auto& slot = gProgramHashes[gProgramOrdinal++ & 127];
+  if (!slot.Matches(seed, vs, fs)) {
+    slot.vertex_hash = Fnv(&vs.entry, ProgramHashSlot::kVsSize, seed);
+    slot.Store(seed, vs, fs, Fnv(&fs, sizeof(fs), slot.vertex_hash));
+    slot.selector = !expanded && HasVertexSelector(vs);
+    slot.analysis = nullptr;
+    slot.program = nullptr;
+  }
+  const VertexPath path =
+      slot.selector
+          ? SelectVertexPath(state.uniforms[89][3], state.uniforms[93][0],
+                             state.uniforms[93][1])
+          : VertexPath::Dynamic;
+  if (!slot.analysis || slot.analysis->path != path) {
+    const uint64_t id = Fnv(&path, sizeof(path), slot.vertex_hash);
+    auto [it, created] = gVertexAnalyses.try_emplace(id);
+    if (created) {
+      auto& analysis = it->second;
+      analysis.path = path;
+      if (slot.selector) {
+        analysis.decisions = SkinDecisionMask(vs, path);
+      }
+      if (!expanded) {
+        analysis.position = ExtractPositionSlice(vs, path);
+      }
+    }
+    slot.analysis = &it->second;
+    slot.decision_mask = SkinDecisions::MaskForTexCoords(
+        slot.analysis->decisions, FragmentTexCoordMask(fs));
+    slot.program = nullptr;
+  }
+  SkinDecisions skin;
+  if (slot.analysis->decisions) {
+    skin = SkinDecisions::From(state.uniforms, slot.decision_mask);
+    skin.Specialize(state.uniforms, FragmentTexCoordMask(fs) | kVaryColor);
+  }
+  if (plan.count && !expanded &&
+      !PrepareDraw(state, slot, skin, plan, fs.fog)) {
+    return nullptr;
+  }
+  if (slot.program && slot.skin_bits == skin.bits &&
+      slot.skip_fog == plan.skip_fog) {
+    return slot.program;
+  }
+  slot.skin_bits = skin.bits;
+  slot.skip_fog = plan.skip_fog;
+  uint64_t key = slot.hash;
+  if (plan.skip_fog) {
+    fs.fog = 0;
+    key = Fnv(&fs, sizeof(fs), slot.vertex_hash);
+  }
+  if (slot.selector) {
+    key = Fnv(&path, sizeof(path), key);
+  }
+  if (slot.analysis->decisions) {
+    key = Fnv(&skin.bits, sizeof(skin.bits), key);
+  }
+  auto found = gPrograms.find(key);
+  if (found != gPrograms.end()) {
+    slot.program = found->second;
+    return slot.program;
+  }
+  const bool detailed = PerfDetailed();
+  const uint64_t compile_t0 = detailed ? PerfNowUs() : 0;
+  if (detailed) {
+    ++PerfAccum().compiles;
+  }
+  gPerfGauges.total_programs = gPrograms.size() + 1;
+  ProgramDesc desc;
+  auto& constants = desc.constants;
+  const uint32_t varyings = FragmentVaryings(fs);
+  const uint32_t variant = static_cast<uint32_t>(slot.vertex_hash) ^ skin.bits ^
+                           (skin.bits >> 8) ^ varyings ^
+                           static_cast<uint32_t>(path);
+  auto& vertex = gVertices[variant & 63];
+  auto& fragment = gFragments[HashFragmentKey(fs) & 63];
+  const bool reuse_vs = vertex.program && vertex.analysis == slot.analysis &&
+                        vertex.skin_bits == skin.bits &&
+                        vertex.varyings == varyings;
+  const bool reuse_fs = fragment.shader && fragment.key == fs;
+  if (reuse_vs) {
+    constants = vertex.program->constants;
+    desc.vs_dyn_reads = vertex.program->vs_dyn_reads;
+    gLastCompiledVs = vertex.shader->first;
+  } else {
+    gLastCompiledVs =
+        TranslateVertexShader(vs, &constants, path, skin, varyings);
+    desc.vs_dyn_reads =
+        static_cast<uint32_t>(CountAnyDynReads(gLastCompiledVs));
+  }
+  if (reuse_fs) {
+    gLastCompiledFs = fragment.shader->first;
+  } else {
+    gLastCompiledFs = GenerateFragmentShader(fs);
+  }
+  const auto& vs_source = gLastCompiledVs;
+  const auto& fs_source = gLastCompiledFs;
+  gLastCompiledKey = key;
+  gLastInfoLog.clear();
+  desc.number = static_cast<uint32_t>(gPrograms.size());
+  desc.key = key;
+  desc.vs_bytes = static_cast<uint32_t>(vs_source.size());
+  desc.fs_bytes = static_cast<uint32_t>(fs_source.size());
+  desc.skin_bits = skin.bits;
+  desc.vs_path = static_cast<uint32_t>(path);
+  desc.input_mask = vs.input_mask;
+  desc.output_mask = vs.output_mask;
+  desc.c_count = constants.count;
+  desc.cb_count = desc.cn_count =
+      constants.split_skin ? constants.bone_rows : 0;
+  RecordProgramInfo(desc);
+  DumpShader(key, "vert", vs_source);
+  DumpShader(key, "frag", fs_source);
+  if (!reuse_vs) {
+    vertex.shader = Compile(GL_VERTEX_SHADER, vs_source);
+  }
+  if (!reuse_fs) {
+    fragment.key = fs;
+    fragment.shader = Compile(GL_FRAGMENT_SHADER, fs_source);
+  }
+  auto* link =
+      FindLink(vertex.shader, fragment.shader, vs.input_mask, constants);
+  const bool cold = !link;
+  if (cold) {
+    link = &gLinked.emplace_back();
+    link->vertex = vertex.shader;
+    link->fragment = fragment.shader;
+  } else if (link->pending) {
+    ++gPerfGauges.warm_used;
+  }
+  if (cold || link->pending) {
+    SetConstantLayout(*link, desc);
+    link->pending = false;
+    if (cold) {
+      Link(*link, false);
+    }
+  }
+  RDebug::Printf("OOT3D gpu program %u: key %08x%08x link %u",
+                 static_cast<uint32_t>(gPrograms.size()),
+                 static_cast<uint32_t>(key >> 32), static_cast<uint32_t>(key),
+                 link->number);
   if (detailed) {
     PerfAccum().compile_us += PerfNowUs() - compile_t0;
   }
-  return gPrograms.emplace(key, p).first->second;
+  gPrograms.emplace(key, link);
+  slot.program = link;
+  vertex.program = link;
+  vertex.analysis = slot.analysis;
+  vertex.skin_bits = skin.bits;
+  vertex.varyings = varyings;
+  return link;
 }
 
 void Rgba(uint32_t v, GLfloat* out) {
@@ -713,59 +905,55 @@ GLint RowLocation(GLuint program, GLint base, const char* name, GLint* row,
   return base;
 }
 
-void NoteUniform(uint32_t bytes) {
-  if (!PerfEnabled()) return;
-  auto& acc = PerfAccum();
-  ++acc.uniform_calls;
-  acc.uniform_bytes += bytes;
-}
-
-void SetUniforms(Program& p, const PicaState& state) {
+void SetUniforms(Program& p, const PicaState& state, const DrawPlan& plan) {
   const uint32_t* regs = state.regs;
   const uint32_t c_gen = p.cs_uses_bones ? state.uniform_generation
                                          : state.static_uniform_generation;
-  if (!p.c_valid || p.uniform_generation != c_gen) {
-    const bool first_upload = !p.c_valid;
-    GLint upload_rows = 0, first = 0;
-    p.c_valid = true;
-    p.uniform_generation = c_gen;
-    if (p.c >= 0 && p.c_count > 0) {
-      for (int i = 0; i < p.c_count; ++i) {
-        const auto src = p.constants.source[i];
-        if (!first_upload && p.c_versions[i] == state.uniform_versions[src])
-          continue;
-        p.c_versions[i] = state.uniform_versions[src];
-        __builtin_memcpy(p.packed[i], state.uniforms[src], sizeof(p.packed[i]));
-        if (!upload_rows) first = i;
-        upload_rows = i + 1;
-      }
-      if (upload_rows) {
-        GLint location = p.c;
-        if (first) {
-          // Array locations are opaque. Cache failed lookups and fall back to row zero.
-          auto& encoded = p.row_locations[first];
-          if (!encoded) {
-            const std::string name = (p.constants.split_skin ? "cs[" : "c[") +
-                                     std::to_string(first) + "]";
-            encoded = glGetUniformLocation(p.id, name.c_str()) + 2;
-          }
-          if (encoded > 1) location = encoded - 2;
-          else first = 0;
-        } else {
-          first = 0;
-        }
-        glUniform4fv(location, upload_rows - first, &p.packed[first][0]);
-        NoteUniform(16 * (upload_rows - first));
-        if (PerfEnabled()) {
-          auto& acc = PerfAccum();
-          acc.uniform_rows += upload_rows - first;
-          acc.saved_rows += p.c_count - upload_rows + first;
-        }
+  if (p.c >= 0) {
+    const auto span =
+        p.upload.Prepare(state, p.constants, c_gen, p.c_count, plan.rigid_rows);
+    if (span.end) {
+      GLint first = span.first;
+      const GLint location =
+          RowLocation(p.id, p.c, p.constants.split_skin ? "cs" : "c", &first,
+                      p.row_locations[first]);
+      const GLint rows = span.end - first;
+      const auto upload = [&] {
+        glUniform4fv(location, rows, &p.upload.packed[first][0]);
+      };
+      if (rows >= 64 && PerfDetailed()) {
+        const uint16_t detail = (std::min(p.number, 511u) << 7) | rows;
+        stall::Measure(stall::Kind::LargeConstants, detail,
+                       stall::gEnabled ? ThreadCpuUs() : -1, upload);
+        PerfAccum().rows_93 += rows == 93;
+      } else {
+        upload();
       }
     }
   }
-  if (p.constants.split_skin &&
-      (!p.bone_valid || p.bone_generation != state.bone_generation)) {
+  if (p.constants.preblend) {
+    if (!plan.batch || !plan.batch->blend) {
+      Fatal("missing skin palette", p.number);
+    }
+    if (!p.bone_valid || p.bone_generation != state.bone_generation ||
+        p.palette_version != plan.palette_version ||
+        p.weight_version != state.uniform_versions[94]) {
+      p.bone_valid = true;
+      p.bone_generation = state.bone_generation;
+      p.palette_version = plan.palette_version;
+      p.weight_version = state.uniform_versions[94];
+      GLfloat positions[kSkinBoneRows][4], normals[kSkinBoneRows][3];
+      plan.batch->Compose(state.uniforms, positions, normals);
+      const GLint rows = 3 * plan.batch->count;
+      if (p.cb >= 0) {
+        glUniform4fv(p.cb, std::min(rows, p.cb_count), positions[0]);
+      }
+      if (p.cn >= 0) {
+        glUniform3fv(p.cn, std::min(rows, p.cn_count), normals[0]);
+      }
+    }
+  } else if (p.constants.split_skin &&
+             (!p.bone_valid || p.bone_generation != state.bone_generation)) {
     const bool first_bones = !p.bone_valid;
     p.bone_valid = true;
     p.bone_generation = state.bone_generation;
@@ -775,9 +963,13 @@ void SetUniforms(Program& p, const PicaState& state) {
     GLint lo = kSkinBoneRows, hi = 0;
     for (GLint i = 0; i < static_cast<GLint>(kSkinBoneRows); ++i) {
       const uint32_t v = state.uniform_versions[base + i];
-      if (!first_bones && p.bone_versions[i] == v) continue;
+      if (!first_bones && p.bone_versions[i] == v) {
+        continue;
+      }
       p.bone_versions[i] = v;
-      if (lo > i) lo = i;
+      if (lo > i) {
+        lo = i;
+      }
       hi = i + 1;
     }
     if (p.cb >= 0 && std::min(hi, p.cb_count) > lo) {
@@ -785,8 +977,6 @@ void SetUniforms(Program& p, const PicaState& state) {
       const GLint end = std::min(hi, p.cb_count);
       const GLint loc = RowLocation(p.id, p.cb, "cb", &start, p.cb_rows[lo]);
       glUniform4fv(loc, end - start, &state.uniforms[base + start][0]);
-      NoteUniform(16 * (end - start));
-      if (PerfEnabled()) PerfAccum().bone_rows += end - start;
     }
     if (p.cn >= 0 && std::min(hi, p.cn_count) > lo) {
       GLint start = lo;
@@ -800,7 +990,6 @@ void SetUniforms(Program& p, const PicaState& state) {
         norms[i][2] = row[2];
       }
       glUniform3fv(loc, end - start, &norms[start][0]);
-      NoteUniform(12 * (end - start));
     }
   }
   const bool first = !p.misc_valid;
@@ -809,17 +998,15 @@ void SetUniforms(Program& p, const PicaState& state) {
     const uint32_t ds = regs[kRegDepthScale];
     const uint32_t doff = regs[kRegDepthOffset];
     if (first || p.cached_depth_regs[0] != dt ||
-        (dt && (p.cached_depth_regs[1] != ds ||
-                p.cached_depth_regs[2] != doff))) {
+        (dt &&
+         (p.cached_depth_regs[1] != ds || p.cached_depth_regs[2] != doff))) {
       p.cached_depth_regs[0] = dt;
       p.cached_depth_regs[1] = ds;
       p.cached_depth_regs[2] = doff;
       if (dt) {
         glUniform2f(p.depth, Float24(ds), Float24(doff));
-        NoteUniform(8);
       } else {
         glUniform2f(p.depth, -1, 0);
-        NoteUniform(8);
       }
     }
   }
@@ -839,7 +1026,6 @@ void SetUniforms(Program& p, const PicaState& state) {
         Rgba(p.cached_const_regs[i], constants[i]);
       }
       glUniform4fv(p.constant, p.constant_count, &constants[0][0]);
-      NoteUniform(16 * p.constant_count);
     }
   }
   if (p.buffer_color >= 0) {
@@ -849,7 +1035,6 @@ void SetUniforms(Program& p, const PicaState& state) {
       GLfloat buffer[4];
       Rgba(buf, buffer);
       glUniform4fv(p.buffer_color, 1, buffer);
-      NoteUniform(16);
     }
   }
   if (p.alpha_ref >= 0) {
@@ -857,7 +1042,6 @@ void SetUniforms(Program& p, const PicaState& state) {
     if (first || p.cached_alpha_ref_val != aref) {
       p.cached_alpha_ref_val = aref;
       glUniform1f(p.alpha_ref, static_cast<GLfloat>(aref));
-      NoteUniform(4);
     }
   }
   if (p.border >= 0 && p.border_count > 0) {
@@ -875,7 +1059,6 @@ void SetUniforms(Program& p, const PicaState& state) {
         Rgba(p.cached_border_regs[i], border[i]);
       }
       glUniform4fv(p.border, p.border_count, &border[0][0]);
-      NoteUniform(16 * p.border_count);
     }
   }
   if (p.fog_color >= 0) {
@@ -885,19 +1068,16 @@ void SetUniforms(Program& p, const PicaState& state) {
       GLfloat fog[4];
       Rgba(fcol, fog);
       glUniform3fv(p.fog_color, 1, fog);
-      NoteUniform(12);
     }
   }
   if (p.gas >= 0) {
     const uint32_t gmax = regs[kRegGasMax];
     const uint32_t gatt = regs[kRegGasAttenuation];
-    if (first || p.cached_gas_regs[0] != gmax ||
-        p.cached_gas_regs[1] != gatt) {
+    if (first || p.cached_gas_regs[0] != gmax || p.cached_gas_regs[1] != gatt) {
       p.cached_gas_regs[0] = gmax;
       p.cached_gas_regs[1] = gatt;
       const float peak = Half(gmax);
       glUniform2f(p.gas, (peak > 0 ? 1.f / peak : 1.f), Half(gatt));
-      NoteUniform(8);
     }
   }
   p.misc_valid = true;
@@ -1018,24 +1198,8 @@ void BindFog(const PicaState& state) {
   last_slope = slope;
   last_offset = offset;
   generation = state.fog_generation;
-  uint8_t factors[kFogTexels];
-  for (uint32_t i = 0; i < kFogTexels; ++i) {
-    const float index = (i + 0.5f) * 128.0f / kFogTexels;
-    float f;
-    if (mode == 1) {
-      f = (static_cast<int16_t>(slope) * index / 128.f +
-           static_cast<int16_t>(offset)) /
-          2048.f;
-    } else {
-      const uint32_t entry = state.fog_lut[static_cast<uint32_t>(index)];
-      const float value = Bits(entry, 13, 11) / 2047.0f;
-      const float diff =
-          static_cast<int32_t>(entry << 19) / 524288 / 2047.0f;
-      f = value + diff * (index - static_cast<uint32_t>(index));
-    }
-    f = f < 0 ? 0 : (f > 1 ? 1 : f);
-    factors[i] = static_cast<uint8_t>(f * 255.0f + 0.5f);
-  }
+  gFogTable.Update(state);
+  const auto* factors = gFogTable.factors;
   gGl.ActiveTexture(kFogUnit);
   if (alloc_fmt == GL_LUMINANCE) {
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kFogTexels, 1, GL_LUMINANCE,
@@ -1337,12 +1501,10 @@ uint32_t IndexLimit(const uint8_t* data, uint32_t count, bool shorts,
                     ElementBuffer** stable, ElementBuffer** tracked) {
   const uint32_t size = count * (shorts ? 2u : 1u);
   const auto addr = reinterpret_cast<uintptr_t>(data);
-  const bool perf = PerfEnabled();
   const auto it = CacheIndexRange(addr, count, shorts)
                       ? gIndices.find(IndexKey(addr, count, shorts))
                       : gIndices.end();
   if (it == gIndices.end() || !it->second.eligible) {
-    if (perf) PerfAccum().index_scan_bytes += size;
     return MaxIndex(data, count, shorts);
   }
   auto& entry = it->second;
@@ -1355,12 +1517,10 @@ uint32_t IndexLimit(const uint8_t* data, uint32_t count, bool shorts,
     entry.snapshot.frame = gVertexFrame;
     same = true;
   } else {
-    if (perf) PerfAccum().index_cmp_bytes += size;
     same = entry.Update(data, count, shorts, gVertexFrame);
     check.Record(version, gVertexFrame, same, size);
   }
   if (same) {
-    if (perf) PerfAccum().index_reuse += count;
     if (entry.id || next_frame) *stable = &entry;
   } else {
     DropElements(entry);
@@ -1412,7 +1572,6 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes) {
     }
     entry.validation.Record(seen, gVertexFrame,
                             use != VertexSnapshot::Use::Client, bytes);
-    if (PerfEnabled()) PerfAccum().vbo_check_bytes += bytes;
   }
   if (use == VertexSnapshot::Use::Client) {
     DropBuffer(entry);
@@ -1423,11 +1582,9 @@ GLuint BindStaticStream(const uint8_t* data, uint32_t bytes) {
     if (!entry.id) Fatal("generate vertex buffer", bytes);
     gGl.BindArray(entry.id);
     glBufferData(GL_ARRAY_BUFFER, bytes, entry.snapshot.bytes.data(), GL_STATIC_DRAW);
-    CheckGl("vertex buffer upload");
-    if (PerfEnabled()) PerfAccum().vbo_upload_bytes += bytes;
+    if (PerfDetailed()) PerfAccum().vbo_upload_bytes += bytes;
   } else {
     gGl.BindArray(entry.id);
-    if (PerfEnabled()) PerfAccum().vbo_reuse_bytes += bytes;
   }
   return entry.id;
 }
@@ -1473,24 +1630,6 @@ Bounds& FindBounds(uint64_t key) {
 
 int gCullPx = 0;
 
-// Min and max of each component over the vertices, loaded by `load`.
-template <typename Load>
-void ScanBounds(const uint8_t* data, uint32_t stride, uint32_t vertices, uint32_t size,
-                Load load, float mn[3], float mx[3]) {
-  for (uint32_t i = 0; i < size; ++i) mn[i] = mx[i] = load(data, i);
-  // ARM11 has no hardware prefetcher: ask for the lines a few vertices ahead.
-  const uint32_t ahead = stride * 8;
-  for (uint32_t v = 1; v < vertices; ++v) {
-    data += stride;
-    __builtin_prefetch(data + ahead, 0, 0);
-    for (uint32_t i = 0; i < size; ++i) {
-      const float x = load(data, i);
-      mn[i] = x < mn[i] ? x : mn[i];
-      mx[i] = x > mx[i] ? x : mx[i];
-    }
-  }
-}
-
 // Returns false when the attribute has no array or carries its own w.
 // A box reused without re-reading guest memory is current unless a write was
 // never flushed; *verified says whether that was ruled out as well, which a
@@ -1530,16 +1669,17 @@ __attribute__((noinline)) bool AttributeBounds(const Attribute& a, uint32_t vert
   } else if (a.type == 2) {
     ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
       q += 2 * i;
-      return static_cast<float>(static_cast<int16_t>(q[0] | q[1] << 8));
+      return static_cast<int16_t>(q[0] | q[1] << 8);
     }, mn, mx);
   } else if (a.type == 1) {
-    ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
-      return static_cast<float>(q[i]);
-    }, mn, mx);
+    ScanBounds(
+        a.data, stride, vertices, size,
+        [](const uint8_t* q, uint32_t i) { return q[i]; }, mn, mx);
   } else {
-    ScanBounds(a.data, stride, vertices, size, [](const uint8_t* q, uint32_t i) {
-      return static_cast<float>(static_cast<int8_t>(q[i]));
-    }, mn, mx);
+    ScanBounds(
+        a.data, stride, vertices, size,
+        [](const uint8_t* q, uint32_t i) { return static_cast<int8_t>(q[i]); },
+        mn, mx);
   }
   bool same = true;
   for (int i = 0; i < 3; ++i) {
@@ -1598,10 +1738,173 @@ __attribute__((noinline)) bool InputArray(const PicaState& state, uint32_t reg,
   return false;
 }
 
+struct SkinEntry {
+  const uint8_t* indices = nullptr;
+  const uint8_t* ids = nullptr;
+  const uint8_t* weights = nullptr;
+  uint32_t refs = 0, end = 0, version = 0;
+  bool shorts = false, valid = false;
+  Validation validation;
+  VertexSnapshot index_data, id_data, weight_data;
+  SkinBatch batch;
+};
+
+// The signature includes the code, swizzles, entry, control uniforms, input
+// mapping mask and output map. Only this AQEW selector path uses the position
+// equation assumed by the palette bound. Hash the fields, never host padding.
+constexpr uint64_t kSmoothVertex = 0x15b6a474f7caaf67ull;
+constexpr uint64_t kRigidVertex = 0x6cffe839b126bf9full;
+
+void PrepareSkin(const PicaState& state, DrawPlan& plan, SkinDecisions& skin) {
+  if (!plan.indices || plan.end > 2048 || plan.count > 8192 ||
+      plan.count < 48 || state.uniforms[93][3] != 3.f ||
+      !(state.uniforms[94][3] > 0.f && state.uniforms[94][3] <= 1.f)) {
+    return;
+  }
+  const uint32_t n = 2 + (skin.bits & 3);
+  Attribute b, w;
+  if (n > 3 || !InputArray(state, 6, plan.end, &b) ||
+      !InputArray(state, 7, plan.end, &w) || b.type != 1 || w.type != 1 ||
+      b.size != n || w.size != n || b.stride != n || w.stride != n) {
+    return;
+  }
+
+  static SkinEntry cache[64];
+  static uint32_t serial = 0;
+  const auto address = reinterpret_cast<uintptr_t>(plan.indices);
+  const auto hash = (uint32_t(address) ^ plan.count) * 0x9e3779b1u;
+  auto* pick = &cache[hash >> 26];
+  for (unsigned i = 0; i < 4; ++i) {
+    auto& candidate = cache[((hash >> 26) + i) & 63];
+    if (!candidate.indices || candidate.indices == plan.indices) {
+      pick = &candidate;
+      break;
+    }
+    if (candidate.validation.last < pick->validation.last) {
+      pick = &candidate;
+    }
+  }
+  auto& entry = *pick;
+  const uint32_t bytes = n * plan.end;
+  const uint32_t length = plan.count * (plan.shorts ? 2 : 1);
+  const bool match = entry.indices == plan.indices &&
+                     entry.shorts == plan.shorts && entry.refs == plan.count &&
+                     entry.end == plan.end && entry.batch.size == n &&
+                     entry.ids == b.data && entry.weights == w.data;
+  const uint32_t stamp = std::max(
+      gDirtyPages.Version(address, length),
+      std::max(
+          gDirtyPages.Version(reinterpret_cast<uintptr_t>(b.data), bytes),
+          gDirtyPages.Version(reinterpret_cast<uintptr_t>(w.data), bytes)));
+  if (!match || !entry.validation.Clean(stamp, gVertexFrame, gDrawFrame)) {
+    const bool same = match && entry.index_data.Matches(plan.indices, length) &&
+                      entry.id_data.Matches(b.data, bytes) &&
+                      entry.weight_data.Matches(w.data, bytes);
+    if (!same) {
+      entry.indices = plan.indices;
+      entry.shorts = plan.shorts;
+      entry.refs = plan.count;
+      entry.end = plan.end;
+      entry.ids = b.data;
+      entry.weights = w.data;
+      entry.index_data.bytes.assign(plan.indices, plan.indices + length);
+      entry.id_data.bytes.assign(b.data, b.data + bytes);
+      entry.weight_data.bytes.assign(w.data, w.data + bytes);
+      entry.version = ++serial;
+      entry.valid = entry.batch.Build(b.data, w.data, n, plan.end, plan.indices,
+                                      plan.count, plan.shorts);
+    }
+    entry.validation.Touch(gDrawFrame);
+    entry.validation.Record(stamp, gVertexFrame, same, length + 2 * bytes);
+  }
+  if (!entry.valid) {
+    return;
+  }
+  plan.batch = &entry.batch;
+  plan.palette_version = entry.version;
+  if (entry.batch.blend) {
+    skin.bits |= SkinDecisions::kPreblend;
+  } else if (entry.batch.prefix < n) {
+    skin.bits |= entry.batch.prefix << SkinDecisions::kPrefixShift;
+  }
+}
+
+bool PrepareDraw(const PicaState& state, const ProgramSlot& slot,
+                 SkinDecisions& skin, DrawPlan& plan, uint32_t fog) {
+  if (slot.vertex_hash == kSmoothVertex &&
+      slot.analysis->path == VertexPath::First) {
+    PrepareSkin(state, plan, skin);
+  } else if (slot.vertex_hash == kRigidVertex && slot.analysis->decisions &&
+             slot.analysis->path == VertexPath::First &&
+             state.uniforms[93][3] == 3.f && plan.end > plan.first &&
+             plan.end - plan.first <= 256) {
+    // The rigid AQEW path reads both position and normal from c20 + 3*v6.x.
+    // Check a bounded packed byte stream with the ARM11 parallel max loop.
+    Attribute ids;
+    if (InputArray(state, 6, plan.end, &ids) && ids.data && ids.type == 1 &&
+        ids.size == 1 && ids.stride == 1) {
+      const auto last =
+          MaxIndex(ids.data + plan.first, plan.end - plan.first, false);
+      if (last < kSkinBoneRows / 3) {
+        skin.bits |= SkinDecisions::kRigidPalette;
+        plan.rigid_rows = 3 * (last + 1);
+      }
+    }
+  }
+  const auto& position = slot.analysis->position;
+  FogPlane plane;
+  if ((fog & 7) == 5 || (fog & 7) == 1) {
+    gFogTable.Update(state);
+    plane = gFogTable.Plane(state.regs);
+    plan.skip_fog = plane.clear;
+  }
+  const bool check_fog = plane.z != 0 && !plane.clear;
+  Coverage coverage = Coverage::Visible;
+  const auto* c = state.uniforms;
+  const bool skin_bound = plan.batch && check_fog &&
+                          (skin.bits & SkinDecisions::kViewIdentity) &&
+                          (skin.bits & SkinDecisions::kSparseProjection) &&
+                          c[90][0] == 1 && c[93][0] == 0 && c[93][1] == 1;
+  if (position.valid || skin_bound) {
+    Attribute a;
+    float lo[3], hi[3];
+    bool verified = false;
+    const auto reg = position.valid ? position.input : 0;
+    if (InputArray(state, reg, plan.end, &a) && a.data &&
+        (!skin_bound || (a.size == 3 && a.type == 3)) &&
+        (a.data += a.stride * plan.first,
+         AttributeBounds(a, plan.end - plan.first, false, lo, hi, &verified))) {
+      if (position.valid) {
+        coverage =
+            ClassifyBox(position, c, lo, hi, static_cast<uint32_t>(gCullPx),
+                        check_fog ? &plane : nullptr);
+        // A stale bound can never justify discarding a draw.
+        if ((coverage != Coverage::Visible || (check_fog && plane.clear)) &&
+            !verified &&
+            AttributeBounds(a, plan.end - plan.first, true, lo, hi,
+                            &verified)) {
+          coverage =
+              ClassifyBox(position, c, lo, hi, static_cast<uint32_t>(gCullPx),
+                          check_fog ? &plane : nullptr);
+        }
+        if (verified && plane.clear) {
+          plan.skip_fog = true;
+        }
+      } else if (plan.batch->ClearFog(c, plane, lo, hi)) {
+        plan.skip_fog = verified || (AttributeBounds(a, plan.end, true, lo, hi,
+                                                     &verified) &&
+                                     plan.batch->ClearFog(c, plane, lo, hi));
+      }
+    }
+  }
+  return coverage == Coverage::Visible;
+}
+
 // Binds every vertex attribute for vertices [0, vertex_end), or fills `inputs`
 // for the geometry stage. True when every array comes from a vertex buffer.
 bool SetAttributes(const PicaState& state, const Program& p,
-                   uint32_t vertex_end, Attribute* inputs = nullptr) {
+                   uint32_t vertex_end, Attribute* inputs = nullptr,
+                   const SkinBatch* blend = nullptr) {
   const uint32_t* regs = state.regs;
   const uint32_t base = (regs[kRegAttribBufferBase] & 0x1FFFFFFE) << 3;
   const uint64_t formats =
@@ -1612,7 +1915,6 @@ bool SetAttributes(const PicaState& state, const Program& p,
   const uint64_t map =
       static_cast<uint64_t>(regs[kRegVsAttribMapHigh]) << 32 | regs[kRegVsAttribMapLow];
   bool buffered = true;
-  const bool count_vbuf = !inputs && PerfEnabled();
   bool bound[16] = {};
   for (uint32_t j = 0; j < 12; ++j) {
     const uint32_t* loader = regs + kRegAttribLoader0 + 3 * j;
@@ -1644,9 +1946,18 @@ bool SetAttributes(const PicaState& state, const Program& p,
         const int location = inputs ? reg : p.location[reg];
         if (location >= 0 && vertex_end) {
           if (inputs) {
-            const uint8_t* data =
-                PhysicalPointer(start + offset, (vertex_end - 1) * stride + size * bytes);
+            const uint8_t* data = PhysicalPointer(
+                start + offset, (vertex_end - 1) * stride + size * bytes);
             inputs[location] = {data, stride, format, size};
+          } else if (reg == 6 && blend) {
+            // The remap belongs to this exact set of indices and weights.
+            buffered = false;
+            gGl.BindArray(0);
+            gGl.EnableAttrib(location);
+            const void* ptr = blend->offsets.data();
+            if (!gGl.bindings[location].ReuseArray(0, ptr, 1, 1, 1)) {
+              glVertexAttribPointer(location, 1, GL_UNSIGNED_BYTE, GL_FALSE, 1, ptr);
+            }
           } else {
             fields[used++] = {location, size, format, offset};
             extent = offset + size * bytes;
@@ -1683,9 +1994,6 @@ bool SetAttributes(const PicaState& state, const Program& p,
                               GL_FALSE, stride, ptr);
       }
     }
-    if (count_vbuf) {
-      PerfAccum().vbuf_bytes += vertex_end * stride;
-    }
   }
   for (uint32_t attr = 0; attr < count; ++attr) {
     const int reg = (map >> (4 * attr)) & 15;
@@ -1717,8 +2025,6 @@ bool SetAttributes(const PicaState& state, const Program& p,
 
 void SetBottomVisible(bool visible) { gBottomVisible = visible; }
 
-void SetSkipFrame(bool skip) { gSkipFrame = skip; }
-
 void PrepareClientArrays() {
   gGl.BindElements(0);
   gGl.BindArray(0);
@@ -1726,9 +2032,7 @@ void PrepareClientArrays() {
 
 void InvalidateGlState() { gGl.Invalidate(); }
 
-void NoteGlClean() { gCleanCheckDraw = gTotalDraws; }
-
-void CheckGlAlloc(const char* kind, uint32_t width, uint32_t height, uint32_t format,
+void RecordGlAlloc(const char* kind, uint32_t width, uint32_t height, uint32_t format,
                   uint32_t bytes) {
   ++gLastInfo.allocations;
   gLastInfo.alloc_kind = kind;
@@ -1736,7 +2040,6 @@ void CheckGlAlloc(const char* kind, uint32_t width, uint32_t height, uint32_t fo
   gLastInfo.alloc_height = height;
   gLastInfo.alloc_format = format;
   gLastInfo.alloc_bytes = bytes;
-  CheckGl(kind);
 }
 
 void BindCachedTexture(uint32_t unit, bool cube, GLuint texture) {
@@ -1760,7 +2063,6 @@ void InvalidateBoundTexture(GLuint texture) {
 
 void EndFrame() {
   gGl.BindElements(0);
-  gPerfGauges.cull_px = static_cast<uint32_t>(gCullPx);
   if (gProgramOrdinal) ++gDrawFrame;
   gProgramOrdinal = 0;
   for (Target& t : gTargets) {
@@ -1812,7 +2114,6 @@ GlFailureInfo LastGlFailureInfo() {
   info.vertex_buffers = static_cast<uint32_t>(gVertexBuffers.size());
   info.index_bytes = gIndexBytes;
   TextureCacheSize(&info.texture_count, &info.texture_bytes);
-  info.clean_check_draw = gCleanCheckDraw;
   return info;
 }
 
@@ -1832,20 +2133,94 @@ void InitRenderer() {
   }
 }
 
-void ConfigureCull(int pixels) { gCullPx = pixels > 0 ? pixels : 0; }
+void PrewarmPrograms() {
+  const auto start = PerfNowUs();
+  std::string bytes;
+  const int err = warmup::Read(bytes);
+  if (err == KErrNotFound || err == KErrPathNotFound) {
+    return;
+  }
+  std::vector<warmup::Entry> entries;
+  if (err || !warmup::Decode(bytes, OOT3D_VERSION, entries)) {
+    RDebug::Printf("OOT3D gpu skip program cache %d", err ? err : KErrCorrupt);
+    return;
+  }
+  gGl.Invalidate();
+  for (const auto& e : entries) {
+    if (PerfNowUs() - start >= warmup::kBudgetUs) {
+      break;
+    }
+    if (std::popcount(e.mask) > gMaxAttribs) {
+      continue;
+    }
+    const auto* vs = Compile(GL_VERTEX_SHADER, std::string(e.vertex), true);
+    if (!vs) {
+      break;
+    }
+    const auto* fs = Compile(GL_FRAGMENT_SHADER, std::string(e.fragment), true);
+    if (!fs || PerfNowUs() - start >= warmup::kBudgetUs) {
+      break;
+    }
+    VertexConstants layout;
+    layout.split_skin = e.split;
+    if (FindLink(vs, fs, e.mask, layout)) {
+      continue;
+    }
+    auto& p = gLinked.emplace_back();
+    p.vertex = vs;
+    p.fragment = fs;
+    p.input_mask = e.mask;
+    p.constants = layout;
+    p.link_cost = e.cost_us;
+    p.pending = true;
+    if (!Link(p, true)) {
+      gLinked.pop_back();
+      break;
+    }
+    ++gPerfGauges.prewarmed;
+  }
+  gGl.Invalidate();
+  gPerfGauges.prewarm_ms = (PerfNowUs() - start) / 1000;
+  RDebug::Printf("OOT3D gpu prewarmed %u of %u programs in %u ms",
+                 gPerfGauges.prewarmed, static_cast<unsigned>(entries.size()),
+                 gPerfGauges.prewarm_ms);
+}
+
+void SaveProgramWarmup() {
+  std::vector<warmup::Entry> entries;
+  for (const auto& p : gLinked) {
+    if (!p.drawn) {
+      continue;
+    }
+    entries.push_back({p.vertex->first, p.fragment->first, p.input_mask,
+                       p.link_cost, p.constants.split_skin});
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const auto& a, const auto& b) { return a.cost_us > b.cost_us; });
+  std::string bytes;
+  const auto n = warmup::Encode(entries, OOT3D_VERSION, bytes);
+  if (!n) {
+    return;
+  }
+  const int err = warmup::Write(bytes);
+  RDebug::Printf("OOT3D gpu save %u warmup programs %u bytes rc %d", n,
+                 static_cast<unsigned>(bytes.size()), err);
+}
+
+void ConfigureCull(int pixels) {
+  gCullPx = pixels > 0 ? pixels : 0;
+  gPerfGauges.cull_px = static_cast<uint32_t>(gCullPx);
+}
 
 void Draw(const PicaState& state, bool indexed) {
   const uint32_t* regs = state.regs;
   Target& target = GetTarget(regs);
-  if (KeepsImage(target)) {
-    if (PerfEnabled()) {
-      ++PerfAccum().skipped_draws;
-    }
+  if (KeepHiddenBottom(target)) {
     return;
   }
   target.drawn_this_frame = true;
   ++gTotalDraws;
-  const bool perf = PerfEnabled();
+  const bool perf = PerfDetailed();
   const bool detailed = PerfDrawTiming();
   const bool expanded = (regs[kRegGeostageConfig] & 3) == 2;
   // Without a geometry shader, the shader topology assembles a triangle list.
@@ -1883,56 +2258,24 @@ void Draw(const PicaState& state, bool indexed) {
   }
 
   const uint64_t t_prog0 = detailed ? PerfNowUs() : 0;
-  Program& p = const_cast<Program&>(GetProgram(state));
-  RecordProgramInfo(p);
-  if (count && !expanded) {
-    const int64_t c_cull0 = detailed ? ThreadCpuUs() : -1;
-    auto& acc = PerfAccum();
-    Coverage coverage = Coverage::Visible;
-    bool tested = false;
-    if (p.position.valid) {
-      const uint32_t first = indexed ? 0 : regs[kRegVertexOffset];
-      const uint32_t end = indexed ? max + 1 : first + count;
-      Attribute a;
-      float lo[3], hi[3];
-      bool verified = false;
-      if (InputArray(state, p.position.input, end, &a) && a.data &&
-          (a.data += a.stride * first,
-           AttributeBounds(a, end - first, false, lo, hi, &verified))) {
-        tested = true;
-        coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
-                               static_cast<uint32_t>(gCullPx));
-        // Skipping on a box nothing re-read lately could hide an unflushed write.
-        if (coverage != Coverage::Visible && !verified &&
-            AttributeBounds(a, end - first, true, lo, hi, &verified)) {
-          coverage = ClassifyBox(p.position, state.uniforms, lo, hi,
-                                 static_cast<uint32_t>(gCullPx));
-        }
-      }
-    }
-    if (perf) {
-      acc.cull_untested += !tested;
-      acc.culled_outside += coverage == Coverage::Outside;
-      acc.culled_small += coverage == Coverage::Small;
-      if (c_cull0 >= 0) {
-        const int64_t c_cull1 = ThreadCpuUs();
-        if (c_cull1 >= c_cull0) acc.cull_cpu_us += c_cull1 - c_cull0;
-      }
-    }
-    if (coverage != Coverage::Visible) return;
+  const uint32_t first = indexed ? 0 : regs[kRegVertexOffset];
+  DrawPlan plan{indices, count, first, indexed ? max + 1 : first + count,
+                shorts};
+  Program* program = GetProgram(state, plan);
+  if (!program) {
+    return;
   }
+  Program& p = *program;
+  RecordProgramInfo(p);
   gGl.UseProgram(p.id);
   const uint64_t t_uni0 = detailed ? PerfNowUs() : 0;
-  const int64_t c_uni0 = detailed ? ThreadCpuUs() : -1;
-  SetUniforms(p, state);
-  const int64_t c_uni1 = detailed ? ThreadCpuUs() : -1;
+  SetUniforms(p, state, plan);
   const uint64_t t_tex0 = detailed ? PerfNowUs() : 0;
   for (uint32_t unit = 0; unit < 3; ++unit) {
     if (p.tex[unit] >= 0 && (regs[kRegTexUnitConfig] & (1u << unit))) {
       BindTexture(unit, regs);
     }
   }
-  const uint64_t t_lut0 = detailed ? PerfNowUs() : 0;
   if (p.lights >= 0) {
     BindLights(state);
   }
@@ -1946,10 +2289,8 @@ void Draw(const PicaState& state, bool indexed) {
   if (detailed) {
     auto& acc = PerfAccum();
     acc.prog_us += t_uni0 - t_prog0;
-    if (c_uni0 >= 0 && c_uni1 >= c_uni0) acc.uniform_cpu_us += c_uni1 - c_uni0;
     acc.uniform_us += t_tex0 - t_uni0;
     acc.tex_us += t_state0 - t_tex0;
-    acc.lut_us += t_state0 - t_lut0;
     acc.state_us += t_attr0 - t_state0;
   }
   if (!count) {
@@ -1959,31 +2300,22 @@ void Draw(const PicaState& state, bool indexed) {
     auto& acc = PerfAccum();
     ++acc.draws;
     acc.verts += count;
-    if (expanded) ++acc.gs_draws;
-    if (p.constants.split_skin || p.vs_dyn_reads > 0) {
-      ++acc.skin_draws;
-      acc.skin_verts += count;
-    }
-    if (has_fog) ++acc.fog_draws;
-    if (regs[kRegColorOperation] & 0x100) ++acc.blend_draws;
   }
   auto submit = [&](auto call) {
-    const uint64_t start = detailed ? PerfNowUs() : 0;
-    const int64_t c0 = detailed ? ThreadCpuUs() : -1;
+    const bool time_draw = detailed || (perf && !p.drawn);
+    const uint64_t start = time_draw ? PerfNowUs() : 0;
     call();
+    const uint64_t end = time_draw ? PerfNowUs() : 0;
     if (detailed) {
-      const int64_t c1 = ThreadCpuUs();
       auto& acc = PerfAccum();
       acc.attr_us += start - t_attr0;
-      acc.draw_us += PerfNowUs() - start;
-      if (c0 >= 0 && c1 >= c0) {
-        acc.draw_cpu_us += c1 - c0;
-        acc.draw_cpu_zero += c1 == c0;
-      }
+      acc.draw_us += end - start;
     }
-    if (!p.tested) {
-      CheckGl("first_draw_post");
-      p.tested = true;
+    if (!p.drawn) {
+      if (perf) {
+        PerfAccum().first_draw_us += end - start;
+      }
+      p.drawn = true;
     }
   };
   auto geometry = [&](uint32_t end, const uint8_t* indices, bool shorts,
@@ -2012,14 +2344,13 @@ void Draw(const PicaState& state, bool indexed) {
     submit([&] { glDrawArrays(GL_TRIANGLES, 0, triangles.size()); });
   };
   if (indexed) {
-    if (perf) {
-      PerfAccum().vbuf_bytes += count * (shorts ? 2u : 1u);
-    }
     gLastInfo.max_index = max;
     if (expanded) {
       return geometry(max + 1, indices, shorts, 0);
     }
-    const bool buffered = SetAttributes(state, p, max + 1);
+    const bool buffered =
+        SetAttributes(state, p, max + 1, nullptr,
+                      p.constants.preblend ? plan.batch : nullptr);
     const auto addr = reinterpret_cast<uintptr_t>(indices);
     if (tracked) {
       if (buffered) {
@@ -2061,10 +2392,7 @@ void Draw(const PicaState& state, bool indexed) {
       if (upload) {
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, bytes,
                      stable->snapshot.bytes.data(), GL_STATIC_DRAW);
-        CheckGl("element buffer upload");
         if (perf) PerfAccum().ebo_upload_bytes += bytes;
-      } else if (perf) {
-        PerfAccum().ebo_reuse_bytes += bytes;
       }
     } else {
       gGl.BindElements(0);
@@ -2107,7 +2435,7 @@ void FillTargetsPair(uint32_t s0, uint32_t v0, uint32_t e0, uint32_t c0,
     if (!c0_hit && !d0_hit && !c1_hit && !d1_hit) {
       continue;
     }
-    if (KeepsImage(t)) {
+    if (KeepHiddenBottom(t)) {
       continue;
     }
     GLbitfield mask = 0;

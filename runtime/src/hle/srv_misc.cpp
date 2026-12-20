@@ -2,6 +2,7 @@
 
 #include <e32debug.h>
 
+#include <cstdio>
 #include <initializer_list>
 
 #include "hle/ipc.h"
@@ -41,7 +42,9 @@ class Srv : public Service {
           Mem::Copy(text, name, length <= 8 ? length : 8);
           RDebug::Printf("OOT3D srv: GetServiceHandle unknown service %s",
                          text);
-          Fatal("unknown service", length);
+          char reason[48];
+          std::snprintf(reason, sizeof(reason), "unknown service %s", text);
+          Fatal(reason, length);
         }
         RDebug::Printf("OOT3D srv: GetServiceHandle %s", service->name());
         cmd[0] = Header(0x5, 1, 2);
@@ -99,6 +102,7 @@ Service* NewGspService();
 Service* NewDspService();
 Service* NewCfgService();
 Service* NewHidService();
+Service* NewY2rService();
 
 void RegisterServices() {
   RegisterService(new Srv);
@@ -108,6 +112,7 @@ void RegisterServices() {
   RegisterService(NewDspService());
   RegisterService(NewCfgService());
   RegisterService(NewHidService());
+  RegisterService(NewY2rService());
   // Enter/LeaveExclusiveState, Suspend/ResumeDaemons, Suspend/ResumeScheduler,
   // OverrideDefaultDaemons.
   RegisterService(new ResultOnly("ndm:u", {0x1, 0x2, 0x6, 0x7, 0x8, 0x9, 0x14}));

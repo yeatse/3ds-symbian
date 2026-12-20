@@ -33,6 +33,10 @@ void WaitReady();
 
 void SetCompletion(CompleteFn complete);
 
+// Y2R driver lifetime, including the player's polling before the first frame.
+// Called with the kernel lock held.
+void SetVideoActive(bool active);
+
 // config.ini cull_px: besides draws outside the viewport, also skip those
 // whose projected box covers fewer top-screen pixels. 0 keeps them.
 void ConfigureCull(int pixels);

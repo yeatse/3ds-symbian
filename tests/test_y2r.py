@@ -2,10 +2,10 @@ import subprocess
 from pathlib import Path
 
 
-def test_frame_skip(tmp_path):
+def test_y2r_conversion(tmp_path):
     root = Path(__file__).resolve().parents[1]
     src = root / "runtime/src"
-    binary = tmp_path / "frame_skip"
+    binary = tmp_path / "y2r"
     subprocess.run(
         [
             "c++",
@@ -13,7 +13,7 @@ def test_frame_skip(tmp_path):
             "-Wall",
             "-Werror",
             f"-I{src}",
-            root / "tests/frame_skip_test.cpp",
+            root / "tests/y2r_test.cpp",
             "-o",
             binary,
         ],

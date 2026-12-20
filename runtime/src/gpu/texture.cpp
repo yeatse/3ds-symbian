@@ -378,12 +378,12 @@ void Upload(Entry& e, uint32_t face, GLenum target) {
   } else {
     glTexImage2D(face_target, 0, info.gl_format, e.key.width, e.key.height, 0,
                  info.gl_format, info.gl_type, gScratch.data());
-    CheckGlAlloc("texture allocate", e.key.width, e.key.height, e.key.format, face_bytes);
+    RecordGlAlloc("texture allocate", e.key.width, e.key.height, e.key.format, face_bytes);
     e.allocated[face] = true;
     e.gpu_bytes += face_bytes;
     gTotalTexBytes += face_bytes;
   }
-  if (PerfEnabled()) {
+  if (PerfDetailed()) {
     auto& acc = PerfAccum();
     ++acc.tex_uploads;
     acc.tex_upload_bytes += face_bytes;
@@ -419,7 +419,7 @@ void EndTextureFrame() {
         glDeleteTextures(1, &it->second.texture);
         gTotalTexBytes -= it->second.gpu_bytes;
         it = gTextures.erase(it);
-        if (PerfEnabled()) {
+        if (PerfDetailed()) {
           ++PerfAccum().tex_evictions;
         }
       } else {
@@ -427,7 +427,7 @@ void EndTextureFrame() {
       }
     }
   }
-  if (PerfEnabled()) {
+  if (PerfDetailed()) {
     gPerfGauges.tex_count = gTextures.size();
     gPerfGauges.tex_vram_bytes = gTotalTexBytes;
   }
@@ -435,10 +435,6 @@ void EndTextureFrame() {
 }
 
 void BindTexture(uint32_t unit, const uint32_t* regs) {
-  const bool perf = PerfEnabled();
-  if (perf) {
-    ++PerfAccum().tex_binds;
-  }
   const uint32_t* r = regs + kTexUnitBase[unit];  // border, dim, param, lod, addr
   const uint32_t height = Bits(r[1], 0, 11);
   const uint32_t width = Bits(r[1], 16, 11);
@@ -475,14 +471,7 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
       const auto addr = reinterpret_cast<uintptr_t>(key.addr[face]);
       const auto version = gDirtyPages.Version(addr, bytes);
       if (check.Clean(version, gFrame, gDrawFrame)) continue;
-      if (perf) {
-        auto& acc = PerfAccum();
-        ++acc.tex_hashes;
-        acc.tex_hash_bytes += bytes;
-      }
-      const uint64_t start = PerfDrawTiming() ? PerfNowUs() : 0;
       const uint64_t hash = FastHash(key.addr[face], bytes);
-      if (PerfDrawTiming()) PerfAccum().hash_us += PerfNowUs() - start;
       const bool same = hash == entry.hash[face];
       check.Record(version, gFrame, same, bytes);
       if (!same) {

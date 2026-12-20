@@ -448,7 +448,9 @@ PositionSlice ExtractPositionSlice(const VertexShaderKey& key, VertexPath path) 
 }
 
 Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
-                     const float lo[3], const float hi[3], std::uint32_t small_px) {
+                     const float lo[3], const float hi[3], std::uint32_t small_px,
+                     FogPlane* fog) {
+  if (fog) fog->clear = false;
   // Each register lane is affine in the box: c + x*u + y*v + z*w for corner
   // coordinates u, v, w in {0, 1}, stored as {c, x, y, z}.
   using Affine = float[4];
@@ -522,14 +524,25 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
       lowest(-cw[0], -cw[1], -cw[2], -cw[3]) >= 0) {                          // behind
     return Coverage::Outside;
   }
-  if (!small_px) return Coverage::Visible;
+  if (fog) {
+    const auto distance = [&](unsigned i) {
+      return fog->z * clip[2][i] + fog->w * cw[i];
+    };
+    fog->clear =
+        lowest(-distance(0), -distance(1), -distance(2), -distance(3)) > 0.001f;
+  }
+  if (!small_px) {
+    return Coverage::Visible;
+  }
   uint32_t behind = 0;
   float minx = 1, maxx = -1, miny = 1, maxy = -1;
   for (int corner = 0; corner < 8; ++corner) {
     float v[4];
     for (int s = 0; s < 4; ++s) {
       v[s] = clip[s][0];
-      if (corner & 1) v[s] += clip[s][1];
+      if (corner & 1) {
+        v[s] += clip[s][1];
+      }
       if (corner & 2) v[s] += clip[s][2];
       if (corner & 4) v[s] += clip[s][3];
     }

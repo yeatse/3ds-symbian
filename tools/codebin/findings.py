@@ -15,6 +15,7 @@ from patch_format import (
     RelocType,
 )
 
+from . import aqew
 from .decode import (
     K_PLAIN,
     K_BRANCH,
@@ -445,12 +446,17 @@ def find_relocations(
     pc_offsets = _pc_relative_literals(dis)
     ipc_headers = _ipc_header_literals(dis)
     code_targets = _code_targets(dis, f)
+    reviewed = aqew.matches(image)
     relocs: dict[int, RelocEntry] = {}
     for addr, region in candidates:
         value = word(addr)
         if ORIG_IMAGE_BASE <= value < image_end:
             confidence, reason = _classify_target(dis, value, code_targets)
-            if addr in pc_offsets:
+            if reviewed and addr in aqew.CALLBACKS:
+                confidence, reason = "high", aqew.CALLBACK_REASON
+            elif reviewed and addr in aqew.DATA:
+                confidence, reason = "low", aqew.DATA_REASON + aqew.DATA[addr]
+            elif addr in pc_offsets:
                 confidence, reason = "low", PC_RELATIVE
             elif addr in ipc_headers:
                 confidence, reason = "low", IPC_HEADER
@@ -504,6 +510,14 @@ def find_relocations(
             )
             relocs[addr] = entry
             f.vram_literals.append(entry)
+
+    if reviewed:
+        for slot, target in aqew.CALLBACKS.items():
+            if word(slot) != target or slot not in relocs:
+                raise ValueError(f"missing AQEW callback at {slot:#x}")
+        for slot in aqew.DATA:
+            if slot in relocs:
+                raise ValueError(f"relocation on AQEW data at {slot:#x}")
 
     for insn in dis.insns.values():
         if insn.thumb or (insn.word & 0x0FEF0000) != 0x03A00000:  # MOV Rd, #imm

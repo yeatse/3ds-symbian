@@ -68,6 +68,23 @@
 R0–R15 和 CPSR，供 runtime 的 `cpu_profile` 采样器在桌面上验证 PC 和调用栈解析。没开时和原来一样不实现，只记一次错误。
 桌面时间分布没有参考意义（GL 是模拟器 HLE），只用来验证工具链。
 
+## 0007-desktop-trap-backend
+
+依赖 0001。桌面版开启 `OOT3D_TRAP_ENABLE=1` 时，在 `System:info` 打印实际选择的 CPU 后端。
+`tools/check_m4_logs.py` 接受桌面和 iOS 的启动记录，二者均须使用 dyncom。
+
+## 0008-dyncom-edges
+
+依赖 0001。用 Dyncom 同时开启 `OOT3D_TRAP_ENABLE=1` 和 `OOT3D_TRACE_EDGES=1`，日志过滤器
+保留 `Memory:info`。在陷阱窗口内记录来自客体 chunk 的寄存器 BX（跳过 LR）、寄存器 BLX、
+写 PC 的 ADD、MOV、CPY（跳过直接返回）和 LDR，包括通过条件检查的 LDR。部分 ARM 的
+`MOV PC, Rm` 在 Dyncom 内部解码成 CPY。这里只记录这些指令，不能用它统计全部返回或直接分支。
+
+`OOT3D_EDGE src=0x… dst=0x…` 使用原始镜像地址，chunk 外的目的地记为 `0xFFFFFFFF`。
+统计游戏代码时按源地址排除镜像末尾之后的 HLE 跳板。按实际起点和目标去重，每次重新启用陷阱
+清空记录。超过 32,768 对时报告 `OOT3D_EDGE limit reached` 并停记。关闭开关时不采集。
+核查 AQEW 启动时可用 `0x001B2230` 的 781 个不同目标校验采集。只用于桌面定位，勿用于性能计时。
+
 ## 已有补丁
 
 | 文件 | 基于的 EKA2L1 提交 | 说明 |
@@ -77,3 +94,5 @@ R0–R15 和 CPSR，供 runtime 的 `cpu_profile` 采样器在桌面上验证 PC
 | `0004-kernel-condvar-mutex-handover.patch` | `e23eb7180` | 条件变量唤醒、互斥量交接的两处内核错误 |
 | `0005-gles-mirrored-repeat.patch` | `e23eb7180` | GLES 接受 `GL_MIRRORED_REPEAT` |
 | `0006-thread-context.patch` | `1fc998a29` | `EKA2L1_THREAD_CONTEXT=1` 时实现 `RThread::Context` |
+| `0007-desktop-trap-backend.patch` | `4f9f13168` | 开启 0001 的陷阱时记录桌面 CPU 后端 |
+| `0008-dyncom-edges.patch` | `4f9f13168` | 依赖 0001，按需记录 Dyncom 间接跳转的起点和目标 |

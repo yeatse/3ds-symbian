@@ -3,11 +3,12 @@
 
 #include "gpu/tev_shader_gen.h"
 
-#include <e32debug.h>
-
 #include <cstring>
 
+#include <e32debug.h>
+
 #include "gpu/pica_regs.h"
+#include "gpu/vshader_trans.h"
 #include "runtime.h"
 
 namespace oot3d::gpu {
@@ -38,23 +39,83 @@ uint32_t Bits(uint32_t v, uint32_t pos, uint32_t len) {
 
 string Num(uint32_t v) { return std::to_string(v); }
 
+uint32_t Arity(uint32_t op) {
+  static constexpr uint8_t kInputs[] = {1, 2, 2, 2, 3, 2, 2, 2, 3, 3};
+  if (op >= sizeof(kInputs)) {
+    Fatal("unknown TEV operation", op);
+  }
+  return kInputs[op];
+}
+
+// Unused operand slots in a canonical key contain Previous.
+uint32_t Sources(const FragmentKey& key) {
+  uint32_t mask = 0;
+  for (const auto& stage : key.stage) {
+    const uint32_t s = stage[0];
+    if (s == 0x0FFF0FFF) {
+      continue;
+    }
+    for (unsigned n = 0; n < 3; ++n) {
+      mask |= (1u << Bits(s, 4 * n, 4)) | (1u << Bits(s, 16 + 4 * n, 4));
+    }
+  }
+  if (key.lights.count) {
+    const uint32_t c = key.lights.config;
+    if (Bits(c, 28, 2)) {
+      mask |= 1u << (kTexture0 + Bits(c, 22, 2));
+    }
+    if (c & 1) {
+      mask |= 1u << (kTexture0 + Bits(c, 24, 2));
+    }
+  }
+  return mask;
+}
+
 class Generator {
  public:
-  explicit Generator(const FragmentKey& key) : key_(key) {}
+  explicit Generator(const FragmentKey& key)
+      : key_(key), sources_(Sources(key)) {}
 
   string Run() {
-    out_ =
-        "precision mediump float;\n"
-        "uniform vec4 u_const[6];\nuniform vec4 u_buffer_color;\n"
-        "uniform float u_alpha_ref;\nuniform vec4 u_border[3];\n" +
-        string(key_.tex0_type == 1 ? "uniform samplerCube"
-                                   : "uniform sampler2D") +
-        " u_tex0;\nuniform sampler2D u_tex1;\n"
-        "uniform sampler2D u_tex2;\nuniform sampler2D u_fog;\nuniform vec3 "
-        "u_fog_color;\n"
-        "varying vec4 v_color;\nvarying vec4 v_tc0;\nvarying vec4 v_tc12;\n"
-        "varying vec4 v_quat;\nvarying vec3 v_view;\n";
+    out_.reserve(2048);
+    out_ = "precision mediump float;\n";
+    if (key_.alpha_func == 0) {
+      return out_ + "void main() {\n  discard;\n}\n";
+    }
+    if (Uses(kConstant)) {
+      out_ += "uniform vec4 u_const[6];\n";
+    }
+    if (Uses(kPreviousBuffer)) {
+      out_ += "uniform vec4 u_buffer_color;\n";
+    }
+    if (key_.alpha_func != 1) {
+      out_ += "uniform float u_alpha_ref;\n";
+    }
+    if (key_.border) {
+      out_ += "uniform vec4 u_border[3];\n";
+    }
+    if (key_.texture_config & 1) {
+      out_ += key_.tex0_type == 1 ? "uniform samplerCube u_tex0;\n"
+                                  : "uniform sampler2D u_tex0;\n";
+      out_ += "varying vec4 v_tc0;\n";
+    }
+    if (key_.texture_config & 2) {
+      out_ += "uniform sampler2D u_tex1;\n";
+    }
+    if (key_.texture_config & 4) {
+      out_ += "uniform sampler2D u_tex2;\n";
+    }
+    if (key_.texture_config & 6) {
+      out_ += "varying vec4 v_tc12;\n";
+    }
+    if (key_.fog) {
+      out_ += "uniform sampler2D u_fog;\nuniform vec3 u_fog_color;\n";
+    }
+    if (Uses(kPrimaryColor)) {
+      out_ += "varying vec4 v_color;\n";
+    }
     if (key_.lights.count) {
+      out_ += "varying vec4 v_quat;\nvarying vec3 v_view;\n";
       out_ += R"(uniform sampler2D u_lights;
 vec4 lightData(float x) {
   return texture2D(u_lights,vec2((x+0.5)/256.,24.5/32.));
@@ -75,16 +136,18 @@ float lightLut(float table,float arg) {
       out_ += "uniform vec2 u_gas;\n";
     }
     out_ += "void main() {\n";
-    if (key_.alpha_func == 0) {  // never
-      out_ += "  discard;\n}\n";
-      return out_;
-    }
     Textures();
+    if (key_.lights.count || Uses(kPrimaryFragment)) {
+      out_ += "  vec4 primary_fragment = vec4(0.0);\n";
+    }
+    if (key_.lights.count || Uses(kSecondaryFragment)) {
+      out_ += "  vec4 secondary_fragment = vec4(0.0);\n";
+    }
+    if (Uses(kPreviousBuffer)) {
+      out_ +=
+          "  vec4 buffer = vec4(0.0);\n  vec4 next_buffer = u_buffer_color;\n";
+    }
     out_ +=
-        "  vec4 primary_fragment = vec4(0.0);\n"
-        "  vec4 secondary_fragment = vec4(0.0);\n"
-        "  vec4 buffer = vec4(0.0);\n"
-        "  vec4 next_buffer = u_buffer_color;\n"
         "  vec4 previous = vec4(0.0);\n"
         "  vec3 c1, c2, c3;\n"
         "  float a1, a2, a3;\n";
@@ -98,26 +161,6 @@ float lightLut(float table,float arg) {
     return out_;
   }
 
-  static bool Uses(const FragmentKey& key, uint32_t source) {
-    const uint32_t c = key.lights.config;
-    if (key.lights.count &&
-        (((c >> 28) & 3) && source == kTexture0 + ((c >> 22) & 3))) {
-      return true;
-    }
-    if (key.lights.count && (c & 1) && source == kTexture0 + ((c >> 24) & 3)) {
-      return true;
-    }
-    for (uint32_t i = 0; i < 6; ++i) {
-      const uint32_t s = key.stage[i][0];
-      for (uint32_t n = 0; n < 3; ++n) {
-        if (Bits(s, 4 * n, 4) == source || Bits(s, 16 + 4 * n, 4) == source) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   static bool PassThrough(const uint32_t* s) {
     // Replace(Previous) for both color and alpha, scale 1.
     return Bits(s[0], 0, 4) == kPrevious && Bits(s[0], 16, 4) == kPrevious &&
@@ -127,7 +170,7 @@ float lightLut(float table,float arg) {
   }
 
  private:
-  bool Uses(uint32_t source) const { return Uses(key_, source); }
+  bool Uses(uint32_t source) const { return sources_ & (1u << source); }
 
   void Textures() {
     const uint32_t enabled = key_.texture_config & 7;
@@ -272,16 +315,11 @@ float lightLut(float table,float arg) {
   void Stage(uint32_t i) {
     const uint32_t* s = key_.stage[i];
     if (!PassThrough(s)) {
-      uint32_t color_src[3], alpha_src[3];
-      for (uint32_t n = 0; n < 3; ++n) {
-        color_src[n] = Bits(s[0], 4 * n, 4);
-        alpha_src[n] = Bits(s[0], 16 + 4 * n, 4);
-      }
       const uint32_t color_op = Bits(s[2], 0, 4);
       const uint32_t alpha_op = Bits(s[2], 16, 4);
-      for (uint32_t n = 0; n < 3; ++n) {
-        out_ += "  c" + Num(n + 1) + " = " + Color(Bits(s[1], 4 * n, 4), color_src[n], i) +
-                ";\n";
+      for (uint32_t n = 0; n < Arity(color_op); ++n) {
+        out_ += "  c" + Num(n + 1) + " = " +
+                Color(Bits(s[1], 4 * n, 4), Bits(s[0], 4 * n, 4), i) + ";\n";
       }
       string color;
       if (color_op == 6 || color_op == 7) {  // Dot3_RGB(A)
@@ -293,9 +331,11 @@ float lightLut(float table,float arg) {
       if (color_op == 7) {
         out_ += "  float alpha" + Num(i) + " = color" + Num(i) + ".r;\n";
       } else {
-        for (uint32_t n = 0; n < 3; ++n) {
-          out_ += "  a" + Num(n + 1) + " = " +
-                  Alpha(Bits(s[1], 12 + 4 * n, 3), alpha_src[n], i) + ";\n";
+        for (uint32_t n = 0; n < Arity(alpha_op); ++n) {
+          out_ +=
+              "  a" + Num(n + 1) + " = " +
+              Alpha(Bits(s[1], 12 + 4 * n, 3), Bits(s[0], 16 + 4 * n, 4), i) +
+              ";\n";
         }
         if (alpha_op == 6 || alpha_op == 7) {
           Fatal("TEV alpha dot product", alpha_op);
@@ -312,6 +352,9 @@ float lightLut(float table,float arg) {
       out_ += alpha_scale == 1 ? "alpha" + Num(i)
                                : "min(alpha" + Num(i) + " * " + Num(alpha_scale) + ".0, 1.0)";
       out_ += ");\n";
+    }
+    if (!Uses(kPreviousBuffer) || i == 5) {
+      return;
     }
     out_ += "  buffer = next_buffer;\n";
     if (i < 4) {
@@ -359,6 +402,7 @@ float lightLut(float table,float arg) {
   }
 
   const FragmentKey& key_;
+  const uint32_t sources_;
   string out_;
 };
 
@@ -372,15 +416,25 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
   FragmentKey key;
   std::memset(&key, 0, sizeof(key));
   for (uint32_t i = 0; i < 6; ++i) {
-    key.stage[i][0] = regs[kStageBase[i]];
-    key.stage[i][1] = regs[kStageBase[i] + 1];
-    key.stage[i][2] = regs[kStageBase[i] + 2];
-    key.stage[i][3] = regs[kStageBase[i] + 4];
-    if (Generator::PassThrough(key.stage[i])) {
-      key.stage[i][0] = 0x000F000Fu;
-      key.stage[i][1] = 0;
-      key.stage[i][2] = 0;
-      key.stage[i][3] = 0;
+    const auto* stage = regs + kStageBase[i];
+    const uint32_t color = Bits(stage[2], 0, 4);
+    // Dot3_RGBA supplies alpha directly from the unscaled color result.
+    const uint32_t alpha = color == 7 ? 0 : Bits(stage[2], 16, 4);
+    const uint32_t rgb_mask = (1u << (4 * Arity(color))) - 1;
+    const uint32_t a_mask = color == 7 ? 0 : (1u << (4 * Arity(alpha))) - 1;
+    const uint32_t used = rgb_mask | (a_mask << 16);
+    key.stage[i][0] = (stage[0] & used) | (0x0FFF0FFF & ~used);
+    key.stage[i][1] = stage[1] & (rgb_mask | ((a_mask & 0x777) << 12));
+    key.stage[i][2] = color | (alpha << 16);
+    key.stage[i][3] = stage[4] & 0x30003;
+    // PassThrough still advances the delayed buffer and writes its channels.
+    auto& s = key.stage[i];
+    if (!s[3] && ((s[2] == 0x10000 && s[0] == 0x0FEF0FFF && !s[1] &&
+                   (stage[3] >> 24) == 255) ||
+                  (s[2] == 8 && s[0] == 0x0FFF0EEF && s[1] == 0x20 &&
+                   stage[3] == 0xFF000000))) {
+      s[0] = 0x0FFF0FFF;
+      s[1] = s[2] = 0;
     }
   }
   key.buffer_update = regs[kRegTexEnvUpdateBuffer] & 0xFF00;
@@ -389,23 +443,19 @@ FragmentKey MakeFragmentKey(const uint32_t* regs) {
   key.texture_config = regs[kRegTexUnitConfig] & 0x2007;
   key.tex0_type = Bits(regs[kRegTexUnit0Param], 28, 3);
   key.lights = ReadLights(regs);
-  const bool use[3] = {
-      Generator::Uses(key, kTexture0) && (key.texture_config & 1u),
-      Generator::Uses(key, kTexture1) && (key.texture_config & 2u),
-      Generator::Uses(key, kTexture2) && (key.texture_config & 4u),
-  };
-  if (!use[0]) {
-    key.texture_config &= ~1u;
+  const uint32_t sources = Sources(key);
+  if (!(sources & (1u << kPreviousBuffer))) {
+    key.buffer_update = 0;
+  }
+  key.texture_config &= ((sources >> kTexture0) & 7) | (1u << 13);
+  if (!(key.texture_config & 1)) {
     key.tex0_type = 0;
   }
-  if (!use[1]) {
-    key.texture_config &= ~2u;
-  }
-  if (!use[2]) {
-    key.texture_config &= ~(4u | (1u << 13));
+  if (!(key.texture_config & 4)) {
+    key.texture_config &= ~(1u << 13);
   }
   for (uint32_t unit = 0; unit < 3; ++unit) {
-    if (use[unit]) {
+    if (key.texture_config & (1u << unit)) {
       const uint32_t param = regs[kTexUnitBase[unit] + 2];
       key.border |= (Bits(param, 12, 3) == 1 ? 1u : 0u) << (2 * unit);
       key.border |= (Bits(param, 8, 3) == 1 ? 2u : 0u) << (2 * unit);
@@ -425,20 +475,17 @@ uint32_t FragmentTexCoordMask(const FragmentKey& key) {
   if (key.alpha_func == 0) {
     return 0;
   }
-  uint32_t mask = 0;
-  if (Generator::Uses(key, kTexture0) && (key.texture_config & 1u)) {
-    mask |= 1u;
+  const uint32_t config = key.texture_config;
+  return (config & 3) | ((config & 4) ? ((config & (1u << 13)) ? 2u : 4u) : 0u);
+}
+
+uint32_t FragmentVaryings(const FragmentKey& key) {
+  if (!key.alpha_func) {
+    return 0;
   }
-  if ((Generator::Uses(key, kTexture1) && (key.texture_config & 2u)) ||
-      (Generator::Uses(key, kTexture2) && (key.texture_config & 4u) &&
-       (key.texture_config & (1u << 13)))) {
-    mask |= 2u;
-  }
-  if (Generator::Uses(key, kTexture2) && (key.texture_config & 4u) &&
-      !(key.texture_config & (1u << 13))) {
-    mask |= 4u;
-  }
-  return mask;
+  return FragmentTexCoordMask(key) |
+         ((Sources(key) & (1u << kPrimaryColor)) ? kVaryColor : 0) |
+         (key.lights.count ? kVaryLighting : 0);
 }
 
 uint32_t HashFragmentKey(const FragmentKey& key) {

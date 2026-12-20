@@ -6,6 +6,7 @@ condition and lands in the trampoline area. Per-site TLS stubs must compute
 Rd from SP and branch back to the instruction after the site.
 """
 
+import hashlib
 import struct
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from capstone.arm import (
     ARM_REG_R0,
     ARM_REG_SP,
 )
+from codebin import aqew
 from codebin.patching import (
     TRAMPOLINE_AREA_SIZE,
     apply_patches,
@@ -408,8 +410,66 @@ def test_gate_synthetic(synthetic):
 )
 def test_gate_real_image():
     layout, code = load_image(GAME)
-    image_end, _, found = analyze(layout, code)
+    image_end, dis, found = analyze(layout, code)
     svc_count = sum(1 for s in found.svc_sites if s.patch is not None)
     mrc_count = sum(1 for s in found.mrc_sites if s.patch is not None)
     assert svc_count > 200 and mrc_count > 100
     check_patched(code, image_end, found.patches)
+    check_aqew_relocations(code, dis, found)
+
+
+def check_aqew_relocations(code, dis, found):
+    """Check the exact change from v6 and all known actor and jump targets."""
+    assert aqew.matches(code)
+    slots = {
+        ORIG_IMAGE_BASE + r.img_offset
+        for r in found.relocations
+        if r.type == RelocType.IMG_DELTA
+    }
+    assert len(found.patches) == 406
+    assert len(found.relocations) == 34202 and len(slots) == 34188
+    assert len(dis.pointer_tables) == 5718
+    assert set(dis.pointer_tables) <= slots
+    assert aqew.CALLBACKS.keys() <= slots
+    assert slots.isdisjoint(aqew.DATA)
+    assert {
+        p.addr for p in found.pointers if p.reason.startswith(aqew.DATA_REASON)
+    } == aqew.DATA.keys()
+    assert {0x54A998, 0x5261C8, 0x526AF0, 0x39A328, 0x183654} <= slots
+    # Reversing the reviewed edits must reproduce every original IMG_DELTA.
+    original = (slots - aqew.CALLBACKS.keys()) | aqew.DATA.keys()
+    digest = hashlib.sha256(
+        b"".join(struct.pack("<I", a) for a in sorted(original))
+    )
+    assert digest.hexdigest() == (
+        "a46068dcc78def6e0287cbf22c1bda5b5f9450b48b5acc95c54cecd9dcda48f2"
+    )
+
+    def word(va):
+        return struct.unpack_from("<I", code, off(va))[0]
+
+    # The base destructor is a single BX LR. The next vtable slot is null.
+    assert word(0x2E5870) == 0x4F4A44
+    assert word(0x4F4A44) == 0x2F1468 and word(0x2F1468) == 0xE12FFF1E
+    assert {0x2E5870, 0x4F4A44, 0x4F4B74, 0x4F4D4C} <= slots
+    assert word(0x4F4A48) == 0 and 0x4F4A48 not in slots
+
+    callbacks = set()
+    for index in range(475):
+        slot = 0x5184AC + 32 * index + 20
+        profile = word(slot)
+        if profile:
+            assert slot in slots
+            callbacks.update(
+                a for a in range(profile + 16, profile + 32, 4) if word(a)
+            )
+    assert len(callbacks) == 1654 and callbacks <= slots
+
+
+def test_aqew_reviewed_sites():
+    data = [a for group in aqew.DATA_GROUPS.values() for a in group]
+    assert len(aqew.DATA) == len(data) == 247
+    assert len(aqew.CALLBACKS) == 7
+    assert aqew.CALLBACKS.keys().isdisjoint(data)
+    assert all(a % 4 == 0 for a in (*data, *aqew.CALLBACKS))
+    assert not aqew.matches(bytes(4624384))

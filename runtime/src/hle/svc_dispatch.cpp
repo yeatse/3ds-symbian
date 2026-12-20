@@ -511,9 +511,6 @@ void Fatal(const char* what, uint32_t detail) {
 
 extern "C" void oot3d_svc_dispatch(std::uint32_t number,
                                    oot3d::SvcFrame* frame) {
-  if (oot3d::gpu::PerfEnabled()) {
-    oot3d::gpu::PerfRecordSvc(number);
-  }
   oot3d::Lock();
   oot3d::gCurrentFrame = frame;
   oot3d::Dispatch(number, *frame);

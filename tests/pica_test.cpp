@@ -7,6 +7,7 @@
 #include <cmath>
 
 #include "gpu/dirty_pages.h"
+#include "gpu/draw_specialization.h"
 #include "gpu/geometry.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
@@ -26,7 +27,7 @@ namespace oot3d {
 using namespace oot3d::gpu;
 
 namespace oot3d::gpu {
-std::uint32_t cmd[16]{};
+std::uint32_t cmd[130]{};
 
 std::uint8_t* GuestPointer(std::uint32_t addr, std::uint32_t size) {
   assert(addr + size <= sizeof(cmd));
@@ -71,6 +72,53 @@ void Uploads() {
   assert(State().fog_generation == fog);
   write(kRegFogLutData0, 13);
   assert(State().fog_generation == fog + 1 && State().fog_lut[0] == 13);
+  write(kRegFogLutIndex, 0x180);
+  cmd[0] = 1000;
+  cmd[1] = (127u << 20) | (15u << 16) | kRegFogLutData0;
+  for (unsigned i = 1; i < 128; ++i) {
+    cmd[i + 1] = 1000 + i;
+  }
+  RunCommandList(0, 520);
+  const auto full = State().fog_generation;
+  assert(full == fog + 129);
+  assert(State().regs[kRegFogLutIndex] == 0x200);
+  for (unsigned i = 0; i < 128; ++i) {
+    assert(State().fog_lut[i] == 1000 + i);
+  }
+  RunCommandList(0, 520);
+  assert(State().fog_generation == full);
+  cmd[0] = 99;
+  cmd[128] = 98;
+  RunCommandList(0, 520);
+  assert(State().fog_generation == full + 2);
+  assert(State().regs[kRegFogLutIndex] == 0x300);
+  assert(State().regs[kRegFogLutData0] == 98);
+  assert(State().fog_lut[0] == 99 && State().fog_lut[127] == 98);
+  cmd[0] = 0x37f;
+  cmd[1] = (15u << 16) | kRegFogLutIndex;
+  RunCommandList(0, 8);
+  cmd[0] = 97;
+  cmd[1] = (127u << 20) | (15u << 16) | kRegFogLutData0;
+  RunCommandList(0, 520);
+  assert(State().fog_lut[127] == 97 && State().fog_lut[0] == 1001);
+  assert(State().regs[kRegFogLutIndex] == 0x3ff);
+
+  write(kRegFixedAttribIndex, 5);
+  write(kRegFixedAttribData0, 1);
+  cmd[0] = 0x1232;
+  cmd[1] = (1u << 31) | (3u << 20) | (15u << 16) | kRegFixedAttribIndex;
+  cmd[2] = 0x3f000000;
+  cmd[3] = 0;
+  cmd[4] = 0x400000;
+  RunCommandList(0, 24);
+  assert(State().regs[kRegFixedAttribIndex] == 0x1233);
+  assert(State().regs[kRegFixedAttribData2] == cmd[4]);
+  assert(State().fixed[2][0] == 2 && State().fixed[2][3] == 1);
+  write(kRegFixedAttribData0, 0);
+  write(kRegFixedAttribData0, 0);
+  assert(State().regs[kRegFixedAttribIndex] == 0x1233);
+  write(kRegFixedAttribData0, 0x3f0000);
+  assert(State().fixed[3][0] == 1);
   write(kRegGasIndex, 15);
   write(kRegGasData, 3);
   write(kRegGasData, 4);
@@ -330,6 +378,36 @@ static void BoneRows() {
   assert(two_bone.find("cn[") == std::string::npos);
   assert(two_bone.find("uniform vec4 c[96];") != std::string::npos);
 
+  // Only draws with a proven palette may rebase dynamic offsets. Both
+  // consumers keep independent loads from one compact vec4 array.
+  pc = emit_bone(0, 0, false);
+  code[pc] = 0x88000000;
+  const SkinDecisions rigid{SkinDecisions::kRigidPalette};
+  assert(!rigid.LiveSlots());
+  auto rigid_shader = [&] {
+    return TranslateVertexShader(key, &constants, VertexPath::Dynamic, rigid);
+  };
+  const auto palette = rigid_shader();
+  assert(constants.rigid_palette && !constants.split_skin);
+  assert(constants.count == 32 && constants.source[0] == 93 &&
+         constants.source[1] == 94);
+  for (unsigned i = 0; i < kSkinBoneRows; ++i) {
+    assert(constants.source[2 + i] == kSkinBoneBase + i);
+  }
+  assert(CountDynamicReads(palette) == 6);
+  assert(palette.find("c[2 + a0.x]") != std::string::npos);
+  assert(palette.find("c[4 + a0.y]") != std::string::npos);
+  std::ofstream("palette.vert") << palette;
+  code[8] += 1u << 12;
+  const auto out_of_range = rigid_shader();
+  assert(!constants.rigid_palette && constants.count == 96);
+  assert(out_of_range.find("c[20 + a0.x]") != std::string::npos);
+  assert(out_of_range.find("c[23 + a0.y]") != std::string::npos);
+  code[8] -= 1u << 12;
+  code[8] += 1u << 19;
+  assert(rigid_shader().find("c[22 + aL]") != std::string::npos);
+  assert(!constants.rigid_palette && constants.count == 96);
+
   // 2. Three bones (18 reads, no MAD): splits to cb[30], cn[30], cs[], zero bone0.
   pc = emit_bone(0, 0, false);
   pc = emit_bone(pc, 0, false);
@@ -374,6 +452,14 @@ static void BoneRows() {
   assert(three_acc.find("void run()") == std::string::npos);       // main() inlined
   assert(three_acc.find("attribute vec4 v0;") != std::string::npos);
   std::ofstream("bone_acc.vert") << three_acc;
+  const auto position =
+      TranslateVertexShader(key, &constants, VertexPath::Dynamic, {1}, 0);
+  assert(constants.split_skin);
+  assert(CountStr(position, "dot(cb[") == 9);
+  assert(CountStr(position, "r8.x +=") == 3);
+  assert(position.find("dot(cn[") == std::string::npos);
+  assert(position.find("inversesqrt(") == std::string::npos);
+  std::ofstream("bone_position.vert") << position;
 
   // 4. Four bones with MAD accumulation -> 12 cb[] reads + 3 cn[] dominant-bone normal.
   // Use unique swizzle 5 for v7.yyyy, wait: swiz[5] is already row 2! So put
@@ -499,8 +585,13 @@ static void RigidSpecialization() {
   u[83][3] = 0.f;  // bit 3 off
   u[86][3] = 1.f;  // bit 4 on
   u[92][0] = 1.f;  // bit 6 on -> TC0 branch skipped
-  SkinDecisions skin = SkinDecisions::From(u);
-  skin.bits &= (mask1 | (1u << 17));
+  SkinDecisions skin = SkinDecisions::From(u, mask1);
+  assert((skin.bits & (3u << 11)) == 0);
+  assert(SkinDecisions::MaskForTexCoords(mask1, 6) == 0x1c);
+  assert(SkinDecisions::MaskForTexCoords(mask1, 1) == mask1);
+  u[92][0] = 2.f;
+  assert((SkinDecisions::From(u, mask1).bits & (3u << 11)) == (1u << 11));
+  u[92][0] = 1.f;
   VertexConstants constants;
   const auto rigid = TranslateVertexShader(key, &constants, VertexPath::First, skin);
   assert(!constants.split_skin);
@@ -556,6 +647,54 @@ void FragmentCanonicalization() {
   regs[kRegTexUnit0Param + 8] = (1u << 12);  // dead border on tex1
   const FragmentKey k2 = MakeFragmentKey(regs);
   assert(k1 == k2);
+
+  // Replace uses only slot 0, including in a stage that changes Previous.
+  regs[0xc0] = 0x05430543;
+  regs[0xc1] = 0x770ff0;
+  regs[kRegTexEnvUpdateBuffer] = 0xff00;
+  const auto replace = MakeFragmentKey(regs);
+  assert(replace == k2 && FragmentVaryings(replace) == 1);
+  const auto simple = GenerateFragmentShader(replace);
+  assert(simple.find("c2 = ") == std::string::npos &&
+         simple.find("a2 = ") == std::string::npos);
+  assert(simple.find("buffer") == std::string::npos &&
+         simple.find("tex1") == std::string::npos);
+
+  regs[0xc1] = 0;
+  regs[0xc2] = 1 | (4u << 16);
+  const auto mix = GenerateFragmentShader(MakeFragmentKey(regs));
+  assert(mix.find("c2 = tex1.rgb") != std::string::npos);
+  assert(mix.find("c3 = ") == std::string::npos &&
+         mix.find("a3 = tex2.a") != std::string::npos);
+  std::ofstream("mix.frag") << mix;
+  regs[0xc0] = 0x05550043;
+  regs[0xc2] = 7 | (4u << 16);
+  regs[0xc4] = 1u << 16;
+  const auto dot = MakeFragmentKey(regs);
+  assert(FragmentTexCoordMask(dot) == 3);
+  const auto dot_source = GenerateFragmentShader(dot);
+  assert(dot_source.find("a1 = ") == std::string::npos);
+  assert(dot_source.find("alpha0 * 2.0") != std::string::npos);
+  std::ofstream("dot.frag") << dot_source;
+
+  regs[0xd0] = 0x000d000d;  // delayed buffer, across a pass-through stage
+  auto buffered = GenerateFragmentShader(MakeFragmentKey(regs));
+  assert(buffered.find("buffer = next_buffer;") <
+         buffered.find("next_buffer.rgb = previous.rgb;"));
+  assert(CountStr(buffered, "buffer = next_buffer;") == 5);
+  assert(buffered.find("c1 = buffer.rgb;") != std::string::npos);
+  std::ofstream("buffer.frag") << buffered;
+  regs[kRegLightingEnable0] = 1;
+  regs[kRegLightConfig] = (1u << 28) | (2u << 22);
+  regs[kRegTexUnitConfig] = 4;
+  const auto lit = MakeFragmentKey(regs);
+  assert(FragmentVaryings(lit) == (kVaryLighting | 4));
+  assert(GenerateFragmentShader(lit).find("texture2D(u_tex2") !=
+         std::string::npos);
+  regs[kRegAlphaTest] = 1;
+  assert(FragmentVaryings(MakeFragmentKey(regs)) == 0);
+  assert(GenerateFragmentShader(MakeFragmentKey(regs)).find("discard;") !=
+         std::string::npos);
 }
 
 void Generations() {
@@ -1082,6 +1221,63 @@ static void TestPresentBoundary() {
   assert(!boundary.Pop(1) && boundary.Take() && boundary.Pop(1));
 }
 
+static void TestVertexOutputs() {
+  // o0 reads r0.x from v0, r0.y from v1. r0.z feeds only lighting.
+  const std::uint32_t swizzle[] = {0x368, 0x364, 0x362, 0x36c, 0x36f, 8};
+  std::uint32_t code[] = {0x4e000000, 0x4e001001, 0x4e002002,
+                          0x4c010003, 0x4c210004, 0x88000000};
+  VertexShaderKey vs{};
+  vs.code = code;
+  vs.swizzle = swizzle;
+  vs.output_mask = 3;
+  vs.input_mask = 7;
+  vs.outmap[0] = 0x03020100;
+  vs.outmap[1] = 0x07060504;
+  VertexConstants c;
+  auto translate = [&](unsigned mask) {
+    return TranslateVertexShader(vs, &c, VertexPath::Dynamic, {}, mask);
+  };
+  const auto lit = translate(kVaryLighting);
+  assert(lit.find("v_quat = ") != std::string::npos &&
+         lit.find("r0.z = ") != std::string::npos);
+  // Splat x in the final position read, leaving y and z dead.
+  code[3] = 0x4c010005;
+  const auto unlit = translate(0);
+  assert(unlit.find("v_quat") == std::string::npos &&
+         unlit.find("o1.") == std::string::npos);
+  assert(unlit.find("r0.y = ") == std::string::npos &&
+         unlit.find("r0.z = ") == std::string::npos);
+  assert(unlit.find("r0.x = ") != std::string::npos);
+  assert(unlit.find("attribute vec4 v0;") != std::string::npos);
+  std::ofstream("unlit.vert") << unlit;
+  code[3] = (0x28u << 26) | (1u << 25) | (2u << 22) | (5u << 10);
+  const auto branch = translate(0);
+  assert(branch.find("if (") != std::string::npos &&
+         branch.find("o1.") != std::string::npos);
+}
+
+static void TestScanBounds() {
+  std::int16_t data[13][4]{};
+  for (int i = 0; i < 13; ++i) {
+    data[i][0] = 100 - i;
+    data[i][1] = i - 9;
+    data[i][2] = i & 1 ? -32768 : 32767;
+    data[i][3] = -123;
+  }
+  for (unsigned n = 1; n <= 3; ++n) {
+    float lo[3]{}, hi[3]{};
+    ScanBounds(
+        reinterpret_cast<const std::uint8_t*>(data), 8, 13, n,
+        [](const std::uint8_t* q, unsigned i) {
+          return reinterpret_cast<const std::int16_t*>(q)[i];
+        },
+        lo, hi);
+    assert(lo[0] == 88 && hi[0] == 100);
+    assert(lo[1] == (n > 1 ? -9 : 0) && hi[1] == (n > 1 ? 3 : 0));
+    assert(lo[2] == (n > 2 ? -32768 : 0) && hi[2] == (n > 2 ? 32767 : 0));
+  }
+}
+
 static void TestProgramHash() {
   ProgramHashSlot slot{};
   VertexShaderKey vs{};
@@ -1101,6 +1297,105 @@ static void TestProgramHash() {
   fs.lights.flags[7] = 0;
   fs.fog = 1;
   assert(!slot.Matches(0, vs, fs));
+}
+
+static void TestDrawSpecialization() {
+  PicaState state{};
+  auto* regs = state.regs;
+  auto* c = state.uniforms;
+  for (int i = 0; i < 3; ++i) c[4+i][i] = 1;
+  c[10][0] = c[11][1] = 1;
+  c[0][1] = 2;
+  c[1][0] = 3;
+  c[2][2] = 4;
+  c[2][3] = 5;
+  c[3][2] = 6;
+  SkinDecisions d;
+  d.Specialize(c, 1 | kVaryColor);
+  assert(d.bits == (d.kViewIdentity | d.kUvIdentity | d.kSparseProjection | d.kNoDiffuse));
+  c[5][3] = c[11][0] = c[3][3] = c[84][1] = 0.000001f;
+  d = {};
+  d.Specialize(c, 1 | kVaryColor);
+  assert(!d.bits);
+
+  // A changing constant must change the key, including on a slot hit.
+  auto* s = regs + 0xc0;
+  s[0] = 0x00ef000f;
+  s[2] = 0x10000;
+  s[3] = 0xff000000;
+  auto pass = MakeFragmentKey(regs);
+  assert(pass.stage[0][0] == 0x0fff0fff && !pass.stage[0][2]);
+  s[3] = 0xfe000000;
+  assert(!(pass == MakeFragmentKey(regs)));
+  s[0] = 0x000f0eef;
+  s[1] = 0x20;
+  s[2] = 8;
+  s[3] = 0xff000000;
+  assert(pass == MakeFragmentKey(regs));
+  s[3] |= 1;
+  assert(!(pass == MakeFragmentKey(regs)));
+  s[3] &= ~1u;
+  s[4] = 1;
+  assert(!(pass == MakeFragmentKey(regs)));
+
+  FogTable fog;
+  regs[kRegTexEnvUpdateBuffer] = 5;
+  for (auto& x : state.fog_lut) x = 2047u << 13;
+  fog.Update(state);
+  assert(fog.Plane(regs).clear);
+  state.fog_lut[120] = 0;
+  ++state.fog_generation;
+  fog.Update(state);
+  assert(fog.white == 240 && !fog.Plane(regs).clear);
+  assert(fog.Plane(regs).z == -1 && fog.Plane(regs).w == -237.5f/256);
+  regs[kRegTexEnvUpdateBuffer] |= 0x10000;
+  assert(fog.Plane(regs).z == 1 && fog.Plane(regs).w == 1-237.5f/256);
+  regs[kRegTexEnvUpdateBuffer] = 7;
+  fog.Update(state);
+  assert(!fog.white && !fog.Plane(regs).clear);
+  regs[kRegTexEnvUpdateBuffer] = 1;
+  regs[kRegFogOffset] = 2048;
+  fog.Update(state);
+  assert(fog.Plane(regs).clear);
+  regs[kRegFogOffset] = 1024;
+  fog.Update(state);
+  assert(!fog.white && fog.factors[0] == 128);
+
+  SkinBatch batch;
+  std::uint8_t ids[99]{}, weights[99]{}, indices[64]{};
+  for (int i = 0; i < 32; ++i) {
+    indices[2*i] = i;
+    ids[3*i+1] = 1;
+    weights[3*i] = i % 2 ? 75 : 25;
+    weights[3*i+1] = 100 - weights[3*i];
+  }
+  weights[98] = 100;
+  assert(batch.Build(ids, weights, 3, 33, indices, 32, true));
+  assert(batch.prefix == 2 && batch.count == 2 && batch.blend);
+  assert(batch.offsets[0] == 0 && batch.offsets[1] == 3 && batch.offsets[32] == 0);
+  c[94][3] = 0.01f;
+  c[20][0] = c[20][3] = 1;
+  c[23][0] = c[23][3] = 5;
+  float positions[30][4]{}, normals[30][3]{};
+  batch.Compose(c, positions, normals);
+  assert(positions[0][0] == 4 && positions[3][3] == 2 && normals[3][0] == 2);
+  const float lo[3] = {-1,-1,-1}, hi[3] = {1,1,1};
+  c[2][2] = 1;
+  c[2][3] = -4;
+  c[22][0] = 1;
+  c[25][0] = -2;
+  assert(batch.ClearFog(c, {1,0}, lo, hi));
+  c[25][3] = 3;
+  assert(!batch.ClearFog(c, {1,0}, lo, hi));
+  // Repeated indices do not make a small palette worth precomputing.
+  assert(batch.Build(ids, weights, 3, 33, indices, 31, true) && !batch.blend);
+  weights[1] = 0;
+  weights[2] = 75;
+  assert(batch.Build(ids, weights, 3, 33, indices, 32, true));
+  assert(batch.prefix == 3 && !batch.blend);
+  ids[2] = 10;
+  assert(!batch.Build(ids, weights, 3, 33, indices, 32, true));
+  assert(!batch.Build(ids, weights, 4, 33, indices, 32, true));
 }
 
 static void TestPositionSlice() {
@@ -1126,6 +1421,16 @@ static void TestPositionSlice() {
   float c[96][4]{};
   for (int i = 0; i < 4; ++i) c[i][i] = 1;
   const float in_lo[3] = {-0.5f, -0.5f, 0}, in_hi[3] = {0.5f, 0.5f, 0};
+  FogPlane fog{1, -0.5f};
+  assert(ClassifyBox(slice, c, in_lo, in_hi, 0, &fog) == Coverage::Visible && fog.clear);
+  c[2][3] = 0.5f;
+  assert(ClassifyBox(slice, c, in_lo, in_hi, 0, &fog) == Coverage::Visible && !fog.clear);
+  c[2][3] = 0;
+  SkinDecisions sparse;
+  sparse.bits = SkinDecisions::kSparseProjection;
+  const auto shader = TranslateVertexShader(key, nullptr, VertexPath::Dynamic, sparse, 0);
+  assert(shader.find("dot(") == std::string::npos);
+  assert(shader.find(".z * ") != std::string::npos && shader.find(".w * ") != std::string::npos);
   assert(ClassifyBox(slice, c, in_lo, in_hi, 16) == Coverage::Visible);
   const float right_lo[3] = {1.5f, -0.5f, 0}, right_hi[3] = {3, 0.5f, 0};
   assert(ClassifyBox(slice, c, right_lo, right_hi, 0) == Coverage::Outside);
@@ -1233,6 +1538,7 @@ static void TestPositionSlice() {
 }
 
 int main() {
+  TestDrawSpecialization();
   TestPositionSlice();
   {
     AttribBinding binding;
@@ -1250,6 +1556,8 @@ int main() {
     assert(!binding.ReuseFixed(row));
     assert(!binding.ReuseArray(1, nullptr, 2, 3, 20));
   }
+  TestVertexOutputs();
+  TestScanBounds();
   TestProgramHash();
   TestPresentBoundary();
   TestFlushTracking();

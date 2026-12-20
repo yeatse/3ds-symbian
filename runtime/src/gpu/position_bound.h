@@ -12,6 +12,42 @@
 
 namespace oot3d::gpu {
 
+// Scan in the storage type, converting integer extrema only once. The
+// common xyz layout has a fixed trip count so the six extrema stay local.
+template <typename Load>
+void ScanBounds(const std::uint8_t* data, std::uint32_t stride,
+                std::uint32_t vertices, std::uint32_t size, Load load,
+                float mn[3], float mx[3]) {
+  auto scan = [&]<unsigned N>() {
+    const unsigned components = N ? N : size;
+    using Scalar = decltype(load(data, 0));
+    Scalar lo[3], hi[3];
+    for (unsigned i = 0; i < components; ++i) {
+      lo[i] = hi[i] = load(data, i);
+    }
+    for (std::uint32_t v = 1; v < vertices; ++v) {
+      data += stride;
+      if (vertices - v > 8) {
+        __builtin_prefetch(data + stride * 8, 0, 0);
+      }
+      for (unsigned i = 0; i < components; ++i) {
+        const Scalar x = load(data, i);
+        lo[i] = x < lo[i] ? x : lo[i];
+        hi[i] = x > hi[i] ? x : hi[i];
+      }
+    }
+    for (unsigned i = 0; i < components; ++i) {
+      mn[i] = static_cast<float>(lo[i]);
+      mx[i] = static_cast<float>(hi[i]);
+    }
+  };
+  if (size == 3) {
+    scan.template operator()<3>();
+  } else {
+    scan.template operator()<0>();
+  }
+}
+
 struct PositionSlice {
   struct Op {
     std::uint8_t op = 0, dest = 0, mask = 0, sources = 0;
@@ -45,10 +81,18 @@ PositionSlice ExtractPositionSlice(const VertexShaderKey& key,
 
 enum class Coverage { Visible, Outside, Small };
 
+// Negative throughout the box proves that every visible fragment is on
+// the white part of the linearly filtered fog texture, even across W=0.
+struct FogPlane {
+  float z = 0, w = 0;
+  bool clear = false;
+};
+
 // lo/hi bound the input register's xyz; w is 1. small_px is the largest
 // projected box, in 400x240 top-screen pixels, that counts as Small; 0
 // disables that test.
 Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
-                     const float lo[3], const float hi[3], std::uint32_t small_px);
+                     const float lo[3], const float hi[3], std::uint32_t small_px,
+                     FogPlane* fog = nullptr);
 
 }  // namespace oot3d::gpu

@@ -8,6 +8,8 @@ namespace oot3d {
 
 void InitMemory();
 
+bool InCommittedHeap(std::uint32_t addr, std::uint32_t size, bool linear_only);
+
 std::uint32_t LinearBase();
 
 // Host address standing in for a fixed 3DS region (patch_format.h Region).

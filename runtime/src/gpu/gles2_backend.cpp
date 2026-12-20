@@ -20,13 +20,14 @@
 #include "end_key.h"
 #include "menu.h"
 #include "gpu/dirty_pages.h"
-#include "gpu/frame_skip.h"
 #include "gpu/gpu.h"
 #include "gpu/menu_overlay.h"
 #include "gpu/pad_overlay.h"
 #include "gpu/perf_hud.h"
 #include "gpu/perf_stats.h"
 #include "gpu/renderer.h"
+#include "gpu/stall_trace.h"
+#include "hle/kernel.h"
 #include "host_thread.h"
 #include "runtime.h"
 #include "symbian/api/display/gles_window_context.h"
@@ -222,7 +223,6 @@ int AppendMemoryHistory(char* out, size_t size) {
       "heap size=%d max=%d avail=%d largest=%d\n"
       "gpu_mem total=%lld used=%lld mine_private=%lld mine_shared=%lld\n"
       "caches vbo=%u (%u buffers) ebo=%u tex=%u (%u textures)\n"
-      "last clean check at draw %u\n"
       "allocations=%u last=%s %ux%u format=%u bytes=%u\n",
       stage ? stage : "", static_cast<unsigned>(error),
       static_cast<unsigned>(error), static_cast<long long>(uptime_us),
@@ -254,7 +254,6 @@ int AppendMemoryHistory(char* out, size_t size) {
       static_cast<unsigned>(info.index_bytes),
       static_cast<unsigned>(info.texture_bytes),
       static_cast<unsigned>(info.texture_count),
-      static_cast<unsigned>(info.clean_check_draw),
       static_cast<unsigned>(info.allocations), info.alloc_kind ? info.alloc_kind : "none",
       static_cast<unsigned>(info.alloc_width), static_cast<unsigned>(info.alloc_height),
       static_cast<unsigned>(info.alloc_format), static_cast<unsigned>(info.alloc_bytes));
@@ -344,15 +343,48 @@ void LogEvent(const char* what, int detail = 0) {
   file.Flush();
 }
 
-// GL_OUT_OF_MEMORY leaves the context state undefined. Never submit another frame.
-void CheckFrame(const char* stage) {
-  if (const GLenum error = glGetError()) {
-    AbortOnGlError(stage, error);
+// Focus events and Y2R IPC run on different threads. Serialize the decision
+// and the process change under the kernel lock, never the event file I/O.
+bool gFocused = false;
+bool gVideoActive = false;
+
+struct PriorityUpdate {
+  TProcessPriority before, target, actual;
+  TInt error;
+};
+
+PriorityUpdate ApplyGamePriority(bool focus_event) {
+  RProcess self;
+  const auto before = self.Priority();
+  const auto target = !gFocused      ? EPriorityBackground
+                      : gVideoActive ? EPriorityForeground
+                                     : EPriorityHigh;
+  // Only a focus gain can promote a process already lowered by the window
+  // server, even if its focus loss event is still queued.
+  const bool change = before != target &&
+                      (before == EPriorityHigh || before == EPriorityForeground ||
+                       (focus_event && gFocused && before < target));
+  const TInt error = change ? self.SetPriority(target) : KErrNone;
+  const auto actual = self.Priority();
+  if (gVideoActive && actual > EPriorityForeground) {
+    Fatal("video process priority", error != KErrNone ? error : int(actual));
   }
-  NoteGlClean();
+  return {before, target, actual, error};
 }
 
-void RunCommand(const uint32_t* command) {
+void SetGamePriority(bool focused) {
+  Lock();
+  gFocused = focused;
+  const auto [before, target, actual, error] = ApplyGamePriority(true);
+  Unlock();
+  char line[96];
+  std::snprintf(line, sizeof(line), "priority from %d target %d rc %d actual",
+                int(before), int(target), int(error));
+  LogEvent(line, actual);
+  RDebug::Printf("OOT3D %s %d", line, int(actual));
+}
+
+void RunCommand(const uint32_t* command, int64_t cpu0) {
   switch (command[0] & 0xFF) {
     case 0:  // RequestDma(src, dst, size)
       if (command[3]) {
@@ -363,7 +395,8 @@ void RunCommand(const uint32_t* command) {
       gComplete(kDma);
       return;
     case 1:  // SubmitGpuCommandList(addr, size, ...)
-      RunCommandList(command[1], command[2]);
+      stall::Measure(stall::Kind::List, 0, cpu0,
+                     [&] { RunCommandList(command[1], command[2]); });
       gComplete(kP3d);
       return;
     case 2: {  // MemoryFill: buf0 start/value/end, buf1 start/value/end,
@@ -405,19 +438,22 @@ void RunCommand(const uint32_t* command) {
 void Execute(const uint32_t* command) {
   const bool detailed = PerfDetailed();
   const uint64_t start = detailed ? PerfNowUs() : 0;
-  const int64_t cpu0 = detailed ? ThreadCpuUs() : -1;
-  RunCommand(command);
-  if (!PerfEnabled()) return;
-  auto& acc = PerfAccum();
   const bool list = (command[0] & 0xFF) == 1;
+  const int64_t cpu0 = detailed && list ? ThreadCpuUs() : -1;
+  RunCommand(command, cpu0);
+  if (!detailed) {
+    return;
+  }
+  auto& acc = PerfAccum();
   if (list) {
     ++acc.cmd_lists;
-    acc.cmd_bytes += command[2];
-  }
-  if (PerfDetailed()) {
-    (list ? acc.cmd_us : acc.other_gsp_us) += PerfNowUs() - start;
-    const int64_t cpu1 = list && cpu0 >= 0 ? ThreadCpuUs() : -1;
-    if (cpu1 >= cpu0 && cpu0 >= 0) acc.cmd_cpu_us += cpu1 - cpu0;
+    acc.cmd_us += PerfNowUs() - start;
+    const int64_t cpu1 = cpu0 >= 0 ? ThreadCpuUs() : -1;
+    if (cpu0 >= 0 && cpu1 >= cpu0) {
+      acc.cmd_cpu_us += cpu1 - cpu0;
+    }
+  } else {
+    acc.other_gsp_us += PerfNowUs() - start;
   }
 }
 
@@ -735,13 +771,12 @@ bool PopCommand(uint32_t* command) {
   return any;
 }
 
-bool TakePresent(ScreenSource* top, ScreenSource* bottom, uint32_t* vblank) {
+bool TakePresent(ScreenSource* top, ScreenSource* bottom) {
   gQueueLock.Wait();
   if (!gPresent.Take()) {
     gQueueLock.Signal();
     return false;
   }
-  *vblank = gPresentVBlank;
   if (PerfDetailed()) {
     auto& acc = PerfAccum();
     if (gCount) ++acc.presents_with_backlog;
@@ -762,7 +797,9 @@ bool TakePresent(ScreenSource* top, ScreenSource* bottom, uint32_t* vblank) {
   const bool wake = gCount && !gWorkPending;
   if (wake) gWorkPending = true;
   gQueueLock.Signal();
-  if (wake) gWork.Signal();
+  if (wake) {
+    gWork.Signal();
+  }
   return true;
 }
 
@@ -774,6 +811,7 @@ TInt GpuThread(TAny*) {
       "OoT3D", display::WindowSurfaceOptions{.multi_touch = true,
                                              .prefer_landscape = true});
   Check(window.status(), "create window");
+  SetGamePriority(true);
   auto context = display::GlesWindowContext::CreateUnique(window->get(), 2);
   Check(context.status(), "create GLES2 context");
   gWindow = window->get();
@@ -781,7 +819,6 @@ TInt GpuThread(TAny*) {
   Check((*context)->MakeCurrent(), "make context current");
   Check((*context)->SetSwapInterval(0), "set swap interval");
   InitRenderer();
-  PerfInitOnGpuThread();
   SetGlAbortHandler(AbortOnGlError);
   auto presenter = new Presenter;
   presenter->Init();
@@ -837,6 +874,7 @@ TInt GpuThread(TAny*) {
   auto quit = [&] {
     gAborting.store(true, std::memory_order_relaxed);
     PerfClose();
+    SaveProgramWarmup();
     if (gContext) {
       gContext->Close();
     }
@@ -860,7 +898,9 @@ TInt GpuThread(TAny*) {
   SetBottomVisible(controls.ShowsBottom());
   presenter->Draw(layout, menu, {}, {}, controls);
   Check((*context)->Swap(), "startup swap");
-  CheckFrame("startup draw");
+  PrewarmPrograms();
+  LogEvent("programs prewarmed", gPerfGauges.prewarmed);
+  PerfInitOnGpuThread();
   gReady.Signal();
   uint32_t command[8];
   char hud_line1[64]{};
@@ -868,7 +908,6 @@ TInt GpuThread(TAny*) {
   // Compose at the present request and swap once idle, so the next frame's
   // lists need not queue behind a blocking eglSwapBuffers.
   bool swap_pending = false;
-  FrameSkip frame_skip;
   auto swap = [&] {
     const bool timed = PerfDetailed();
     const uint64_t start = timed ? PerfNowUs() : 0;
@@ -892,7 +931,6 @@ TInt GpuThread(TAny*) {
     if (!swap_pending) {
       wait(kPollUs);
     } else if (wait(kIdleSwapUs) == KErrTimedOut) {
-      if (PerfEnabled()) ++PerfAccum().idle_swaps;
       swap();
       wait(kPollUs);
     }
@@ -906,24 +944,16 @@ TInt GpuThread(TAny*) {
       Execute(command);
     }
     ScreenSource top, bottom;
-    uint32_t vblank = 0;
-    if (batch < 32 && TakePresent(&top, &bottom, &vblank)) {
-      if (frame_skip.Present(vblank)) {
-        if (swap_pending) {
-          if (PerfEnabled()) ++PerfAccum().forced_swaps;
-          swap();
-        }
-        const uint64_t pres_t0 = detailed ? PerfNowUs() : 0;
-        presenter->Draw(layout, menu, top, bottom, controls);
-        if (detailed) PerfAccum().present_us += PerfNowUs() - pres_t0;
-        swap_pending = true;
-      } else if (PerfEnabled()) {
-        ++PerfAccum().skipped_frames;
+    if (batch < 32 && TakePresent(&top, &bottom)) {
+      if (swap_pending) {
+        swap();
       }
-      SetSkipFrame(frame_skip.Skipping());
+      const uint64_t pres_t0 = detailed ? PerfNowUs() : 0;
+      presenter->Draw(layout, menu, top, bottom, controls);
+      if (detailed) PerfAccum().present_us += PerfNowUs() - pres_t0;
+      swap_pending = true;
       ++gFrames;
       if ((gFrames & 31u) == 0) {
-        CheckFrame("present draw");
         SampleMemory();
         const MemorySample& m = gMemoryHistory[(gMemorySamples - 1) % kMemoryHistory];
         gPerfGauges.gpu_used_kb = m.used_kb;
@@ -1022,12 +1052,14 @@ TInt GpuThread(TAny*) {
           break;
         case display::WindowInputKind::kFocusGained:
           LogEvent("focus gained");
+          SetGamePriority(true);
           capture_keys(true);
           audio::VolumeFocus(true);
           gPerfGauges.unfocused = 0;
           break;
         case display::WindowInputKind::kFocusLost:
           LogEvent("focus lost");
+          SetGamePriority(false);
           capture_keys(false);
           audio::VolumeFocus(false);
           call_held = false;
@@ -1061,6 +1093,16 @@ TInt GpuThread(TAny*) {
 }  // namespace
 
 void SetCompletion(CompleteFn complete) { gComplete = complete; }
+
+void SetVideoActive(bool active) {
+  if (gVideoActive == active) {
+    return;
+  }
+  gVideoActive = active;
+  const auto [before, target, actual, error] = ApplyGamePriority(false);
+  RDebug::Printf("OOT3D Y2R priority from %d target %d rc %d actual %d",
+                 int(before), int(target), int(error), int(actual));
+}
 
 void Start() {
   if (gQueueLock.CreateLocal() != KErrNone || gWork.CreateLocal(0) != KErrNone ||

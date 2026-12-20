@@ -11,13 +11,12 @@
 namespace oot3d::gpu {
 
 void InitRenderer();
+void PrewarmPrograms();
+void SaveProgramWarmup();
 
 int MaxVertexAttribs();
 
 void SetBottomVisible(bool visible);
-// While set, draws and clears into targets that already hold an image are
-// skipped (frame_skip.h).
-void SetSkipFrame(bool skip);
 void PrepareClientArrays();
 void InvalidateGlState();
 void BindCachedTexture(std::uint32_t unit, bool cube, GLuint texture);
@@ -50,12 +49,8 @@ void EndTextureFrame();
 using GlAbortFn = void (*)(const char* stage, std::uint32_t error);
 void SetGlAbortHandler(GlAbortFn handler);
 
-// Records a glGetError that came back clean outside the renderer.
-void NoteGlClean();
-
-// Checks glGetError right after allocating GL storage; a failure report
-// names this allocation. `kind` must be a string literal.
-void CheckGlAlloc(const char* kind, std::uint32_t width, std::uint32_t height,
+// Preserve allocation context for failure reports. The label must be static.
+void RecordGlAlloc(const char* kind, std::uint32_t width, std::uint32_t height,
                   std::uint32_t format, std::uint32_t bytes);
 
 struct GlFailureInfo {
@@ -88,9 +83,8 @@ struct GlFailureInfo {
   std::uint32_t vertex_buffers = 0;
   std::uint32_t index_bytes = 0;
   std::uint32_t texture_bytes = 0;
-  std::uint32_t clean_check_draw = 0;  // draw count at the last clean glGetError
   std::uint32_t texture_count = 0;
-  std::uint32_t allocations = 0;  // checked GL allocations so far
+  std::uint32_t allocations = 0;  // GL allocations so far
   const char* alloc_kind = nullptr;  // the latest of them
   std::uint32_t alloc_width = 0, alloc_height = 0, alloc_format = 0, alloc_bytes = 0;
   const char* vs_source = nullptr;

@@ -1,8 +1,6 @@
 // PICA200 command list walker: register writes into the shadow state,
 // shader program and uniform uploads, and draw triggers.
 
-#include <e32debug.h>
-
 #include <cstring>
 
 #include "gpu/gpu.h"
@@ -19,8 +17,6 @@ namespace {
 constexpr uint32_t kParsePrefetchWords = 64;
 
 PicaState gState;
-uint32_t gLists = 0;
-uint32_t gDraws = 0;
 // Set by a CMDBUF_JUMP write: the list continues at that buffer.
 int gJump = -1;
 uint32_t gUniformWords[2][4];
@@ -282,7 +278,7 @@ void FixedAttribWord(uint32_t value) {
 // Write() classifies a register with one table lookup.
 enum WriteClass : uint8_t {
   kWritePlain,
-  kWriteOther,  // switch below; most registers end here with no effect
+  kWriteOther,  // additional side effects handled by Write
   kWriteVsData,
   kWriteGsData,
   kWriteGsCode,
@@ -325,6 +321,13 @@ struct WriteTable {
       if (c != kWritePlain) {
         if (id >= kRegVsBoolUniform && id <= kRegVsSwizzleData7) c |= kWriteMirror;
         if (id >= kRegLight0 && id <= kRegLightAmbient) c |= kWriteLightReg;
+      }
+      // Only unflagged registers without a side effect in Write can bypass it.
+      if (c == kWriteOther && id != kRegDrawArrays && id != kRegDrawElements &&
+          (id < kRegFixedAttribIndex || id > kRegFixedAttribData2) &&
+          id != kRegCmdBufJump0 && id != kRegCmdBufJump1 &&
+          id != kRegGsFloatIndex) {
+        c = kWritePlain;
       }
       cls[id] = c;
     }
@@ -437,7 +440,6 @@ void Write(uint32_t id, uint32_t value, uint32_t mask) {
       if ((gState.regs[kRegGeostageConfig] & 3) == 2) {
         FlushGsUniformMirror();
       }
-      ++gDraws;
       Draw(gState, id == kRegDrawElements);
       break;
     case kRegCmdBufJump0:
@@ -467,19 +469,62 @@ void RunCommandList(uint32_t addr, uint32_t size) {
   gJump = -1;
   while (p < end) {
     // The game wrote these lists long before: most lines miss the cache.
-    __builtin_prefetch(p + kParsePrefetchWords);
+    const auto remaining = static_cast<uint32_t>(end - p);
+    __builtin_prefetch(
+        p + (remaining > kParsePrefetchWords ? kParsePrefetchWords : 0));
     const uint32_t value = p[0];
     const uint32_t header = p[1];
     const uint32_t id = header & 0xFFFF;
     const uint32_t mask = (header >> 16) & 0xF;
     const uint32_t extra = (header >> 20) & 0x7FF;
     const bool consecutive = header >> 31;
-    if (p + 2 + extra > end) {
+    if (remaining < 2 + extra) {
       Fatal("PICA command runs past the list", header);
     }
-    if (consecutive && mask == 15 &&
-        (id + extra < kRegFogLutData0 ||
-         (id >= kRegAttribBufferBase && id + extra < kRegDrawArrays))) {
+    if (header == ((127u << 20) | (15u << 16) | kRegFogLutData0) &&
+        !(gState.regs[kRegFogLutIndex] & 127)) {
+      // The header separates the first entry from the rest of this full table.
+      auto* dst = gState.fog_lut;
+      uint32_t changes = dst[0] != value;
+      if (changes) {
+        dst[0] = value;
+      }
+      for (uint32_t i = 1; i < 128; ++i) {
+        const uint32_t next = p[i + 1];
+        if (dst[i] != next) {
+          dst[i] = next;
+          ++changes;
+        }
+      }
+      gState.fog_generation += changes;
+      gState.regs[kRegFogLutIndex] += 128;
+      gState.regs[kRegFogLutData0] = p[128];
+    } else if (!extra && id < kRegCount && kWriteTable.cls[id] == kWritePlain) {
+      const uint32_t m = kMaskTable[mask];
+      gState.regs[id] = (gState.regs[id] & ~m) | (value & m);
+    } else if (header == ((1u << 31) | (3u << 20) | (15u << 16) |
+                          kRegFixedAttribIndex) &&
+               (value & 15) != 15) {
+      gState.regs[kRegFixedAttribIndex] = value + 1;
+      gFixedCount = 0;
+      for (unsigned j = 0; j < 3; ++j) {
+        gState.regs[kRegFixedAttribData0 + j] = p[j + 2];
+        gFixedWords[j] = p[j + 2];
+      }
+      uint32_t bits[4];
+      UnpackFloat24Bits(p + 2, bits);
+      __builtin_memcpy(gState.fixed[value & 15], bits, sizeof(bits));
+    } else if (header == ((15u << 16) | kRegVsFloatUniformIndex)) {
+      gState.regs[kRegVsFloatUniformIndex] = value;
+      gUniformCount[0] = 0;
+      if (!(gState.regs[kRegVsComMode] & 1) &&
+          !(gState.regs[kRegGeostageConfig] & 3)) {
+        gState.regs[kRegGsFloatIndex] = value;
+        gUniformCount[1] = 0;
+      }
+    } else if (consecutive && mask == 15 &&
+               (id + extra < kRegFogLutData0 ||
+                (id >= kRegAttribBufferBase && id + extra < kRegDrawArrays))) {
       gState.regs[id] = value;
       for (uint32_t i = 0; i < extra; ++i) gState.regs[id + 1 + i] = p[2 + i];
     } else if (!consecutive && mask == 15 && extra &&
@@ -556,9 +601,6 @@ void RunCommandList(uint32_t addr, uint32_t size) {
       for (uint32_t w = 8; w < kParsePrefetchWords && w < bytes / 4; w += 8)
         __builtin_prefetch(p + w);
     }
-  }
-  if (++gLists % 600 == 0) {
-    RDebug::Printf("OOT3D pica lists=%u draws=%u", gLists, gDraws);
   }
 }
 

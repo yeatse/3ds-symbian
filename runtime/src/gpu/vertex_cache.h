@@ -104,6 +104,23 @@ struct VertexSnapshot {
         __builtin_prefetch(copy + kComparePrefetch, 0, 0);
         __builtin_prefetch(data + kComparePrefetch, 0, 0);
       }
+#if defined(__arm__) && !defined(__thumb__)
+      int diff;
+      asm volatile(
+          "ldmia %[x]!,{r0-r3}\n\t"
+          "ldmia %[y]!,{r4-r7}\n\t"
+          "cmp r0,r4\n\tcmpeq r1,r5\n\tcmpeq r2,r6\n\tcmpeq r3,r7\n\t"
+          "ldmia %[x]!,{r0-r3}\n\t"
+          "ldmia %[y]!,{r4-r7}\n\t"
+          "cmpeq r0,r4\n\tcmpeq r1,r5\n\tcmpeq r2,r6\n\tcmpeq r3,r7\n\t"
+          "moveq %[diff],#0\n\tmovne %[diff],#1"
+          : [x] "+&r"(copy), [y] "+&r"(data), [diff] "=&r"(diff)
+          :
+          : "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "cc", "memory");
+      if (diff) {
+        return false;
+      }
+#else
       std::uint32_t diff = 0;
       for (std::uint32_t off = 0; off < 32; off += 8) {
         std::uint32_t a[2], b[2];
@@ -115,6 +132,7 @@ struct VertexSnapshot {
       if (diff) return false;
       data += 32;
       copy += 32;
+#endif
       size -= 32;
     }
     while (size >= 4) {

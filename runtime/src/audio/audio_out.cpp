@@ -1,7 +1,6 @@
 #include "audio/audio_out.h"
 
 #include <atomic>
-#include <cstdlib>
 #include <span>
 
 #include <e32base.h>
@@ -152,7 +151,6 @@ class Player final : public MDevSoundObserver {
     ApplyVolume();
     std::span<std::int16_t> out = symbian::RequestPcm16Samples(buffer, format_.channels);
     const std::size_t frames = out.size() / format_.channels;
-    const std::uint32_t fill = ring_.Fill();
     if (!buffers_) {
       RDebug::Printf("OOT3D audio output buffer %u frames", static_cast<unsigned>(frames));
     }
@@ -161,35 +159,12 @@ class Player final : public MDevSoundObserver {
       gRefill(gRefillContext, Ring::RefillTarget(frames, step_));
     }
     ring_.Render(out, format_.channels, step_);
-    // Compare adjacent samples at buffer joins with the same channel inside.
-    if (frames >= 2) {
-      for (int c = 0; c < format_.channels; ++c) {
-        const int first = out[c];
-        const int second = out[format_.channels + c];
-        const int last = out[(frames - 1) * format_.channels + c];
-        if (have_tail_) {
-          joins_ += std::abs(first - tail_[c]);
-          inside_ += std::abs(second - first);
-          ++pairs_;
-        }
-        tail_[c] = last;
-        if (first != 0 || last != 0) {
-          ++active_channels_;
-        }
-      }
-      have_tail_ = true;
-    }
     if (++buffers_ % 1024 == 0 || (buffers_ <= 1024 && buffers_ % 64 == 0)) {
       RDebug::Printf(
-          "OOT3D audio output buffers=%u underruns=%u overruns=%u fill=%u "
+          "OOT3D audio output buffers=%u underruns=%u overruns=%u remaining=%u "
           "priming=%u",
-          buffers_, ring_.Underruns(), ring_.Overruns(), fill, ring_.Priming());
-      if (pairs_) {
-        RDebug::Printf(
-            "OOT3D pcm pairs=%u active_edges=%u mean_delta_join=%u inside=%u",
-            pairs_, active_channels_, joins_ / pairs_, inside_ / pairs_);
-      }
-      pairs_ = joins_ = inside_ = active_channels_ = 0;
+          buffers_, ring_.Underruns(), ring_.Overruns(), ring_.Fill(),
+          ring_.Priming());
     }
     symbian::SubmitPcm16(device_, buffer, out.size());
   }
@@ -216,12 +191,6 @@ class Player final : public MDevSoundObserver {
   Ring ring_;
   double step_ = 1.0;
   std::uint32_t buffers_ = 0;
-  bool have_tail_ = false;
-  int tail_[2] = {};
-  std::uint32_t pairs_ = 0;
-  std::uint32_t joins_ = 0;
-  std::uint32_t inside_ = 0;
-  std::uint32_t active_channels_ = 0;
 };
 
 Player* gPlayer = nullptr;

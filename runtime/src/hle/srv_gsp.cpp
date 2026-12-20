@@ -287,10 +287,10 @@ class Gsp : public Service {
     if (++vblanks_ % 300 == 0) {
       RDebug::Printf("OOT3D gsp vblanks=%u frames=%u command_lists=%u",
                      vblanks_, swaps_, command_lists_);
-      DumpDspProgress();
       // Show where every thread is once frames stop.
       if (swaps_ == last_swaps_ && !dumped_) {
         dumped_ = true;
+        DumpDspProgress();
         DumpThreads();
         DumpState();
       } else if (swaps_ != last_swaps_) {

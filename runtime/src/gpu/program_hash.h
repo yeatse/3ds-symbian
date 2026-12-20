@@ -11,7 +11,8 @@ namespace oot3d::gpu {
 // Draw order predicts a slot only. Compare every byte of the original FNV input.
 struct ProgramHashSlot {
   static constexpr auto kVsSize =
-      sizeof(VertexShaderKey) - offsetof(VertexShaderKey, entry);
+      offsetof(VertexShaderKey, input_mask) + sizeof(std::uint32_t) -
+      offsetof(VertexShaderKey, entry);
   std::uint64_t seed = 0, hash = 0;
   alignas(4) unsigned char vertex[kVsSize], fragment[sizeof(FragmentKey)];
   bool valid = false;

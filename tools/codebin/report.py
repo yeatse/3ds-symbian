@@ -4,6 +4,7 @@ from collections import Counter
 
 from patch_format import ORIG_IMAGE_BASE, PatchType, RelocType
 
+from . import aqew
 from .decode import K_RETURN
 from .descent import M_ARM, M_DATA, M_THUMB, M_UNKNOWN, Disassembly
 from .findings import Findings
@@ -127,9 +128,11 @@ def render(layout: dict, image_end: int, dis: Disassembly, f: Findings) -> str:
     for kind in RelocType:
         w(f"  {kind.name:<14} {reloc_counts[kind]}")
     w(f"  total {len(f.relocations)}")
-    w(
-        "  in-image values by source:confidence (only high, plus literal/data words into undecoded .text, are relocated):"
-    )
+    callbacks = sum(p.reason == aqew.CALLBACK_REASON for p in f.pointers)
+    data = sum(p.reason.startswith(aqew.DATA_REASON) for p in f.pointers)
+    w(f"  reviewed AQEW callbacks: {callbacks}, data words left intact: {data}")
+    w("  in-image values by source:confidence after review:")
+    w("    relocated: high, plus literal/rodata/data still flagged as pointing into undecoded .text")
     for key, count in sorted(f.raw_counts.items()):
         w(f"    {key:<20} {count}")
     low = [p for p in f.pointers if p.confidence == "low"]
@@ -139,7 +142,9 @@ def render(layout: dict, image_end: int, dis: Disassembly, f: Findings) -> str:
     notable = [
         p
         for p in low
-        if p.region in ("literal", "data") and "16-bit" not in p.reason
+        if p.region in ("literal", "data")
+        and "16-bit" not in p.reason
+        and not p.reason.startswith(aqew.DATA_REASON)
     ]
     w(
         f"  low-confidence literal/data values ({len(notable)}; full list in pointers.tsv):"

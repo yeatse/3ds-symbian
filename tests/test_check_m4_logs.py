@@ -10,7 +10,7 @@ def run_log(pad: int, base: int) -> str:
 OOT3D runtime start
 OOT3D_TRAP base={base:#x}
 OOT3D_TRAP armed base=0x{base:X}
-OOT3D loaded patches=406 relocs=34442 pad_mb={pad}
+OOT3D loaded patches=406 relocs=34202 pad_mb={pad}
 OOT3D gsp vblanks=300 frames=70
 """
 
@@ -22,6 +22,13 @@ def test_three_pads():
         check_runs([runs[0], runs[1], run_log(12, 0x24666000)])
     with pytest.raises(ValueError, match="pads"):
         check_runs([runs[0], runs[1], runs[1]])
+
+
+def test_desktop_requires_dyncom():
+    log = run_log(0, 0x24666000).replace("iOS", "Desktop")
+    assert inspect_run(log) == (0, 0x24666000)
+    with pytest.raises(ValueError, match="dyncom"):
+        inspect_run(log.replace("dyncom", "dynarmic"))
 
 
 @pytest.mark.parametrize(

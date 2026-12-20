@@ -89,7 +89,7 @@ class RomFsFile : public Service {
         bool cache_hit = false;
         uint32_t io_us = 0;
         if (size > 0) {
-          const bool perf = gpu::PerfEnabled();
+          const bool perf = gpu::PerfDetailed();
           // The file server is slow next to everything else; other threads
           // keep running meanwhile. gRomFs is never closed.
           Unlock();

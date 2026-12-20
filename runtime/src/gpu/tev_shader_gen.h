@@ -25,9 +25,12 @@ struct FragmentKey {
 
 FragmentKey MakeFragmentKey(const std::uint32_t* regs);
 
-// Bit j (0..2) is set when the fragment shader actually samples v_tc0 /
+// For a canonical key from MakeFragmentKey, bit j (0..2) is set when the fragment shader actually samples v_tc0 /
 // v_tc12.xy / v_tc12.zw for texcoord unit j.
 std::uint32_t FragmentTexCoordMask(const FragmentKey& key);
+
+// Complete set of vertex outputs consumed by this fragment shader.
+std::uint32_t FragmentVaryings(const FragmentKey& key);
 
 std::uint32_t HashFragmentKey(const FragmentKey& key);
 

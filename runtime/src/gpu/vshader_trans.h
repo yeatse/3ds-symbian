@@ -42,27 +42,49 @@ std::uint32_t SkinDecisionMask(const VertexShaderKey& key, VertexPath path);
 
 // Only cache decisions, never animation matrices or other continuous values.
 struct SkinDecisions {
+  static constexpr std::uint32_t kViewIdentity = 1u << 18;
+  static constexpr std::uint32_t kUvIdentity = 1u << 19;
+  static constexpr std::uint32_t kSparseProjection = 1u << 20;
+  static constexpr std::uint32_t kNoDiffuse = 1u << 21;
+  static constexpr std::uint32_t kPreblend = 1u << 22;
+  static constexpr std::uint32_t kPrefixShift = 23;
+  static constexpr std::uint32_t kRigidPalette = 1u << 25;
   std::uint32_t bits = 0;
-  static SkinDecisions From(const float (*c)[4]);
+
+  std::uint32_t LiveSlots() const { return (bits >> kPrefixShift) & 3; }
+
+  void Specialize(const float (*c)[4], std::uint32_t varyings);
+  static std::uint32_t MaskForTexCoords(std::uint32_t decisions,
+                                        std::uint32_t coords);
+  static SkinDecisions From(const float (*c)[4], std::uint32_t mask = 0x1ffff);
 };
 
 struct VertexConstants {
   std::uint8_t source[kFloatUniforms]{};
   std::uint32_t count = 0;
   bool split_skin = false;
+  bool preblend = false;
+  bool rigid_palette = false;
   std::uint32_t bone_base = 0;
   std::uint32_t bone_rows = 0;
+  bool operator==(const VertexConstants&) const = default;
 };
 
 std::size_t CountDynamicReads(const std::string& source);
 
+// Bits 0..2 match FragmentTexCoordMask.
+inline constexpr std::uint32_t kVaryColor = 1u << 3;
+inline constexpr std::uint32_t kVaryLighting = 1u << 4;
+inline constexpr std::uint32_t kAllVaryings = 7 | kVaryColor | kVaryLighting;
+
 // Inputs: attribute vec4 v<n> for every set bit of input_mask. Uniforms:
 // vec4 c[] (or cb[]/cn[]/cs[] when split_skin is set), vec2 u_depth (scale,
-// offset). Varyings: see kVaryings in the fragment generator. Fatal on
+// offset). Varyings: see FragmentVaryings. Fatal on
 // unsupported instructions.
 std::string TranslateVertexShader(const VertexShaderKey& key,
                                   VertexConstants* constants = nullptr,
                                   VertexPath path = VertexPath::Dynamic,
-                                  SkinDecisions skin = {});
+                                  SkinDecisions skin = {},
+                                  std::uint32_t varyings = kAllVaryings);
 
 }  // namespace oot3d::gpu

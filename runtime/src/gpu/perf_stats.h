@@ -31,8 +31,6 @@ inline PerfCounters& PerfAccum() { return gPerfAccum; }
 
 std::uint64_t PerfNowUs();
 
-// Index of the current perf.csv window.
-
 // CPU time of the calling thread, -1 when unavailable.
 std::int64_t ThreadCpuUs();
 
@@ -40,9 +38,7 @@ std::int64_t ThreadCpuUs();
 std::int64_t PerfStartUs();
 
 // Any thread.
-void PerfRecordSvc(std::uint32_t number);
 void PerfRecordFsRead(std::uint32_t bytes, bool hit, std::uint32_t io_us);
-void PerfRecordDspMix(std::uint32_t us);
 void PerfSetDspCpuUs(std::int64_t cpu_us);
 
 // GPU thread. PerfOnFrameEnd fills the lines when the HUD has new text.

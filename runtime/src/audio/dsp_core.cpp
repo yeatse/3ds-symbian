@@ -214,6 +214,25 @@ void MixWords(int32_t* plane, const Word* words, int32_t g2, uint32_t n) {
 
 // The same for packed consecutive mono samples, two per word.
 void MixMono(int32_t* plane, const Word* words, int32_t g2, uint32_t n) {
+#if defined(OOT3D_ARM_DSP) && !defined(__thumb__)
+  if (!n) {
+    return;
+  }
+  asm volatile(
+      "1:\n\t"
+      "ldmia %[words]!, {r0,r1}\n\t"
+      "ldmia %[plane], {r2,r3,r4,r5}\n\t"
+      "smlawb r2, %[gain], r0, r2\n\t"
+      "smlawt r3, %[gain], r0, r3\n\t"
+      "smlawb r4, %[gain], r1, r4\n\t"
+      "smlawt r5, %[gain], r1, r5\n\t"
+      "subs %[count], %[count], #4\n\t"
+      "stmia %[plane]!, {r2,r3,r4,r5}\n\t"
+      "bne 1b"
+      : [plane] "+&r"(plane), [words] "+&r"(words), [count] "+&r"(n)
+      : [gain] "r"(g2)
+      : "r0", "r1", "r2", "r3", "r4", "r5", "cc", "memory");
+#else
   for (uint32_t i = 0; i < n; i += 4, words += 2, plane += 4) {
     const uint32_t a = words[0], b = words[1];
     plane[0] = MulLow(g2, a, plane[0]);
@@ -221,6 +240,7 @@ void MixMono(int32_t* plane, const Word* words, int32_t g2, uint32_t n) {
     plane[2] = MulLow(g2, b, plane[2]);
     plane[3] = MulHigh(g2, b, plane[3]);
   }
+#endif
 }
 
 // The polyphase banks as packed {w0, w1} and {w2, w3} halves.
@@ -673,6 +693,17 @@ class Source {
       uint32_t i = pos % 14;
       const uint32_t stop = i + (end - pos < 14 - i ? end - pos : 14 - i);
       pos += stop - i;
+      if constexpr (Width == 1) {
+        if (!i && stop == 14) {
+#pragma clang loop unroll(full)
+          for (unsigned j = 1; j <= 7; ++j) {
+            const uint32_t byte = block[j];
+            put(coef, shift, static_cast<int32_t>(byte << 24) >> 28);
+            put(coef, shift, static_cast<int32_t>(byte << 28) >> 28);
+          }
+          continue;
+        }
+      }
       if (i & 1) {
         put(coef, shift, static_cast<int32_t>(static_cast<uint32_t>(block[1 + i / 2]) << 28) >> 28);
         ++i;

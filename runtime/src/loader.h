@@ -13,7 +13,7 @@ struct LoaderConfig {
   TInt dump_shaders = 0;  // write generated GLSL to E:\oot3d\shaders
   TInt dump_audio = 0;    // seconds of final mix to write to E:\oot3d\audio.raw
   TInt show_fps = 0;      // 1 FPS and frame time, 2 adds a breakdown line
-  TInt perf_log = 0;      // E:\oot3d\perf.csv; 1 alternates per-draw timing, 2 always times
+  TInt perf_log = 0;      // E:\oot3d\perf.csv; 2 adds per-draw timing
   TInt cpu_profile = 0;   // sample thread PCs from this many seconds on
   TInt cull_px = 0;       // also skip draws whose box covers fewer top-screen pixels
   TInt motion_scale = 0;  // tilt aiming sensitivity in percent; 0 is 100
