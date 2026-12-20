@@ -15,11 +15,13 @@ int main() {
   assert(c.Layout() == ScreenLayout::Top && !c.ShowsBottom());
   assert(!Snapshot().buttons && !Snapshot().circle_x);
 
-  // Stick: dead zone, proportional travel, full deflection on the rim.
+  // Every pixel from the center to full deflection contributes linearly.
   press(0, kStickHomeX, kStickHomeY);
-  assert(!Snapshot().circle_x);
-  c.Pointer(Action::Move, 0, kStickHomeX + 27, kStickHomeY);
-  assert(Snapshot().circle_x > 65 && Snapshot().circle_x < 90);
+  assert(!Snapshot().circle_x && !Snapshot().circle_y);
+  for (int dx = -48; dx <= 48; ++dx) {
+    c.Pointer(Action::Move, 0, kStickHomeX + dx, kStickHomeY);
+    assert(Snapshot().circle_x == dx * kCircleMax / 48);
+  }
   c.Pointer(Action::Move, 0, kStickHomeX + 400, kStickHomeY - 400);
   assert(Snapshot().circle_x == 108 && Snapshot().circle_y == 108);
 
@@ -44,6 +46,8 @@ int main() {
   // A touch away from the ring floats the stick under the finger.
   press(0, 220, 110);
   assert(c.StickX() == 220 && c.StickY() == 110 && !Snapshot().circle_x);
+  c.Pointer(Action::Move, 0, 220, 109);
+  assert(Snapshot().circle_y == 3 && !Snapshot().circle_x);
   c.Pointer(Action::Move, 0, 220, 60);
   assert(Snapshot().circle_y == kCircleMax && !Snapshot().circle_x);
   release(0);

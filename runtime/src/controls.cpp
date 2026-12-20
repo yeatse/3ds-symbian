@@ -9,8 +9,7 @@ namespace {
 
 // A touch this far outside a control's drawn edge still hits it.
 constexpr int kSlop = 10;
-// Stick travel: no output inside the dead zone, full deflection at kFull.
-constexpr float kDead = 3, kFull = 48;
+constexpr float kFull = 48;  // Pixels from center to full deflection.
 
 // Controls around the game screen: the stick and the A/B/X/Y diamond sit
 // mirrored below mid height.
@@ -175,10 +174,7 @@ void Controls::Pointer(Action action, int id, int x, int y, bool on_lcd, int bx,
     const float dx = static_cast<float>(x - stick_x_);
     const float dy = static_cast<float>(stick_y_ - y);
     const float length = std::sqrt(dx * dx + dy * dy);
-    const float gain = length <= kDead ? 0
-                       : length >= kFull
-                           ? kCircleMax / length
-                           : kCircleMax * (length - kDead) / (kFull - kDead) / length;
+    const float gain = kCircleMax / (length > kFull ? length : kFull);
     pad_.x = static_cast<int>(dx * gain);
     pad_.y = static_cast<int>(dy * gain);
   } else {
