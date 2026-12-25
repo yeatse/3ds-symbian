@@ -1,8 +1,8 @@
-"""Synthetic trap evidence for the M4 log checker."""
+"""Synthetic trap evidence for the relocation log checker."""
 
 import pytest
 
-from check_m4_logs import check_runs, inspect_run
+from check_reloc_logs import check_runs, inspect_run
 
 
 def run_log(pad: int, base: int) -> str:

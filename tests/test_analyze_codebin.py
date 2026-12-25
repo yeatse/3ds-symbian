@@ -1,4 +1,4 @@
-"""M1 analyzer: a hand-assembled image with one case per rule, plus the gate.
+"""Analyzer: a hand-assembled image with one case per rule, plus the gate.
 
 The gate applies every patch and checks with Capstone
 that each patched word is an equal-length ARM B/BL that keeps the original

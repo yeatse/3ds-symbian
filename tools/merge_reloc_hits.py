@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{orig_pc:#010x}  {accesses}")
     print(f"{len(hits)} faulting instructions")
     if args.reloc:
-        raise NotImplementedError("M2: resolve hits to image words and merge")
+        raise NotImplementedError("resolve hits to image words and merge")
     return 1 if hits else 0
 
 

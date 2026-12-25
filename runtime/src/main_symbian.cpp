@@ -1,5 +1,5 @@
 // Route B runtime entry: load the relocated 3DS image and run its _start on
-// a 256KB-aligned slot stack. M2 is headless; output goes to RDebug.
+// a 256KB-aligned slot stack. Output goes to RDebug.
 
 #include <e32debug.h>
 #include <e32std.h>

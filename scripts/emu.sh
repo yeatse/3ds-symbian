@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs the runtime in the desktop EKA2L1 through its control API.
 #   emu.sh host                     start the emulator unless it is running
+#   emu.sh build                    incremental build of the runtime
 #   emu.sh install [EXE]            copy the built (or given) oot3d.exe in
 #   emu.sh start | stop             launch or close the game
 #   emu.sh key NAME [hold_ms]       tap a key (names from GET /v1/keys)
@@ -39,6 +40,7 @@ case $cmd in
       "$EKA2L1_SRC/build/host/bin/EKA2L1.app/Contents/MacOS/EKA2L1" \
       --debug-control-port "${EKA2L1_CONTROL##*:}" >host.log 2>&1 &
     until curl -fsS "$api/devices" >/dev/null 2>&1; do sleep 1; done ;;
+  build) "$(dirname "$SYMBIAN_CLI")/python" "$OOT3D_ROOT/tools/dev_build.py" ;;
   install)
     cp "${1:-$OOT3D_ROOT/runtime/.symbian/build/oot3d.exe}" "$drive/sys/bin/oot3d.exe" ;;
   start) post apps/0xE56EBA06/launch ;;
@@ -68,5 +70,5 @@ case $cmd in
     cp "$drive/oot3d/perf.csv" "$out/$name.csv" 2>/dev/null || true
     emu check
     diff -r "$out/$name.save" "$saves" && echo "saves unchanged" ;;
-  *) sed -n '2,18p' "$0"; exit 2 ;;
+  *) sed -n '2,19p' "$0"; exit 2 ;;
 esac
