@@ -79,8 +79,6 @@ void ExitCurrentThread() {
     if (thread->host.GetCpuTime(cpu) == KErrNone && cpu.Int64() >= 0) {
       AddExitedGuestCpuUs(cpu.Int64());
     }
-    thread->has_host_handle = false;
-    thread->host.Close();
   }
   thread->exited_ = true;
   RDebug::Printf("OOT3D thread %u exits", thread->id);
@@ -106,6 +104,7 @@ TThreadPriority HostPriority(int priority) {
 }
 
 void CreateThread(SvcFrame& f) {
+  ReapThreads();
   KThread* thread = new KThread;
   thread->priority = static_cast<int>(f.r[0]);
   thread->entry = f.r[1];

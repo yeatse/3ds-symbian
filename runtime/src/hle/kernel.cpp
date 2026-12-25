@@ -146,6 +146,23 @@ void RegisterThread(KThread* thread) {
   thread->AddRef();
 }
 
+void ReapThreads() {
+  for (TInt i = gThreadCount - 1; i >= 0; --i) {
+    KThread* t = gThreads[i];
+    if (!t->exited_ || !t->has_host_handle ||
+        t->host.ExitType() == EExitPending) {
+      continue;
+    }
+    t->has_host_handle = false;
+    t->host.Close();
+    t->wake.Close();
+    FreeSlot(t->slot);
+    gThreads[i] = gThreads[--gThreadCount];
+    gThreads[gThreadCount] = nullptr;
+    t->Release();
+  }
+}
+
 std::span<KThread* const> AllThreads() {
   return {gThreads, static_cast<unsigned>(gThreadCount)};
 }

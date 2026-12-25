@@ -8,9 +8,16 @@
 #include <unordered_map>
 #include <vector>
 
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <e32debug.h>
 
+#ifndef GL_ETC1_RGB8_OES
+#define GL_ETC1_RGB8_OES 0x8D64
+#endif
+
 #include "gpu/dirty_pages.h"
+#include "gpu/etc1.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
 #include "gpu/perf_stats.h"
@@ -363,25 +370,48 @@ std::unordered_map<TexKey, Entry, TexKeyHash> gTextures;
 std::vector<uint8_t> gScratch;
 uint32_t gFrame = 1;
 uint32_t gTotalTexBytes = 0;
+bool gHasEtc1 = false;
+
+bool IsPowerOfTwo(uint32_t v) { return v && !(v & (v - 1)); }
 
 void Upload(Entry& e, uint32_t face, GLenum target) {
-  const GlFormatInfo info = GlFormatFor(e.key.format);
-  const uint32_t face_bytes = e.key.width * e.key.height * info.gl_bpp;
-  gScratch.resize(face_bytes);
-  DecodeFlipped(e.key.format, e.key.addr[face], e.key.width, e.key.height,
-                gScratch.data());
   const GLenum face_target =
       target == GL_TEXTURE_2D ? target : GL_TEXTURE_CUBE_MAP_POSITIVE_X + face;
-  if (e.allocated[face]) {
-    glTexSubImage2D(face_target, 0, 0, 0, e.key.width, e.key.height,
-                    info.gl_format, info.gl_type, gScratch.data());
+  uint32_t face_bytes = 0;
+  if (gHasEtc1 && e.key.format == kTexEtc1 && target == GL_TEXTURE_2D &&
+      IsPowerOfTwo(e.key.width) && IsPowerOfTwo(e.key.height)) {
+    face_bytes = (e.key.width * e.key.height) / 2;
+    gScratch.resize(face_bytes);
+    DetileEtc1Flipped(e.key.addr[face], e.key.width, e.key.height,
+                      gScratch.data());
+    // OES_compressed_ETC1_RGB8_texture forbids glCompressedTexSubImage2D.
+    glCompressedTexImage2D(face_target, 0, GL_ETC1_RGB8_OES, e.key.width,
+                           e.key.height, 0, face_bytes, gScratch.data());
+    if (!e.allocated[face]) {
+      RecordGlAlloc("texture allocate", e.key.width, e.key.height, e.key.format,
+                    face_bytes);
+      e.allocated[face] = true;
+      e.gpu_bytes += face_bytes;
+      gTotalTexBytes += face_bytes;
+    }
   } else {
-    glTexImage2D(face_target, 0, info.gl_format, e.key.width, e.key.height, 0,
-                 info.gl_format, info.gl_type, gScratch.data());
-    RecordGlAlloc("texture allocate", e.key.width, e.key.height, e.key.format, face_bytes);
-    e.allocated[face] = true;
-    e.gpu_bytes += face_bytes;
-    gTotalTexBytes += face_bytes;
+    const GlFormatInfo info = GlFormatFor(e.key.format);
+    face_bytes = e.key.width * e.key.height * info.gl_bpp;
+    gScratch.resize(face_bytes);
+    DecodeFlipped(e.key.format, e.key.addr[face], e.key.width, e.key.height,
+                  gScratch.data());
+    if (e.allocated[face]) {
+      glTexSubImage2D(face_target, 0, 0, 0, e.key.width, e.key.height,
+                      info.gl_format, info.gl_type, gScratch.data());
+    } else {
+      glTexImage2D(face_target, 0, info.gl_format, e.key.width, e.key.height, 0,
+                   info.gl_format, info.gl_type, gScratch.data());
+      RecordGlAlloc("texture allocate", e.key.width, e.key.height, e.key.format,
+                    face_bytes);
+      e.allocated[face] = true;
+      e.gpu_bytes += face_bytes;
+      gTotalTexBytes += face_bytes;
+    }
   }
   if (PerfDetailed()) {
     auto& acc = PerfAccum();
@@ -405,6 +435,8 @@ GLenum Wrap(uint32_t mode, bool pot) {
 }
 
 }  // namespace
+
+void SetEtc1Supported(bool supported) { gHasEtc1 = supported; }
 
 void TextureCacheSize(uint32_t* count, uint32_t* bytes) {
   *count = static_cast<uint32_t>(gTextures.size());

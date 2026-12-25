@@ -13,7 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include <GLES2/gl2ext.h>
 #include <e32debug.h>
+
+#ifndef GL_ETC1_RGB8_OES
+#define GL_ETC1_RGB8_OES 0x8D64
+#endif
 
 #include "gpu/constant_upload.h"
 #include "gpu/dirty_pages.h"
@@ -2117,13 +2122,48 @@ GlFailureInfo LastGlFailureInfo() {
   return info;
 }
 
+bool HasExtension(const char* list, const char* name) {
+  if (!list || !name) {
+    return false;
+  }
+  const size_t len = std::strlen(name);
+  for (const char* p = list; (p = std::strstr(p, name)) != nullptr; p += len) {
+    const bool start_ok = p == list || p[-1] == ' ';
+    const bool end_ok = p[len] == '\0' || p[len] == ' ';
+    if (start_ok && end_ok) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void InitRenderer() {
   gGl.Invalidate();
-  const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
-  gHasPackedDepthStencil = extensions && std::strstr(extensions, "GL_OES_packed_depth_stencil");
-  RDebug::Printf("OOT3D gpu renderer: %s / packed depth-stencil %d",
+  const char* extensions =
+      reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+  gHasPackedDepthStencil =
+      HasExtension(extensions, "GL_OES_packed_depth_stencil");
+  bool has_etc1 =
+      HasExtension(extensions, "GL_OES_compressed_ETC1_RGB8_texture");
+  if (has_etc1) {
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &count);
+    has_etc1 = false;
+    if (count > 0) {
+      std::vector<GLint> formats(static_cast<size_t>(count));
+      glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, formats.data());
+      for (GLint fmt : formats) {
+        if (fmt == GL_ETC1_RGB8_OES) {
+          has_etc1 = true;
+          break;
+        }
+      }
+    }
+  }
+  SetEtc1Supported(has_etc1);
+  RDebug::Printf("OOT3D gpu renderer: %s / packed depth-stencil %d / etc1 %d",
                  reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
-                 gHasPackedDepthStencil);
+                 gHasPackedDepthStencil, has_etc1);
   glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &gMaxAttribs);
   if (gMaxAttribs < 8) {
     Fatal("fewer than 8 vertex attributes", gMaxAttribs);

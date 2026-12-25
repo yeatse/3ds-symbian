@@ -96,6 +96,7 @@ GlFailureInfo LastGlFailureInfo();
 
 // Decodes a PICA texture into a GL texture bound to `unit`.
 void BindTexture(std::uint32_t unit, const std::uint32_t* regs);
+void SetEtc1Supported(bool supported);
 
 // Cached guest textures and their GL storage.
 void TextureCacheSize(std::uint32_t* count, std::uint32_t* bytes);

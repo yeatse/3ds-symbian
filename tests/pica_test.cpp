@@ -8,6 +8,7 @@
 
 #include "gpu/dirty_pages.h"
 #include "gpu/draw_specialization.h"
+#include "gpu/etc1.h"
 #include "gpu/geometry.h"
 #include "gpu/gpu.h"
 #include "gpu/lookup.h"
@@ -1537,7 +1538,203 @@ static void TestPositionSlice() {
   assert(!ExtractPositionSlice(key).valid);
 }
 
+void TestEtc1FlipAndDetile() {
+  auto bits = [](std::uint32_t v, std::uint32_t pos, std::uint32_t len) {
+    return (v >> pos) & ((1u << len) - 1u);
+  };
+  auto expand4 = [](int v) { return v * 17; };
+  auto expand5 = [](int v) { return (v << 3) | (v >> 2); };
+  auto clamp255 = [](int v) -> std::uint8_t {
+    return static_cast<std::uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v);
+  };
+  auto decode_block = [&](std::uint32_t hi, std::uint32_t lo,
+                          std::uint8_t* out, int stride) {
+    static constexpr int kMod[8][2] = {{2, 8},   {5, 17},  {9, 29},   {13, 42},
+                                       {18, 60}, {24, 80}, {33, 106}, {47, 183}};
+    const bool diff = (hi & 2u) != 0;
+    const bool flip = (hi & 1u) != 0;
+    int base[2][3];
+    for (int c = 0; c < 3; ++c) {
+      const std::uint32_t shift = static_cast<std::uint32_t>(27 - 8 * c);
+      if (diff) {
+        const int b = static_cast<int>(bits(hi, shift, 5));
+        const int d = static_cast<int>(bits(hi, shift - 3, 3) << 29) >> 29;
+        assert(b + d >= 0 && b + d <= 31);
+        base[0][c] = expand5(b);
+        base[1][c] = expand5(b + d);
+      } else {
+        base[0][c] = expand4(static_cast<int>(bits(hi, shift + 1, 4)));
+        base[1][c] = expand4(static_cast<int>(bits(hi, shift - 3, 4)));
+      }
+    }
+    const std::uint32_t table[2] = {bits(hi, 5, 3), bits(hi, 2, 3)};
+    for (int x = 0; x < 4; ++x) {
+      for (int y = 0; y < 4; ++y) {
+        const std::uint32_t i = static_cast<std::uint32_t>(x * 4 + y);
+        const std::uint32_t sub = flip ? (y >= 2) : (x >= 2);
+        const std::uint32_t index =
+            (bits(lo, 16 + i, 1) << 1) | bits(lo, i, 1);
+        int mod = kMod[table[sub]][index & 1u];
+        if (index & 2u) {
+          mod = -mod;
+        }
+        std::uint8_t* p = out + y * stride + x * 3;
+        p[0] = clamp255(base[sub][0] + mod);
+        p[1] = clamp255(base[sub][1] + mod);
+        p[2] = clamp255(base[sub][2] + mod);
+      }
+    }
+  };
+  auto read_be32 = [](const std::uint8_t* p) -> std::uint32_t {
+    return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) |
+           (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+  };
+  auto pack_diff = [](int r, int dr, int g, int dg, int b, int db,
+                      std::uint32_t t0, std::uint32_t t1, bool flip,
+                      std::uint32_t lo) -> std::uint64_t {
+    const std::uint32_t hi =
+        (((std::uint32_t(r) << 3) | (std::uint32_t(dr) & 7u)) << 24) |
+        (((std::uint32_t(g) << 3) | (std::uint32_t(dg) & 7u)) << 16) |
+        (((std::uint32_t(b) << 3) | (std::uint32_t(db) & 7u)) << 8) |
+        (t0 << 5) | (t1 << 2) | 2u | (flip ? 1u : 0u);
+    return (std::uint64_t(hi) << 32) | lo;
+  };
+  auto pack_indiv = [](int r0, int r1, int g0, int g1, int b0, int b1,
+                       std::uint32_t t0, std::uint32_t t1, bool flip,
+                       std::uint32_t lo) -> std::uint64_t {
+    const std::uint32_t hi = ((std::uint32_t(r0) << 4 | std::uint32_t(r1)) << 24) |
+                             ((std::uint32_t(g0) << 4 | std::uint32_t(g1)) << 16) |
+                             ((std::uint32_t(b0) << 4 | std::uint32_t(b1)) << 8) |
+                             (t0 << 5) | (t1 << 2) | (flip ? 1u : 0u);
+    return (std::uint64_t(hi) << 32) | lo;
+  };
+  auto check_exact_flip = [&](std::uint64_t block) {
+    std::uint8_t flipped[8]{};
+    FlipEtc1Block(block, flipped);
+    std::uint8_t ref[4 * 4 * 3]{};
+    std::uint8_t got[4 * 4 * 3]{};
+    decode_block(static_cast<std::uint32_t>(block >> 32),
+                 static_cast<std::uint32_t>(block), ref, 12);
+    decode_block(read_be32(flipped), read_be32(flipped + 4), got, 12);
+    for (int y = 0; y < 4; ++y) {
+      assert(std::memcmp(got + y * 12, ref + (3 - y) * 12, 12) == 0);
+    }
+  };
+
+  // Exact cases: flip=0 (diff=0/1), flip=1 diff=0, and flip=1 diff=1 in [-3, 3].
+  check_exact_flip(pack_indiv(2, 13, 4, 11, 6, 9, 1, 6, false, 0x12345678u));
+  check_exact_flip(pack_diff(10, -4, 20, 3, 15, -2, 2, 5, false, 0x9ABCDEF0u));
+  check_exact_flip(pack_indiv(1, 14, 7, 8, 12, 3, 0, 7, true, 0x0F1E2D3Cu));
+  for (int d = -3; d <= 3; ++d) {
+    check_exact_flip(pack_diff(16, d, 12, -d, 20, d, 3, 4, true, 0xA5B4C3D2u));
+  }
+
+  // d == -4 with flip=1, diff=1 clamps nd to +3 on the swapped subblock.
+  for (int ch = 0; ch < 3; ++ch) {
+    const int d[3] = {ch == 0 ? -4 : 1, ch == 1 ? -4 : -2, ch == 2 ? -4 : 3};
+    const std::uint64_t block =
+        pack_diff(18, d[0], 14, d[1], 22, d[2], 2, 6, true, 0x13572468u);
+    std::uint8_t flipped[8]{};
+    FlipEtc1Block(block, flipped);
+    const std::uint32_t fhi = read_be32(flipped);
+    const std::uint32_t flo = read_be32(flipped + 4);
+    std::uint8_t ref[4 * 4 * 3]{};
+    std::uint8_t got[4 * 4 * 3]{};
+    decode_block(static_cast<std::uint32_t>(block >> 32),
+                 static_cast<std::uint32_t>(block), ref, 12);
+    decode_block(fhi, flo, got, 12);
+    // Rows 0..1 come from original bottom subblock (exact).
+    for (int y = 0; y < 2; ++y) {
+      assert(std::memcmp(got + y * 12, ref + (3 - y) * 12, 12) == 0);
+    }
+    // Rows 2..3 come from original top subblock (at most 1 5-bit step = 8).
+    for (int y = 2; y < 4; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        for (int c = 0; c < 3; ++c) {
+          const int diff = std::abs(int(got[y * 12 + x * 3 + c]) -
+                                    int(ref[(3 - y) * 12 + x * 3 + c]));
+          assert(c == ch ? diff <= 8 : diff == 0);
+        }
+      }
+    }
+  }
+
+  // Out-of-range synthetic differential blocks clamp into valid ETC1 [0, 31].
+  for (std::uint64_t bad : {
+           pack_diff(0, -4, 31, 3, 2, -3, 1, 5, true, 0x01020304u),
+           pack_diff(30, 3, 1, -4, 29, 3, 6, 0, true, 0xF1E2D3C4u),
+       }) {
+    std::uint8_t flipped[8]{};
+    FlipEtc1Block(bad, flipped);
+    const std::uint32_t hi = read_be32(flipped);
+    assert((hi & 3u) == 3u);
+    for (int c = 0; c < 3; ++c) {
+      const std::uint32_t shift = static_cast<std::uint32_t>(27 - 8 * c);
+      const int b = static_cast<int>(bits(hi, shift, 5));
+      const int d = static_cast<int>(bits(hi, shift - 3, 3) << 29) >> 29;
+      assert(b >= 0 && b <= 31 && b + d >= 0 && b + d <= 31);
+    }
+  }
+
+  // Multi-tile DetileEtc1Flipped checks for both square (16x16) and rect (16x24).
+  for (const auto& dim : std::vector<std::pair<std::uint32_t, std::uint32_t>>{
+           {16, 16}, {16, 24}}) {
+    const std::uint32_t w = dim.first;
+    const std::uint32_t h = dim.second;
+    const std::uint32_t tx_n = w / 8;
+    const std::uint32_t ty_n = h / 8;
+    const std::uint32_t bx_n = w / 4;
+    const std::uint32_t by_n = h / 4;
+    std::vector<std::uint8_t> src(tx_n * ty_n * 32);
+    std::vector<std::uint8_t> out(src.size());
+    std::vector<std::uint8_t> ref_img(w * h * 3);
+    std::vector<std::uint8_t> got_img(w * h * 3);
+    const int row_stride = static_cast<int>(w * 3);
+    std::uint32_t seq = 0;
+    for (std::uint32_t ty = 0; ty < ty_n; ++ty) {
+      for (std::uint32_t tx = 0; tx < tx_n; ++tx) {
+        std::uint8_t* tile = src.data() + (ty * tx_n + tx) * 32;
+        for (std::uint32_t s = 0; s < 4; ++s, ++seq) {
+          const int c0 = static_cast<int>((seq * 3) & 15u);
+          const int c1 = static_cast<int>((seq * 5 + 7) & 15u);
+          const std::uint32_t lo = 0x13579BDFu ^ (seq * 0x04030201u);
+          const std::uint64_t block =
+              (seq & 1u)
+                  ? pack_indiv(c0, c1, (c0 + 2) & 15, (c1 + 3) & 15,
+                               (c0 + 5) & 15, (c1 + 1) & 15, seq & 7u,
+                               (seq + 3u) & 7u, (seq & 2u) != 0, lo)
+                  : pack_diff(6 + (seq % 20), int(seq % 7) - 3,
+                              5 + ((seq * 2) % 21), int((seq + 2) % 7) - 3,
+                              4 + ((seq * 3) % 22), int((seq + 4) % 7) - 3,
+                              seq & 7u, (seq + 5u) & 7u, (seq & 2u) != 0, lo);
+          std::memcpy(tile + s * 8, &block, 8);
+          const std::uint32_t px = tx * 8 + (s % 2) * 4;
+          const std::uint32_t py = ty * 8 + (s / 2) * 4;
+          decode_block(static_cast<std::uint32_t>(block >> 32),
+                       static_cast<std::uint32_t>(block),
+                       ref_img.data() + py * row_stride + px * 3, row_stride);
+        }
+      }
+    }
+    DetileEtc1Flipped(src.data(), w, h, out.data());
+    for (std::uint32_t by = 0; by < by_n; ++by) {
+      for (std::uint32_t bx = 0; bx < bx_n; ++bx) {
+        const std::uint8_t* p = out.data() + (by * bx_n + bx) * 8;
+        decode_block(read_be32(p), read_be32(p + 4),
+                     got_img.data() + (by * 4) * row_stride + bx * 12,
+                     row_stride);
+      }
+    }
+    for (std::uint32_t y = 0; y < h; ++y) {
+      assert(std::memcmp(got_img.data() + y * row_stride,
+                         ref_img.data() + (h - 1 - y) * row_stride,
+                         static_cast<size_t>(row_stride)) == 0);
+    }
+  }
+}
+
 int main() {
+  TestEtc1FlipAndDetile();
   TestDrawSpecialization();
   TestPositionSlice();
   {

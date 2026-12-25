@@ -187,7 +187,12 @@ void RegisterThread(KThread* thread);
 int64_t GuestCpuTimeUs();
 void AddExitedGuestCpuUs(int64_t cpu_us);
 
-// Every registered thread in registration order. Caller holds the lock.
+// Frees the stack slots of exited threads. A thread leaves through an SVC on its
+// own slot, so the slot is only free once the host thread has ended; caller
+// holds the lock.
+void ReapThreads();
+
+// Every registered thread. Caller holds the lock.
 std::span<KThread* const> AllThreads();
 
 }  // namespace oot3d
