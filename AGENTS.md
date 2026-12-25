@@ -1,50 +1,60 @@
-# AGENTS.md — OoT3D-Symbian
+# AGENTS.md
 
-把《塞尔达传说：时之笛 3D》（3DS，`CTR-P-AQEW`）的 ARMv6K 代码原位重定位、打等长补丁，配上 Symbian HLE
-运行时，在 Nokia 808 PureView（Belle FP2）上原生运行。游戏已能在 808 上连续游玩，当前主线是把复杂场景
-做到稳定 30 FPS。开发和验证都在用户的 Mac 上，真机由用户测试。
+Start with [README.md](README.md). Each game's README has the facts that hold
+for that game only: never carry an address, a count or an offset over.
 
-## 去哪里看
+Docs hold only the current conclusions: replace what is outdated instead of
+adding to it. Reasons for a change and its measurements belong in the commit
+message. Look at "Tried and dropped" in
+[docs/performance.md](docs/performance.md) before any performance work.
 
-| 想知道 | 文档 |
-| --- | --- |
-| 当前状态、下一步、构建运行、配置项、打包 | [docs/development.md](docs/development.md) |
-| 重定位、补丁、HLE、渲染和音频为什么这样实现，真机踩过的坑 | [docs/bring-up.md](docs/bring-up.md) |
-| 性能数据、已做和已否决的优化、剩余方向 | [docs/performance.md](docs/performance.md) |
-| 目标版本的二进制事实、808 GPU 实测、原始规格 | [docs/reference/](docs/reference/) |
+## Hard rules
 
-做性能改动前先查 performance.md 的“试过但不做”，避免重复实验。新结论写回对应的主题文档，直接改旧结论，
-不另开日志。
+- **Game data stays out.** The game files and everything derived from them live
+  only in `~/Developer/<game>-local/` on the user's Mac, mode 700, and for OoT3D
+  also in `/root/oot3d-local/` on the server. `games/<game>/local_assets` is a
+  git-ignored link to it. Never commit game data, copy it to another machine or
+  send it to an outside service, and never paste longer stretches of disassembly
+  or resources into logs or docs. The one exception is the user's own copy of
+  the SM3DL files in `~/Downloads`. Addresses, sizes, counts and hashes are fine.
+  A shader list (`programs.bin`) is game data.
+- Unpacking takes decrypted images only. No console keys, no decryption.
+- Never push game data or change the repository's visibility.
+- Patches of guest code replace words in place, same length. TLS comes from
+  256 KB aligned stack slots, never from the kernel keeping TPIDRURW. Call
+  `User::IMB_Range` after writing code and before entering the guest.
+- Shaders are strict GLSL ES 1.00 within the
+  [measured limits of the 808](docs/performance.md#limits-of-the-gpu).
+- No silent errors: an unknown SVC, IPC command or format prints everything
+  about the call and stops.
+- `common/src/patch_format.h` and `common/tools/patch_format.py` are one binary
+  contract. Change both and raise the version.
+- EKA2L1: change only the working tree in `~/Developer/Repo/EKA2L1`, never
+  commit there or send anything upstream. The user has uncommitted work of their
+  own in it. Diagnostics are off unless an environment variable turns them on;
+  export patches to `eka2l1-patch/`. `OOT3D_TRAP*` and `OOT3D_EDGE*` are the
+  names of that protocol, for every game.
+- The saves in the emulators are the user's progress. Back them up before a run,
+  compare or restore them after. Each game has its own emulator directory and
+  port (`games/<game>/env.sh`). Run one emulator at a time, muted.
 
-## 硬性约束
+## Ask first
 
-- **版权隔离**：游戏原始文件和由它导出的产物只存放在 `/root/oot3d-local/`（服务器）和
-  `~/Developer/oot3d-local/`（用户的 Mac），权限 700，仓库里的 `local_assets` 只是指向它的软链接，
-  已被 gitignore。禁止把游戏数据提交进 git、拷到这两处以外的机器或发给任何外部服务，也不要在日志或文档里大段贴出反汇编原文和资源内容。
-  地址、大小、计数、哈希这类脱敏元数据可以入库。
-- 不要推送游戏数据，也不要改仓库的可见性。
-- 客体代码补丁必须等长原位替换；TLS 用 256 KB 对齐栈槽，不依赖内核保存 TPIDRURW；写完代码后、进入客体前
-  调用 `User::IMB_Range`。
-- 着色器只用严格的 GLSL ES 1.00，并遵守 [808 的实测上限](docs/reference/bcm2763.md)。
-- 不静默吞错：遇到未实现的 SVC、IPC 命令或格式，打印完整现场后中止。
-- 只针对 `CTR-P-AQEW`。社区资料基于美版或欧版，偏移不能直接套用。
-- `runtime/src/patch_format.h` 和 `tools/patch_format.py` 是同一份二进制契约，必须同步修改并递增版本号。
-- EKA2L1 只改 `~/Developer/Repo/EKA2L1` 的工作树，不提交、不往上游提交；诊断行为由环境变量控制、默认关闭，
-  补丁导出到 `eka2l1-patch/`。那里还有用户自己的未提交改动，不要动。
-- 模拟器里的存档是用户的测试进度，跑之前备份，跑完核对或还原。
+- Changing the patch format or a rule above.
+- Anything that needs the phone, or something only the user has.
+- Changing what EKA2L1 does beyond diagnostic switches.
+- Deleting anything in a `*-local` directory, or less than 3 GB of free disk.
 
-## 先问用户
+Decide everything else yourself if code, docs or a measurement can answer it.
+Commits may be pushed to `origin` directly.
 
-- 改动补丁格式或上面的约束。
-- 需要 808 真机验证，或需要用户之外的资源（其他游戏版本、固件、付费工具）。
-- 改动 EKA2L1 里诊断开关以外的行为。
-- 删除 `oot3d-local` 里的任何东西，或磁盘剩余空间低于 3 GB。
+## Code
 
-其余能从代码、文档或实测得出结论的，自己判断。提交可以直接推送到 `origin`。
-
-## 代码约定
-
-- C++20，按 `runtime/.clang-format`；错误用返回值或 Symbian 错误码传递，不用异常。汇编用 GNU 语法、`.arch armv6k`。
-- Python 工具是可执行脚本，Google 风格 docstring，配 `tests/` 下的 pytest 测试。
-- 注释用英文，只写代码表达不出来的约束。
-- 实验结论为“采用”后就删掉旧分支和开关，不留长期并存的两条路径。
+- C++20 in the style of `runtime/.clang-format`. Errors are return values or
+  Symbian error codes, not exceptions. Assembly is GNU syntax, `.arch armv6k`.
+- Python tools are executable scripts with Google style docstrings and pytest
+  tests.
+- Comments are in English and say only what the code cannot.
+- What works for every game goes into `common/`. A change there needs the tests
+  and an emulator run of every game.
+- Once an experiment is decided, delete the losing branch and its switch.
