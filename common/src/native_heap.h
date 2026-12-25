@@ -1,8 +1,6 @@
 // Storage for large or long-lived blocks, straight from the process heap.
 //
-// The C++ runtime's allocator gives every size class above 64 KB its own 4 MB
-// page per thread, and never reserves more than one 32 MB arena. A handful of
-// big blocks exhausts it, which ends the thread that allocates next.
+// The C++ runtime's allocator has little room; see new_fallback.cpp.
 #pragma once
 
 #include <cstddef>

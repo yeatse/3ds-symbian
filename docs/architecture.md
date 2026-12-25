@@ -89,9 +89,10 @@ froze the whole phone.
 - Heap and linear memory of the guest are one chunk each, 128 MB of address space.
 - The host heap may grow to 128 MB. The SDK has no option for it, so
   `phone_heap.py` edits the executable.
-- **The C++ allocator has only about 32 MB**, and when it is used up the calling
-  thread ends without a word (`User::Exit(-4)`). Large or long-lived blocks go
-  through `native_heap.h`.
+- **The C++ allocator has only about 32 MB** and used to end the calling thread
+  without a word (`User::Exit(-4)`) when that was used up. `new_fallback.cpp` now
+  sends blocks above 64 KB, and everything once it is full, to the process heap.
+  `native_heap.h` does so explicitly for blocks known to be large.
 - `sscanf` ends the thread as well, and `printf` has no floating point. Parse and
   format by hand.
 

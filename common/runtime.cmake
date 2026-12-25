@@ -17,6 +17,7 @@ function(ctr_runtime)
     "${SYMBIAN_SDK_PREFIX}/proxies/sensrvclient/sensrvclient.dso"
     "${SYMBIAN_SDK_PREFIX}/proxies/fbscli/fbscli.dso"
     "${SYMBIAN_SDK_PREFIX}/proxies/bitgdi/bitgdi.dso")
+  target_link_options(${target} PRIVATE "--wrap=SymbianRuntimeAllocate")
   symbian_enable_pcm16(${target})
   symbian_enable_volume_keys(${target})
   symbian_enable_native_leaves(${target} SOURCES

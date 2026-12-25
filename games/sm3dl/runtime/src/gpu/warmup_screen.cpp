@@ -33,7 +33,7 @@ void WarmupScreen::Draw(unsigned done, unsigned total, bool sideways) {
       {u"Preparing shaders", 0, 30},
       {count, kW, 30, Align::Right},
       {u"This makes the game run more smoothly.", kW / 2, 100, Align::Center},
-      {u"Please wait, it takes up to half a minute.", kW / 2, 130, Align::Center},
+      {u"Please wait, it can take a minute or two.", kW / 2, 130, Align::Center},
   };
   CFbsBitmap bitmap;
   DrawLabels(bitmap, kW, kH, 22, labels);

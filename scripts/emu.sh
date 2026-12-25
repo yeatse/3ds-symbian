@@ -52,7 +52,10 @@ case $cmd in
     "$(dirname "$SYMBIAN_CLI")/python" "$CTR_ROOT/common/tools/dev_build.py" \
       "$GAME_ROOT/runtime" ;;
   install)
-    cp "${1:-$GAME_ROOT/runtime/.symbian/build/$exe}" "$drive/sys/bin/$exe" ;;
+    # With the heap limit of the phone package; the SDK's own is 1 MB.
+    "$(dirname "$SYMBIAN_CLI")/python" "$CTR_ROOT/common/tools/phone_heap.py" \
+      "${1:-$GAME_ROOT/runtime/.symbian/build/$exe}" "$drive/sys/bin/$exe" \
+      >/dev/null ;;
   start) post "apps/$GAME_UID/launch" ;;
   stop) curl -fsS -X DELETE "$api/session" >/dev/null ;;
   key) post input/key "{\"key\":\"$1\",\"holdMs\":${2:-120}}" ;;
