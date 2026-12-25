@@ -8,6 +8,8 @@ romfs/
 *.reloc
 *.patch.bin
 oot3d.patch
+sm3dl.patch
+programs.bin
 
 # Build products
 .symbian/
