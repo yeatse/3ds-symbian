@@ -1,6 +1,7 @@
 // From PICA registers to a linked GL program, and the list of programs that is
 // linked at startup.
 
+#include "game.h"
 #include "gpu/renderer_internal.h"
 
 #include <algorithm>
@@ -16,7 +17,7 @@
 #include "gpu/tev_shader_gen.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -146,7 +147,7 @@ const Shader* Compile(GLenum type, const std::string& source,
   if (!ok) {
     char log[512] = {};
     glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-    RDebug::Printf("OOT3D gpu shader compile failed: %s", log);
+    RDebug::Printf(GAME_TAG " gpu shader compile failed: %s", log);
     if (warming) {
       glDeleteShader(shader);
       return nullptr;
@@ -302,7 +303,7 @@ bool Link(Program& p, bool warming) {
   if (!ok) {
     char log[512] = {};
     glGetProgramInfoLog(p.id, sizeof(log), nullptr, log);
-    RDebug::Printf("OOT3D gpu program link failed: %s", log);
+    RDebug::Printf(GAME_TAG " gpu program link failed: %s", log);
     if (warming) {
       glDeleteProgram(p.id);
       return false;
@@ -527,7 +528,7 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
       Link(*link, false);
     }
   }
-  RDebug::Printf("OOT3D gpu program %u: key %08x%08x link %u",
+  RDebug::Printf(GAME_TAG " gpu program %u: key %08x%08x link %u",
                  static_cast<uint32_t>(gPrograms.size()),
                  static_cast<uint32_t>(key >> 32), static_cast<uint32_t>(key),
                  link->number);
@@ -633,8 +634,8 @@ void PrewarmPrograms() {
     return;
   }
   std::vector<warmup::Entry> entries;
-  if (err || !warmup::Decode(bytes, OOT3D_VERSION, entries)) {
-    RDebug::Printf("OOT3D gpu skip program cache %d", err ? err : KErrCorrupt);
+  if (err || !warmup::Decode(bytes, GAME_VERSION, entries)) {
+    RDebug::Printf(GAME_TAG " gpu skip program cache %d", err ? err : KErrCorrupt);
     return;
   }
   gGl.Invalidate();
@@ -673,7 +674,7 @@ void PrewarmPrograms() {
   }
   gGl.Invalidate();
   gPerfGauges.prewarm_ms = (PerfNowUs() - start) / 1000;
-  RDebug::Printf("OOT3D gpu prewarmed %u of %u programs in %u ms",
+  RDebug::Printf(GAME_TAG " gpu prewarmed %u of %u programs in %u ms",
                  gPerfGauges.prewarmed, static_cast<unsigned>(entries.size()),
                  gPerfGauges.prewarm_ms);
 }
@@ -690,13 +691,13 @@ void SaveProgramWarmup() {
   std::sort(entries.begin(), entries.end(),
             [](const auto& a, const auto& b) { return a.cost_us > b.cost_us; });
   std::string bytes;
-  const auto n = warmup::Encode(entries, OOT3D_VERSION, bytes);
+  const auto n = warmup::Encode(entries, GAME_VERSION, bytes);
   if (!n) {
     return;
   }
   const int err = warmup::Write(bytes);
-  RDebug::Printf("OOT3D gpu save %u warmup programs %u bytes rc %d", n,
+  RDebug::Printf(GAME_TAG " gpu save %u warmup programs %u bytes rc %d", n,
                  static_cast<unsigned>(bytes.size()), err);
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

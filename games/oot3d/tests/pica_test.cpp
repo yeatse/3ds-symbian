@@ -19,15 +19,15 @@
 #include "gpu/vertex_cache.h"
 #include "gpu/vshader_trans.h"
 
-namespace oot3d {
+namespace ctr {
 [[noreturn]] void Fatal(const char*, std::uint32_t) {
   std::abort();
 }
-}  // namespace oot3d
+}  // namespace ctr
 
-using namespace oot3d::gpu;
+using namespace ctr::gpu;
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 std::uint32_t cmd[130]{};
 
 std::uint8_t* GuestPointer(std::uint32_t addr, std::uint32_t size) {
@@ -43,7 +43,7 @@ void Draw(const PicaState&, bool) {
   std::abort();
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu
 
 void Uploads() {
   auto write = [](std::uint32_t id, std::uint32_t word) {
@@ -295,7 +295,7 @@ static std::size_t CountStr(const std::string& hay, const std::string& needle) {
 }
 
 static void BoneRows() {
-  using namespace oot3d::gpu;
+  using namespace ctr::gpu;
   std::uint32_t code[64]{}, swizzle[16]{};
   VertexShaderKey key{};
   key.code = code;
@@ -495,7 +495,7 @@ static void BoneRows() {
 }
 
 static void RigidSpecialization() {
-  using namespace oot3d::gpu;
+  using namespace ctr::gpu;
   std::uint32_t code[64]{}, swizzle[16]{};
   VertexShaderKey key{};
   key.code = code;

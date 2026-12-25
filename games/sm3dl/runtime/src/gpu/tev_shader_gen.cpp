@@ -1,6 +1,7 @@
 // TEV fragment shader generation. Stage semantics follow 3dbrew's
 // GPU/Internal Registers; Previous starts as zero, as in Citra/Azahar.
 
+#include "game.h"
 #include "gpu/tev_shader_gen.h"
 
 #include <algorithm>
@@ -15,7 +16,7 @@
 #include "gpu/vshader_trans.h"
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -772,7 +773,7 @@ class Generator {
       case kPrevious:
         return previous_;
       default:
-        RDebug::Printf("SM3DL gpu TEV source %u in stage %u", source, stage);
+        RDebug::Printf(GAME_TAG " gpu TEV source %u in stage %u", source, stage);
         Fatal("unsupported TEV source", source);
     }
   }
@@ -1234,4 +1235,4 @@ float AlphaReference(uint32_t func, uint32_t reference) {
   return (reference + (func == 5 || func == 6 ? 0.5f : -0.5f)) / 255;
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

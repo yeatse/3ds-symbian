@@ -13,6 +13,7 @@ def test_perf_helpers(tmp_path):
             "-Wall",
             "-Werror",
             f"-I{src}",
+            f"-I{root.parents[1] / 'common/src'}",
             root / "tests/perf_test.cpp",
             "-o",
             binary,

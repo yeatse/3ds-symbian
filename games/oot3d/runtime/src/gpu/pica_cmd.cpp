@@ -9,7 +9,7 @@
 #include "gpu/vshader_trans.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -604,4 +604,4 @@ void RunCommandList(uint32_t addr, uint32_t size) {
   }
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

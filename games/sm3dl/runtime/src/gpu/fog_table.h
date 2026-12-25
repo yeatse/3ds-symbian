@@ -5,7 +5,7 @@
 #include "gpu/pica_regs.h"
 #include "gpu/position_bound.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 inline constexpr unsigned kFogTexels = 256;
 
@@ -19,4 +19,4 @@ struct FogTable {
   FogPlane Plane(const std::uint32_t* regs) const;
 };
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

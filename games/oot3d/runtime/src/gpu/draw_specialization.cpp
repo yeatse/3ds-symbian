@@ -5,7 +5,7 @@
 
 #include <cmath>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 using std::uint32_t;
 using std::uint8_t;
@@ -188,4 +188,4 @@ bool SkinBatch::ClearFog(const float (*c)[4], const FogPlane& plane,
   return bones && upper * total + offset < -0.001f;
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

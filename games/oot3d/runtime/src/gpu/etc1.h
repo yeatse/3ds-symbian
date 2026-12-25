@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 // Flips one 4x4 ETC1 block vertically and writes big-endian GL_ETC1_RGB8_OES
 // bytes. Input is a little-endian 64-bit PICA200 block.
@@ -84,4 +84,4 @@ inline void DetileEtc1Flipped(const std::uint8_t* src, std::uint32_t width,
   }
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

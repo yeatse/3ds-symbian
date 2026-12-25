@@ -9,7 +9,7 @@
 #include "gpu/stall_trace.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 FogTable gFogTable;
 
@@ -341,4 +341,4 @@ void BindFog(const PicaState& state) {
   }
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

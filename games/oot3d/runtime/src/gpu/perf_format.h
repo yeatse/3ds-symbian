@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 // Normal logging times command lists and first use only. The expanded HUD
 // and explicit detail mode also need the six per-draw stage times.
@@ -13,7 +13,7 @@ constexpr bool DrawTiming(int hud, int log) {
   return hud >= 2 || log >= 2;
 }
 
-#define OOT3D_PERF_COUNTERS(X)                                                \
+#define CTR_PERF_COUNTERS(X)                                                \
   X(cmd_lists) X(draws) X(verts) X(compiles) X(tex_uploads)                   \
   X(tex_upload_bytes) X(tex_evictions) X(vbo_upload_bytes)                    \
   X(ebo_upload_bytes) X(vb_gap1) X(vb_gap2) X(vb_gap3) X(vb_gap4plus)         \
@@ -24,35 +24,35 @@ constexpr bool DrawTiming(int hud, int log) {
   X(reflect_us) X(first_draw_us) X(rows_93) X(prog_us)                        \
   X(uniform_us) X(tex_us) X(state_us) X(attr_us) X(draw_us)
 
-#define OOT3D_PERF_SHARED(X)                                                  \
+#define CTR_PERF_SHARED(X)                                                  \
   X(fs_reads) X(fs_hits) X(fs_bytes) X(fs_io_us)
 
-#define OOT3D_PERF_GAUGES(X)                                                  \
+#define CTR_PERF_GAUGES(X)                                                  \
   X(total_programs) X(tex_count) X(tex_vram_bytes) X(vbo_bytes) X(ebo_bytes)  \
   X(stall_log) X(stall_lost) X(prewarmed)                                     \
   X(prewarm_ms) X(warm_used) X(unfocused) X(cull_px)
 
 struct PerfCounters {
 #define X(name) std::uint32_t name = 0;
-  OOT3D_PERF_COUNTERS(X)
+  CTR_PERF_COUNTERS(X)
 #undef X
 
   void Add(const PerfCounters& o) {
 #define X(name) name += o.name;
-    OOT3D_PERF_COUNTERS(X)
+    CTR_PERF_COUNTERS(X)
 #undef X
   }
 };
 
 struct PerfShared {
 #define X(name) std::uint32_t name = 0;
-  OOT3D_PERF_SHARED(X)
+  CTR_PERF_SHARED(X)
 #undef X
 };
 
 struct PerfGauges {
 #define X(name) std::uint32_t name = 0;
-  OOT3D_PERF_GAUGES(X)
+  CTR_PERF_GAUGES(X)
 #undef X
 };
 
@@ -108,8 +108,8 @@ inline void FormatHudLines(const PerfWindow& w, int mode, char* line1,
 inline const char* PerfCsvHeader() {
 #define X(name) "," #name
   return "uptime_ms,sec_ms,frames,fps,draw_timing,gpu_cpu_pct,guest_cpu_pct,"
-         "dsp_cpu_pct,total_cpu_pct,dsp_mixes" OOT3D_PERF_COUNTERS(X)
-             OOT3D_PERF_SHARED(X) OOT3D_PERF_GAUGES(X) "\n";
+         "dsp_cpu_pct,total_cpu_pct,dsp_mixes" CTR_PERF_COUNTERS(X)
+             CTR_PERF_SHARED(X) CTR_PERF_GAUGES(X) "\n";
 #undef X
 }
 
@@ -128,13 +128,13 @@ inline int FormatPerfCsvRow(const PerfWindow& w, char* out, std::size_t cap) {
     if (n < cap) n += std::snprintf(out + n, cap - n, ",%u", unsigned(value));
   };
 #define X(name) put(w.counters.name);
-  OOT3D_PERF_COUNTERS(X)
+  CTR_PERF_COUNTERS(X)
 #undef X
 #define X(name) put(w.shared.name);
-  OOT3D_PERF_SHARED(X)
+  CTR_PERF_SHARED(X)
 #undef X
 #define X(name) put(w.gauges.name);
-  OOT3D_PERF_GAUGES(X)
+  CTR_PERF_GAUGES(X)
 #undef X
   if (n + 1 >= cap) return 0;
   out[n++] = '\n';
@@ -142,4 +142,4 @@ inline int FormatPerfCsvRow(const PerfWindow& w, char* out, std::size_t cap) {
   return static_cast<int>(n);
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

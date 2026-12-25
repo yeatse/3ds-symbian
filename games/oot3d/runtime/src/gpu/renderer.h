@@ -8,7 +8,7 @@
 
 #include "gpu/pica_regs.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 void InitRenderer();
 void PrewarmPrograms();
@@ -101,4 +101,4 @@ void SetEtc1Supported(bool supported);
 // Cached guest textures and their GL storage.
 void TextureCacheSize(std::uint32_t* count, std::uint32_t* bytes);
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

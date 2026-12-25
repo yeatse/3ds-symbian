@@ -11,7 +11,7 @@
 #include "gpu/position_bound.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -586,4 +586,4 @@ void TrackElements(ElementBuffer* tracked, bool buffered, const uint8_t* indices
   }
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

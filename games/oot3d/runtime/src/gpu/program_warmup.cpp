@@ -2,7 +2,7 @@
 
 #include <f32file.h>
 
-namespace oot3d::gpu::warmup {
+namespace ctr::gpu::warmup {
 
 namespace {
 
@@ -87,4 +87,4 @@ int Write(const std::string& bytes) {
   return err;
 }
 
-}  // namespace oot3d::gpu::warmup
+}  // namespace ctr::gpu::warmup

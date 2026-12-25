@@ -16,6 +16,7 @@
 #define GL_ETC1_RGB8_OES 0x8D64
 #endif
 
+#include "game.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/etc1.h"
 #include "gpu/gpu.h"
@@ -25,7 +26,7 @@
 #include "gpu/texture_hash.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -473,7 +474,7 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
   const uint32_t param = r[2];
   const uint32_t format = Bits(regs[kTexUnitFormat[unit]], 0, 4);
   if (format > kTexEtc1a4 || !width || !height || (width | height) & 7) {
-    RDebug::Printf("OOT3D gpu texture unit %u format %u %ux%u", unit, format,
+    RDebug::Printf(GAME_TAG " gpu texture unit %u format %u %ux%u", unit, format,
                    width, height);
     Fatal("unsupported texture", format);
   }
@@ -528,4 +529,4 @@ void BindTexture(uint32_t unit, const uint32_t* regs) {
   glTexParameteri(target, GL_TEXTURE_WRAP_T, Wrap(Bits(param, 8, 3), pot));
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

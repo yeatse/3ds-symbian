@@ -9,7 +9,7 @@
 
 #include "gpu/text_bitmap.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 namespace {
 
 // Centered on the 640 x 360 screen.
@@ -65,4 +65,4 @@ void WarmupScreen::Draw(unsigned done, unsigned total, bool sideways) {
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

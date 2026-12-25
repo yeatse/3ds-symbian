@@ -21,16 +21,16 @@
 #include "gpu/vertex_specializer.h"
 #include "gpu/vshader_trans.h"
 
-namespace sm3dl {
+namespace ctr {
 [[noreturn]] void Fatal(const char* what, std::uint32_t value) {
   throw std::runtime_error(std::string(what) + " " + std::to_string(value));
 }
 // Only the fog code that comes along with the translator refers to it.
 float gpu::Float24(std::uint32_t) { return 0; }
-}  // namespace sm3dl
+}  // namespace ctr
 
 namespace {
-using namespace sm3dl::gpu;
+using namespace ctr::gpu;
 using std::uint32_t;
 
 struct Choice {

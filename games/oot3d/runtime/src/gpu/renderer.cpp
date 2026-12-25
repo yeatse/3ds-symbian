@@ -1,6 +1,7 @@
 // PICA draw calls on GLES2. The parts are in render_target, program_cache,
 // uniforms, fixed_function and vertex_streams.
 
+#include "game.h"
 #include "gpu/renderer_internal.h"
 
 #include <GLES2/gl2ext.h>
@@ -9,7 +10,7 @@
 #include "gpu/perf_stats.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 GlAbortFn gAbortHandler = nullptr;
 
@@ -127,7 +128,7 @@ void InitRenderer() {
     }
   }
   SetEtc1Supported(has_etc1);
-  RDebug::Printf("OOT3D gpu renderer: %s / packed depth-stencil %d / etc1 %d",
+  RDebug::Printf(GAME_TAG " gpu renderer: %s / packed depth-stencil %d / etc1 %d",
                  reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
                  gHasPackedDepthStencil, has_etc1);
   glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &gMaxAttribs);
@@ -317,4 +318,4 @@ void Draw(const PicaState& state, bool indexed) {
   }
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

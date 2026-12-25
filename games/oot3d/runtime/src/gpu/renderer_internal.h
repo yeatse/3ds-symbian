@@ -9,6 +9,7 @@
 
 #include <e32debug.h>
 
+#include "game.h"
 #include "gpu/constant_upload.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/draw_specialization.h"
@@ -18,7 +19,7 @@
 #include "gpu/vertex_cache.h"
 #include "gpu/vshader_trans.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 using std::uint32_t;
 
@@ -29,7 +30,7 @@ inline uint32_t Bits(uint32_t v, uint32_t pos, uint32_t len) {
 inline void LogOnce(bool* logged, const char* what, uint32_t value) {
   if (!*logged) {
     *logged = true;
-    RDebug::Printf("OOT3D gpu %s 0x%x", what, value);
+    RDebug::Printf(GAME_TAG " gpu %s 0x%x", what, value);
   }
 }
 
@@ -357,4 +358,4 @@ void AddBufferCacheSize(GlFailureInfo& info);
 void TrackElements(ElementBuffer* tracked, bool buffered, const uint8_t* indices, uint32_t count,
                    bool shorts, uint32_t max);
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

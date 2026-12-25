@@ -1,6 +1,7 @@
 // PICA draw calls on GLES2. The parts are in render_target, program_cache,
 // uniforms, fixed_function and vertex_streams.
 
+#include "game.h"
 #include "gpu/renderer_internal.h"
 
 #include <memory>
@@ -10,7 +11,7 @@
 #include "gpu/perf_stats.h"
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 GlAbortFn gAbortHandler = nullptr;
 
@@ -93,7 +94,7 @@ void InitRenderer() {
   gGl.Invalidate();
   const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
   gHasPackedDepthStencil = extensions && std::strstr(extensions, "GL_OES_packed_depth_stencil");
-  RDebug::Printf("SM3DL gpu renderer: %s / packed depth-stencil %d",
+  RDebug::Printf(GAME_TAG " gpu renderer: %s / packed depth-stencil %d",
                  reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
                  gHasPackedDepthStencil);
   glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &gMaxAttribs);
@@ -436,4 +437,4 @@ void Draw(const PicaState& state, bool indexed) {
 
 void FinishDraws() { gHeld.Flush(); }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

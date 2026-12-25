@@ -6,7 +6,7 @@
 
 #include <cmath>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 namespace {
 
 using std::uint32_t;
@@ -1230,4 +1230,4 @@ bool SpecializeVertex(const VertexShaderKey& key, const DrawConstants& draw,
   return true;
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

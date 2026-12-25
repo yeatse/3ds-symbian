@@ -14,7 +14,7 @@
 
 #include "native_heap.h"
 
-namespace sm3dl::gpu::warmup {
+namespace ctr::gpu::warmup {
 
 // A program takes the 808 up to 70 ms, so this many take over a minute.
 constexpr unsigned kMaxPrograms = 1200;
@@ -176,7 +176,7 @@ inline bool Decode(std::string_view bytes, std::string_view build,
 inline constexpr std::string_view kShippedBuild = "collected";
 
 int Read(Bytes& bytes);
-int ReadShipped(Bytes& bytes);  // E:\\sm3dl\\programs.bin
+int ReadShipped(Bytes& bytes);  // E:\<game>\programs.bin
 int Write(const Bytes& bytes);
 
-}  // namespace sm3dl::gpu::warmup
+}  // namespace ctr::gpu::warmup

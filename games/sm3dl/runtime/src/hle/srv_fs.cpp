@@ -1,4 +1,4 @@
-// fs:USER. Archive 3 (SelfNCCH) serves E:\sm3dl\romfs.bin, the RomFS image
+// fs:USER. Archive 3 (SelfNCCH) serves E:\<game>\romfs.bin, the RomFS image
 // from IVFC level 3 on. SaveData lives under the process private path on drive E.
 
 #include <e32debug.h>
@@ -6,11 +6,12 @@
 
 #include <cstring>
 
+#include "game.h"
 #include "gpu/perf_stats.h"
 #include "hle/ipc.h"
 #include "runtime.h"
 
-namespace sm3dl {
+namespace ctr {
 
 namespace {
 
@@ -44,7 +45,7 @@ constexpr uint32_t kResultPathNotFound = 0xC8804471;
 constexpr uint32_t kResultFileAlreadyExists = 0xC82044B4;
 constexpr uint32_t kResultDirectoryAlreadyExists = 0xC82044B9;
 
-_LIT(KRomFsPath, "E:\\sm3dl\\romfs.bin");
+WIDE_LIT(KRomFsPath, GAME_DIR, "romfs.bin");
 TFileName gSaveRoot;
 TFileName gMiiRoot;  // shared extdata F000000B
 
@@ -73,7 +74,7 @@ void OpenRomFs() {
     error = gRomFs.Size(size);
   }
   if (error != KErrNone) {
-    Fatal("cannot open E:\\sm3dl\\romfs.bin", error);
+    Fatal("cannot open " GAME_DIR "romfs.bin", error);
   }
   gRomFsSize = size;
 }
@@ -93,7 +94,7 @@ class RomFsFile : public Service {
         auto* buffer = reinterpret_cast<TUint8*>(cmd[5]);
         if ((descriptor & 0xF) != 0xC || descriptor >> 4 != size ||
             offset < 0 || offset + size > gRomFsSize) {
-          RDebug::Printf("SM3DL fs read off=0x%x%08x size=0x%x desc=0x%x",
+          RDebug::Printf(GAME_TAG " fs read off=0x%x%08x size=0x%x desc=0x%x",
                          cmd[2], cmd[1], size, descriptor);
           Fatal("bad RomFS read", descriptor);
         }
@@ -166,7 +167,7 @@ class RomFsFile : public Service {
           Lock();
         }
         if (error != KErrNone || static_cast<uint32_t>(got) != size) {
-          RDebug::Printf("SM3DL fs read off=0x%x%08x size=0x%x got=%d",
+          RDebug::Printf(GAME_TAG " fs read off=0x%x%08x size=0x%x got=%d",
                          cmd[2], cmd[1], size, got);
           Fatal("RomFS read failed", error);
         }
@@ -205,7 +206,7 @@ class RomFsFile : public Service {
 
 RomFsFile gRomFsFile;
 
-// A small file of E:\\sm3dl served from memory.
+// A small file of E:\<game> served from memory.
 class MemoryFile : public Service {
  public:
   MemoryFile() : Service("fs:memory-file") {}
@@ -223,7 +224,7 @@ class MemoryFile : public Service {
       error = file.Read(to);
     }
     if (error != KErrNone) {
-      RDebug::Print(_L("SM3DL fs cannot read %S"), &path);
+      RDebug::Print(WIDE_L(GAME_TAG, " fs cannot read %S"), &path);
       Fatal("missing game data file", error);
     }
     file.Close();
@@ -282,7 +283,7 @@ bool SaveFormatted() {
     return false;
   }
   if (error != KErrNone || !entry.IsDir()) {
-    RDebug::Print(_L("SM3DL fs invalid SaveData directory %S"), &dir);
+    RDebug::Print(WIDE_L(GAME_TAG, " fs invalid SaveData directory %S"), &dir);
     Fatal("inspect SaveData directory", error ? error : KErrBadName);
   }
   return true;
@@ -303,7 +304,7 @@ void PrepareSaveRoot() {
   gMiiRoot = gSaveRoot;
   gSaveRoot.Append(_L("save\\"));
   gMiiRoot.Append(_L("mii\\"));
-  RDebug::Print(_L("SM3DL fs SaveData root %S"), &gSaveRoot);
+  RDebug::Print(WIDE_L(GAME_TAG, " fs SaveData root %S"), &gSaveRoot);
 }
 
 // The parameters the game formatted its SaveData with, kept next to the
@@ -380,7 +381,7 @@ void SavePath(const TFileName& root, uint32_t type, uint32_t size,
     out.Append(c);
     previous = c;
   }
-  RDebug::Print(_L("SM3DL fs save path %S"), &out);
+  RDebug::Print(WIDE_L(GAME_TAG, " fs save path %S"), &out);
 }
 
 uint32_t ResultFor(TInt error) {
@@ -570,7 +571,7 @@ Service* SelfNcchFile(uint32_t type, uint32_t size, const uint32_t* path) {
     const auto* name = reinterpret_cast<const char*>(path + 1);
     for (int i = 0; path[0] == kNcchFileExeFs && i < 3; ++i) {
       if (std::strncmp(name, kExeFsNames[i], 8) == 0) {
-        TFileName file = _L("E:\\sm3dl\\exefs_");
+        TFileName file = WIDE_L(GAME_DIR, "exefs_");
         for (const char* c = kExeFsNames[i]; *c; ++c) file.Append(*c);
         file.Append(_L(".bin"));
         gExeFs[i].Load(file);
@@ -578,7 +579,7 @@ Service* SelfNcchFile(uint32_t type, uint32_t size, const uint32_t* path) {
       }
     }
   }
-  RDebug::Printf("SM3DL fs SelfNCCH file path type=%u size=%u first=0x%x %x %x",
+  RDebug::Printf(GAME_TAG " fs SelfNCCH file path type=%u size=%u first=0x%x %x %x",
                  type, size, size >= 12 ? path[0] : 0, size >= 12 ? path[1] : 0,
                  size >= 12 ? path[2] : 0);
   Fatal("unsupported SelfNCCH file path", type);
@@ -609,10 +610,10 @@ class FsUser : public Service {
         if (cmd[2] == kArchiveNcch) {
           const auto* id = reinterpret_cast<const uint32_t*>(cmd[10]);
           if (id[0] != kMiiDataTitleLow || id[1] != kSystemDataTitleHigh) {
-            RDebug::Printf("SM3DL fs title %08x%08x", id[1], id[0]);
+            RDebug::Printf(GAME_TAG " fs title %08x%08x", id[1], id[0]);
             Fatal("unsupported system title", id[0]);
           }
-          gMiiRomFs.Load(_L("E:\\sm3dl\\mii.romfs"));
+          gMiiRomFs.Load(WIDE_L(GAME_DIR, "mii.romfs"));
           cmd[0] = Header(0x803, 1, 2);
           cmd[1] = kResultSuccess;
           cmd[2] = kMoveHandleDesc;
@@ -620,7 +621,7 @@ class FsUser : public Service {
           return;
         }
         if (cmd[2] != kArchiveSelfNcch) {
-          RDebug::Printf("SM3DL fs OpenFileDirectly archive=0x%x", cmd[2]);
+          RDebug::Printf(GAME_TAG " fs OpenFileDirectly archive=0x%x", cmd[2]);
           Fatal("unsupported archive", cmd[2]);
         }
         Service* file = SelfNcchFile(
@@ -652,7 +653,7 @@ class FsUser : public Service {
           }
           handle = kMiiExtDataArchiveHandle;
         } else if (cmd[1] != kArchiveSelfNcch) {
-          RDebug::Printf("SM3DL fs OpenArchive archive=0x%x path type=%u",
+          RDebug::Printf(GAME_TAG " fs OpenArchive archive=0x%x path type=%u",
                          cmd[1], cmd[2]);
           Fatal("unsupported archive", cmd[1]);
         }
@@ -678,7 +679,7 @@ class FsUser : public Service {
           // {blocks, directories, files, buckets x2, duplicate data}
           const uint32_t* p = cmd + (cmd[0] >> 16 == 0x084C ? 4 : 1);
           WriteFormatInfo({p[0] * kSaveBlockSize, p[1], p[2], p[5] & 0xFF});
-          RDebug::Printf("SM3DL fs SaveData formatted: %u blocks, %u dirs, %u files",
+          RDebug::Printf(GAME_TAG " fs SaveData formatted: %u blocks, %u dirs, %u files",
                          p[0], p[1], p[2]);
         }
         cmd[0] = Header(cmd[0] >> 16, 1, 0);
@@ -830,4 +831,4 @@ Service* NewFsService() {
   return new FsUser;
 }
 
-}  // namespace sm3dl
+}  // namespace ctr

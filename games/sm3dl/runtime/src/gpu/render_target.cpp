@@ -1,6 +1,7 @@
 // Color and depth buffers of the game as framebuffer objects, and the display
 // buffers that show them.
 
+#include "game.h"
 #include "gpu/renderer_internal.h"
 
 #include <algorithm>
@@ -8,7 +9,7 @@
 #include "gpu/gpu.h"
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 bool gBottomVisible = false;
 
@@ -142,7 +143,7 @@ Target& GetTarget(const uint32_t* regs) {
   t.depth_format = depth_format;
   AllocateDepth(t);
   AddImage(t);
-  RDebug::Printf("SM3DL gpu target %ux%u (fb %ux%u) color 0x%08x format %u depth 0x%08x format %u",
+  RDebug::Printf(GAME_TAG " gpu target %ux%u (fb %ux%u) color 0x%08x format %u depth 0x%08x format %u",
                  width, height, t.fb_width, t.fb_height,
                  regs[kRegColorBufferLoc] << 3, color_format,
                  regs[kRegDepthBufferLoc] << 3, depth_format);
@@ -249,7 +250,7 @@ bool TransferFromTarget(const uint32_t* command) {
     }
     const uint32_t lines = command[4] >> 16;
     if (offset % line_bytes || start + lines > t.height) {
-      RDebug::Printf("SM3DL gpu transfer %08x %08x %08x %08x flags %08x",
+      RDebug::Printf(GAME_TAG " gpu transfer %08x %08x %08x %08x flags %08x",
                      command[1], command[2], command[3], command[4], command[5]);
       Fatal("transfer from part of a render target", offset);
     }
@@ -263,7 +264,7 @@ bool TransferFromTarget(const uint32_t* command) {
       *alias = shown;
       return true;
     }
-    RDebug::Printf("SM3DL gpu display buffer 0x%08x shows target 0x%08x (%ux%u) lines %u+%u flags 0x%x",
+    RDebug::Printf(GAME_TAG " gpu display buffer 0x%08x shows target 0x%08x (%ux%u) lines %u+%u flags 0x%x",
                    command[2], command[1], t.width, t.height, start, lines,
                    command[5]);
     gAliases.push_back(shown);
@@ -296,4 +297,4 @@ bool DisplayAlias(uint32_t addr, GLuint* texture, bool* flipped,
   return false;
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

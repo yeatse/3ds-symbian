@@ -6,7 +6,7 @@
 
 #include "native_heap.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 constexpr bool CacheIndexRange(std::uintptr_t addr, std::uint32_t count,
                                bool shorts) {
@@ -320,4 +320,4 @@ struct IndexSnapshot {
   }
 };
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 namespace {
 
 using std::uint32_t;
@@ -601,4 +601,4 @@ Coverage ClassifyClip(const float clip[4][4], std::uint32_t small_px, FogPlane* 
   return area < static_cast<float>(small_px) ? Coverage::Small : Coverage::Visible;
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

@@ -9,7 +9,7 @@
 
 #include "gpu/vshader_trans.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 struct DerivedRows {
   static constexpr std::uint32_t kMaxRows = 24, kMaxSteps = 128;
@@ -118,4 +118,4 @@ struct DerivedRows {
   }
 };
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

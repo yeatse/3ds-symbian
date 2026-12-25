@@ -1,14 +1,15 @@
-// fs:USER. Archive 3 (SelfNCCH) serves E:\oot3d\romfs.bin, the RomFS image
+// fs:USER. Archive 3 (SelfNCCH) serves E:\<game>\romfs.bin, the RomFS image
 // from IVFC level 3 on. SaveData lives under the process private path on drive E.
 
 #include <e32debug.h>
 #include <f32file.h>
 
+#include "game.h"
 #include "gpu/perf_stats.h"
 #include "hle/ipc.h"
 #include "runtime.h"
 
-namespace oot3d {
+namespace ctr {
 
 namespace {
 
@@ -32,7 +33,7 @@ constexpr uint32_t kResultPathNotFound = 0xC8804471;
 constexpr uint32_t kResultFileAlreadyExists = 0xC82044B4;
 constexpr uint32_t kResultDirectoryAlreadyExists = 0xC82044B9;
 
-_LIT(KRomFsPath, "E:\\oot3d\\romfs.bin");
+WIDE_LIT(KRomFsPath, GAME_DIR, "romfs.bin");
 TFileName gSaveRoot;
 
 constexpr uint32_t kRomCacheSize = 65536;
@@ -60,7 +61,7 @@ void OpenRomFs() {
     error = gRomFs.Size(size);
   }
   if (error != KErrNone) {
-    Fatal("cannot open E:\\oot3d\\romfs.bin", error);
+    Fatal("cannot open " GAME_DIR "romfs.bin", error);
   }
   gRomFsSize = size;
 }
@@ -80,7 +81,7 @@ class RomFsFile : public Service {
         auto* buffer = reinterpret_cast<TUint8*>(cmd[5]);
         if ((descriptor & 0xF) != 0xC || descriptor >> 4 != size ||
             offset < 0 || offset + size > gRomFsSize) {
-          RDebug::Printf("OOT3D fs read off=0x%x%08x size=0x%x desc=0x%x",
+          RDebug::Printf(GAME_TAG " fs read off=0x%x%08x size=0x%x desc=0x%x",
                          cmd[2], cmd[1], size, descriptor);
           Fatal("bad RomFS read", descriptor);
         }
@@ -153,7 +154,7 @@ class RomFsFile : public Service {
           Lock();
         }
         if (error != KErrNone || static_cast<uint32_t>(got) != size) {
-          RDebug::Printf("OOT3D fs read off=0x%x%08x size=0x%x got=%d",
+          RDebug::Printf(GAME_TAG " fs read off=0x%x%08x size=0x%x got=%d",
                          cmd[2], cmd[1], size, got);
           Fatal("RomFS read failed", error);
         }
@@ -190,7 +191,7 @@ bool SaveFormatted() {
     return false;
   }
   if (error != KErrNone || !entry.IsDir()) {
-    RDebug::Print(_L("OOT3D fs invalid SaveData directory %S"), &dir);
+    RDebug::Print(WIDE_L(GAME_TAG, " fs invalid SaveData directory %S"), &dir);
     Fatal("inspect SaveData directory", error ? error : KErrBadName);
   }
   return true;
@@ -209,7 +210,7 @@ void PrepareSaveRoot() {
   gSaveRoot = _L("E:");
   gSaveRoot.Append(path);
   gSaveRoot.Append(_L("save\\"));
-  RDebug::Print(_L("OOT3D fs SaveData root %S"), &gSaveRoot);
+  RDebug::Print(WIDE_L(GAME_TAG, " fs SaveData root %S"), &gSaveRoot);
 }
 
 // Resolve guest paths relative to the private archive.
@@ -239,7 +240,7 @@ void SavePath(uint32_t type, uint32_t size, uint32_t address, TFileName& out) {
     out.Append(c);
     previous = c;
   }
-  RDebug::Print(_L("OOT3D fs save path %S"), &out);
+  RDebug::Print(WIDE_L(GAME_TAG, " fs save path %S"), &out);
 }
 
 uint32_t ResultFor(TInt error) {
@@ -338,7 +339,7 @@ class SaveFile : public Service {
 
 void CheckRomFsPath(uint32_t type, uint32_t size, const uint32_t* path) {
   if (type != kPathBinary || size != 12 || path[0] != kNcchFileRomFs) {
-    RDebug::Printf("OOT3D fs SelfNCCH file path type=%u size=%u first=0x%x",
+    RDebug::Printf(GAME_TAG " fs SelfNCCH file path type=%u size=%u first=0x%x",
                    type, size, size >= 4 ? path[0] : 0);
     Fatal("unsupported SelfNCCH file path", type);
   }
@@ -367,7 +368,7 @@ class FsUser : public Service {
         return;
       case 0x0803: {  // OpenFileDirectly
         if (cmd[2] != kArchiveSelfNcch) {
-          RDebug::Printf("OOT3D fs OpenFileDirectly archive=0x%x", cmd[2]);
+          RDebug::Printf(GAME_TAG " fs OpenFileDirectly archive=0x%x", cmd[2]);
           Fatal("unsupported archive", cmd[2]);
         }
         CheckRomFsPath(cmd[5], cmd[6],
@@ -388,7 +389,7 @@ class FsUser : public Service {
           }
           handle = kSaveDataArchiveHandle;
         } else if (cmd[1] != kArchiveSelfNcch) {
-          RDebug::Printf("OOT3D fs OpenArchive archive=0x%x path type=%u",
+          RDebug::Printf(GAME_TAG " fs OpenArchive archive=0x%x path type=%u",
                          cmd[1], cmd[2]);
           Fatal("unsupported archive", cmd[1]);
         }
@@ -410,7 +411,7 @@ class FsUser : public Service {
         if (const TInt error = gFs.MkDirAll(gSaveRoot); error != KErrNone) {
           Fatal("cannot create private SaveData", error);
         }
-        RDebug::Printf("OOT3D fs SaveData formatted");
+        RDebug::Printf(GAME_TAG " fs SaveData formatted");
         cmd[0] = Header(cmd[0] >> 16, 1, 0);
         cmd[1] = kResultSuccess;
         return;
@@ -530,4 +531,4 @@ Service* NewFsService() {
   return new FsUser;
 }
 
-}  // namespace oot3d
+}  // namespace ctr

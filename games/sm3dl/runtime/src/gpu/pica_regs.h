@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 inline constexpr std::uint32_t kRegCount = 0x300;
 
@@ -155,4 +155,4 @@ void LoadLightTable(std::uint32_t table);
 // float1.7.16 to float.
 float Float24(std::uint32_t value);
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

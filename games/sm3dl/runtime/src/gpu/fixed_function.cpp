@@ -4,7 +4,7 @@
 
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 GlStateCache gGl;
 
@@ -287,4 +287,4 @@ bool OrderIndependent(const uint32_t* regs) {
          (func == 4 || func == 6);
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

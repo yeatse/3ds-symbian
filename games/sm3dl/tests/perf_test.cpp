@@ -29,18 +29,18 @@ void TestIniParser() {
       "  show_fps=2\r\n"
       "bad=abc\n";
   int v = 99;
-  assert(sm3dl::ParseIniInt(ini, sizeof(ini) - 1, "show_fps", &v));
+  assert(ctr::ParseIniInt(ini, sizeof(ini) - 1, "show_fps", &v));
   assert(v == 2);
-  assert(sm3dl::ParseIniInt(ini, sizeof(ini) - 1, "perf_log", &v));
+  assert(ctr::ParseIniInt(ini, sizeof(ini) - 1, "perf_log", &v));
   assert(v == -2);
-  assert(!sm3dl::ParseIniInt(ini, sizeof(ini) - 1, "bad", &v));
+  assert(!ctr::ParseIniInt(ini, sizeof(ini) - 1, "bad", &v));
   assert(v == -2);
-  assert(!sm3dl::ParseIniInt(ini, sizeof(ini) - 1, "missing", &v));
+  assert(!ctr::ParseIniInt(ini, sizeof(ini) - 1, "missing", &v));
   assert(v == -2);
 }
 
 void TestHud() {
-  sm3dl::gpu::PerfWindow s;
+  ctr::gpu::PerfWindow s;
   auto& c = s.counters;
   s.sec_ms = 1000;
   s.uptime_ms = 5000;
@@ -55,31 +55,31 @@ void TestHud() {
 
   char l1[64]{};
   char l2[64]{};
-  sm3dl::gpu::FormatHudLines(s, 1, l1, sizeof(l1), l2, sizeof(l2));
+  ctr::gpu::FormatHudLines(s, 1, l1, sizeof(l1), l2, sizeof(l2));
   assert(std::string(l1) == "20.0 FPS  50MS");
   assert(std::string(l2).empty());
 
-  sm3dl::gpu::FormatHudLines(s, 2, l1, sizeof(l1), l2, sizeof(l2));
+  ctr::gpu::FormatHudLines(s, 2, l1, sizeof(l1), l2, sizeof(l2));
   assert(std::string(l1) == "20.0 FPS 50MS D:90 V:21K");
   assert(std::string(l2) == "CMD:11 SWP:8 CPU:89%");
 
   s.total_cpu_pct = -1;
   c.verts = 5000;  // 250/frame (<1K)
-  sm3dl::gpu::FormatHudLines(s, 2, l1, sizeof(l1), l2, sizeof(l2));
+  ctr::gpu::FormatHudLines(s, 2, l1, sizeof(l1), l2, sizeof(l2));
   assert(std::string(l1) == "20.0 FPS 50MS D:90 V:250");
   assert(std::string(l2) == "CMD:11 SWP:8 CPU:--");
 
   s.sec_ms = 0;
   s.frames = 0;
-  sm3dl::gpu::FormatHudLines(s, 1, l1, sizeof(l1), l2, sizeof(l2));
+  ctr::gpu::FormatHudLines(s, 1, l1, sizeof(l1), l2, sizeof(l2));
   assert(std::string(l1) == "0.0 FPS  0MS");
 
-  using sm3dl::gpu::DrawTiming;
-  assert(!DrawTiming(0) && !DrawTiming(1) && DrawTiming(2));
+  using ctr::gpu::DrawTiming;
+  assert(!DrawTiming(2, 0) && !DrawTiming(2, 1) && DrawTiming(2, 2));
 }
 
 void TestCsv() {
-  sm3dl::gpu::PerfWindow s;
+  ctr::gpu::PerfWindow s;
   s.sec_ms = 1000;
   s.frames = 25;
   s.counters.cmd_lists = 1;
@@ -87,12 +87,12 @@ void TestCsv() {
   s.shared.fs_reads = 3;
   s.dsp_mixes = 205;
   s.gauges.unfocused = 4;
-  sm3dl::gpu::PerfCounters sum;
+  ctr::gpu::PerfCounters sum;
   sum.Add(s.counters);
   sum.Add(s.counters);
   assert(sum.cmd_lists == 2 && sum.draw_us == 4);
 
-  const std::string header = sm3dl::gpu::PerfCsvHeader();
+  const std::string header = ctr::gpu::PerfCsvHeader();
   assert(header.starts_with("uptime_ms,sec_ms,frames,fps,draw_timing,"));
   assert(header.find(",first_draw_us,first_check_us,warm_check_us,repeats,const_calls,const_rows,") != std::string::npos);
   assert(header.find(",draw_us,fs_reads,") != std::string::npos);
@@ -103,25 +103,25 @@ void TestCsv() {
                        "program_hash_hits"}) {
     assert(header.find(retired) == std::string::npos);
   }
-  char row[sm3dl::gpu::kPerfCsvRowMax];
-  const int n = sm3dl::gpu::FormatPerfCsvRow(s, row, sizeof(row));
+  char row[ctr::gpu::kPerfCsvRowMax];
+  const int n = ctr::gpu::FormatPerfCsvRow(s, row, sizeof(row));
   assert(n > 0 && row[n - 1] == '\n' && !row[n]);
   const std::string text = row;
   assert(text.starts_with("0,1000,25,25.0,1,-1,-1,-1,-1,205,1,0,"));
   assert(text.find(",2,3,") != std::string::npos && text.ends_with(",4,0\n"));
   assert(CountCommas(header.c_str()) == CountCommas(row));
-  assert(!sm3dl::gpu::FormatPerfCsvRow(s, row, 64));
+  assert(!ctr::gpu::FormatPerfCsvRow(s, row, 64));
   // Every column at its widest still fits the runtime's buffer.
   s.uptime_ms = s.frames = s.dsp_mixes = ~0u;
   s.sec_ms = 1;
   std::memset(&s.counters, 0xFF, sizeof(s.counters));
   std::memset(&s.shared, 0xFF, sizeof(s.shared));
   std::memset(&s.gauges, 0xFF, sizeof(s.gauges));
-  assert(sm3dl::gpu::FormatPerfCsvRow(s, row, sizeof(row)) > 0);
+  assert(ctr::gpu::FormatPerfCsvRow(s, row, sizeof(row)) > 0);
 }
 
 void TestPaletteUpload() {
-  using namespace sm3dl::gpu;
+  using namespace ctr::gpu;
   using Spans = std::vector<std::pair<int, int>>;
   // Skinned: named rows 0, 1, 90 and 93, and the bones.
   const std::string skinned =
@@ -179,7 +179,7 @@ void TestPaletteUpload() {
 }
 
 void TestWarmup() {
-  using namespace sm3dl::gpu::warmup;
+  using namespace ctr::gpu::warmup;
   DrawState state{};
   state.blend = 1;
   state.blend_func[1] = 0x303;
@@ -239,7 +239,7 @@ void TestWarmup() {
 }
 
 void TestStallBatch() {
-  using namespace sm3dl::stall;
+  using namespace ctr::stall;
   static_assert(Threshold(32768, 2000) == 66);
   static_assert(Threshold(32768, 15000) == 492);
   static_assert(Threshold(1000000, 15000) == 15000);
@@ -260,19 +260,19 @@ void TestStallBatch() {
 
 void TestHudVertices() {
   float buf[96 * 6 * 4]{};
-  assert(sm3dl::gpu::BuildHudVertices("", "", false, buf, 96) == 0);
-  const int verts = sm3dl::gpu::BuildHudVertices("20.0 FPS  50MS", "", false,
+  assert(ctr::gpu::BuildHudVertices("", "", false, buf, 96) == 0);
+  const int verts = ctr::gpu::BuildHudVertices("20.0 FPS  50MS", "", false,
                                                  buf, 96);
   // 1 backdrop quad + 11 non-space glyphs ("20.0", "FPS", "50MS") = 12 * 6 = 72.
   assert(verts == 72);
-  const int capped = sm3dl::gpu::BuildHudVertices(
+  const int capped = ctr::gpu::BuildHudVertices(
       "20.0 FPS 50MS D:90 V:21K", "CMD:11 SWP:8 CPU:89%", true, buf,
       10);
   assert(capped == 60);
-  assert(sm3dl::gpu::HudGlyphCell('A') == 11);
-  assert(sm3dl::gpu::HudGlyphCell('z') == 36);
-  assert(sm3dl::gpu::HudGlyphCell('+') == 42);
-  assert(sm3dl::gpu::HudGlyphCell(' ') == -1);
+  assert(ctr::gpu::HudGlyphCell('A') == 11);
+  assert(ctr::gpu::HudGlyphCell('z') == 36);
+  assert(ctr::gpu::HudGlyphCell('+') == 42);
+  assert(ctr::gpu::HudGlyphCell(' ') == -1);
 }
 
 }  // namespace

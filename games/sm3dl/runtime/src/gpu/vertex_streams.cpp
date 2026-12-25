@@ -11,7 +11,7 @@
 #include "gpu/perf_stats.h"
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -661,4 +661,4 @@ uint32_t BindClusters(ElementBuffer& entry, const PicaState& state, const DrawPl
   return 1;
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

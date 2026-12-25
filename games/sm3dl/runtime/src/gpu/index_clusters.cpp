@@ -4,7 +4,7 @@
 
 #include <cmath>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 namespace {
 
 using std::uint32_t;
@@ -226,4 +226,4 @@ uint32_t Visible(const std::vector<IndexClusters::Box>& boxes,
 }
 
 }  // namespace
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

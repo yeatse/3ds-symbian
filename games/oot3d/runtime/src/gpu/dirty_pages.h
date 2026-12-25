@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 // GPU thread only. Page aliases conservatively invalidate both ranges.
 class DirtyPages {
@@ -107,4 +107,4 @@ struct Validation {
   }
 };
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

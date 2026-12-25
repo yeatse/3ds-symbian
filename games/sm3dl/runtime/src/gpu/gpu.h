@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 // Keeps to the 808's GL limits, so that its shaders come out the same on the
 // desktop, and writes every program drawn to the cache file as it goes.
@@ -99,4 +99,4 @@ void TextureCopy(const uint32_t* command);
 // Walks a PICA command list. Runs on the GPU thread.
 void RunCommandList(uint32_t addr, uint32_t size);
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

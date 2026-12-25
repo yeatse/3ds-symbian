@@ -5,7 +5,7 @@
 
 #include "gpu/pica_regs.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 struct Vec4 {
   float v[4];
 };
@@ -25,4 +25,4 @@ void ExpandGeometry(const PicaState& state, const Attribute* attrs,
                     const std::uint8_t* indices, bool shorts,
                     std::uint32_t first, std::uint32_t count,
                     std::vector<Emitted>& triangles);
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

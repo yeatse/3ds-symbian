@@ -3,6 +3,7 @@
 // are inlined, uniform branches are resolved from the key, conditional
 // forward jumps become if blocks.
 
+#include "game.h"
 #include "gpu/vshader_trans.h"
 
 #include "gpu/lighting.h"
@@ -17,7 +18,7 @@
 
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -770,7 +771,7 @@ vec4 picaMul(vec4 a, vec4 b) {
         }
         return;
       default:
-        RDebug::Printf("SM3DL vs unsupported opcode 0x%02x word 0x%08x", op, word);
+        RDebug::Printf(GAME_TAG " vs unsupported opcode 0x%02x word 0x%08x", op, word);
         Fatal("unsupported vertex shader instruction", word);
     }
   }
@@ -888,7 +889,7 @@ vec4 picaMul(vec4 a, vec4 b) {
               break;
             }
             if (dest <= pc || dest > end) {
-              RDebug::Printf("SM3DL vs jump at %u to %u, scope end %u", pc, dest, end);
+              RDebug::Printf(GAME_TAG " vs jump at %u to %u, scope end %u", pc, dest, end);
               Fatal("vertex shader jump leaves its scope", word);
             }
             if (op == kJmpu) {
@@ -915,7 +916,7 @@ vec4 picaMul(vec4 a, vec4 b) {
               Compare(depth, word);
               break;
             }
-            RDebug::Printf("SM3DL vs unsupported opcode 0x%02x at %u", op, pc);
+            RDebug::Printf(GAME_TAG " vs unsupported opcode 0x%02x at %u", op, pc);
             Fatal("unsupported vertex shader instruction", word);
         }
       }
@@ -1499,4 +1500,4 @@ string TranslateVertexShader(const VertexShaderKey& key, VertexConstants* consta
   return Translator(key).Run(constants, tail);
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

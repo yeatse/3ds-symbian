@@ -24,15 +24,15 @@
 #include "gpu/vertex_specializer.h"
 #include "gpu/vshader_trans.h"
 
-namespace sm3dl {
+namespace ctr {
 [[noreturn]] void Fatal(const char*, std::uint32_t) {
   std::abort();
 }
-}  // namespace sm3dl
+}  // namespace ctr
 
-using namespace sm3dl::gpu;
+using namespace ctr::gpu;
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 std::uint32_t cmd[130]{};
 
 std::uint8_t* GuestPointer(std::uint32_t addr, std::uint32_t size) {
@@ -49,7 +49,7 @@ void Draw(const PicaState&, bool) {
   std::abort();
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu
 
 void Uploads() {
   auto write = [](std::uint32_t id, std::uint32_t word) {

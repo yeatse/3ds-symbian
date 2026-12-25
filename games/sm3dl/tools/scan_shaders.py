@@ -21,9 +21,10 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
-from gpu_limits import problems
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parents[1] / "common/tools"))
+
+from gpu_limits import problems  # noqa: E402
 
 
 def yaz0(data: bytes) -> bytes:
@@ -108,11 +109,12 @@ def build(directory: Path) -> Path:
     (directory / "e32debug.h").write_text(
         "struct RDebug { static void Printf(const char*,...){} };\n")
     (directory / "runtime.h").write_text(
-        "#include <cstdint>\nnamespace sm3dl {"
+        "#include <cstdint>\nnamespace ctr {"
         "[[noreturn]] void Fatal(const char*,std::uint32_t); }\n")
     names = ("vshader_trans", "vertex_specializer", "lighting", "fog_table",
              "position_bound")
     subprocess.run(["c++", "-std=c++20", "-O2", f"-I{directory}", f"-I{ROOT / 'runtime/src'}",
+                    f"-I{ROOT.parents[1] / 'common/src'}",
                     ROOT / "tools/shader_scan.cpp", *(gpu / f"{n}.cpp" for n in names),
                     "-o", directory / "shader_scan"], check=True)
     return directory / "shader_scan"

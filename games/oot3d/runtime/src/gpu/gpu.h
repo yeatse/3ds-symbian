@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 using std::uint32_t;
 using std::uint8_t;
@@ -95,4 +95,4 @@ void TextureCopy(const uint32_t* command);
 // Walks a PICA command list. Runs on the GPU thread.
 void RunCommandList(uint32_t addr, uint32_t size);
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

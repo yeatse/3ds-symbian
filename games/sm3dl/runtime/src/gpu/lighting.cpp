@@ -7,7 +7,7 @@
 #include "gpu/vshader_trans.h"
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 using std::string;
 using std::uint32_t;
 
@@ -360,4 +360,4 @@ float LightScale(uint32_t scale_register, unsigned slot) {
   if (scale == 4 || scale == 5) Fatal("invalid light LUT scale", slot);
   return kFactors[scale];
 }
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

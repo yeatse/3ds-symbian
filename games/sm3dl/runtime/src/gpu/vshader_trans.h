@@ -9,7 +9,7 @@
 
 #include "gpu/lighting.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 inline constexpr std::uint32_t kShaderCodeWords = 4096;
 inline constexpr std::uint32_t kSwizzleWords = 128;
@@ -76,4 +76,4 @@ std::string TranslateVertexShader(const VertexShaderKey& key,
                                   VertexConstants* constants = nullptr,
                                   const VertexTail& tail = {kAllVaryings, {}, {}, {}});
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

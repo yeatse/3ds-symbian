@@ -1,8 +1,9 @@
+#include "game.h"
 #include "gpu/program_warmup.h"
 
 #include <f32file.h>
 
-namespace sm3dl::gpu::warmup {
+namespace ctr::gpu::warmup {
 
 namespace {
 
@@ -63,7 +64,7 @@ int ReadShipped(Bytes& bytes) {
   if (err != KErrNone) {
     return err;
   }
-  err = ReadAll(fs, _L("E:\\sm3dl\\programs.bin"), bytes);
+  err = ReadAll(fs, WIDE_L(GAME_DIR, "programs.bin"), bytes);
   fs.Close();
   return err;
 }
@@ -103,4 +104,4 @@ int Write(const Bytes& bytes) {
   return err;
 }
 
-}  // namespace sm3dl::gpu::warmup
+}  // namespace ctr::gpu::warmup

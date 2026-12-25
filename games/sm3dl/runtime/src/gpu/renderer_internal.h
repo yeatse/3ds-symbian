@@ -9,6 +9,7 @@
 
 #include <e32debug.h>
 
+#include "game.h"
 #include "gpu/constant_upload.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/fog_table.h"
@@ -22,7 +23,7 @@
 #include "gpu/vertex_cache.h"
 #include "gpu/vshader_trans.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 using std::uint32_t;
 
@@ -33,7 +34,7 @@ inline uint32_t Bits(uint32_t v, uint32_t pos, uint32_t len) {
 inline void LogOnce(bool* logged, const char* what, uint32_t value) {
   if (!*logged) {
     *logged = true;
-    RDebug::Printf("SM3DL gpu %s 0x%x", what, value);
+    RDebug::Printf(GAME_TAG " gpu %s 0x%x", what, value);
   }
 }
 
@@ -415,4 +416,4 @@ void TrackElements(ElementBuffer* tracked, bool buffered, const uint8_t* indices
 uint32_t BindClusters(ElementBuffer& entry, const PicaState& state, const DrawPlan& plan,
                       bool triangles, IndexClusters::Range* ranges);
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

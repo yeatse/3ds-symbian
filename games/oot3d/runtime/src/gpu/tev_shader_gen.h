@@ -6,7 +6,7 @@
 
 #include "gpu/lighting.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 // The register state a fragment shader depends on; constants that change per
 // draw (TEV constant colors, buffer color, alpha reference) are uniforms.
@@ -38,4 +38,4 @@ std::uint32_t HashFragmentKey(const FragmentKey& key);
 // sampler2D u_tex0-u_tex2, sampler2D u_fog and vec3 u_fog_color. Varyings as written by TranslateVertexShader.
 std::string GenerateFragmentShader(const FragmentKey& key);
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

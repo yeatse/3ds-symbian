@@ -13,7 +13,7 @@
 #include "gpu/derived_rows.h"
 #include "gpu/vshader_trans.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 // The per-draw constants a program can read.
 struct DrawConstants {
@@ -70,4 +70,4 @@ struct SpecializedVertex {
 bool SpecializeVertex(const VertexShaderKey& key, const DrawConstants& draw,
                       std::uint32_t varyings, SpecializedVertex* out);
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

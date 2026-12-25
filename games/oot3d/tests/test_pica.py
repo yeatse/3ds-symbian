@@ -15,7 +15,7 @@ def test_generated_programs_and_geometry(tmp_path):
         "struct RDebug { static void Printf(const char*,...){} };\n"
     )
     (tmp_path / "runtime.h").write_text(
-        "#include <cstdint>\nnamespace oot3d {"
+        "#include <cstdint>\nnamespace ctr {"
         "[[noreturn]] void Fatal(const char*,std::uint32_t); }\n"
     )
     (tmp_path / "GLES2").mkdir()
@@ -28,6 +28,7 @@ def test_generated_programs_and_geometry(tmp_path):
             "-Werror",
             f"-I{tmp_path}",
             f"-I{src}",
+            f"-I{root.parents[1] / 'common/src'}",
             root / "tests/pica_test.cpp",
             src / "gpu/pica_cmd.cpp",
             src / "gpu/geometry.cpp",
@@ -73,7 +74,7 @@ extern "C" int memcmp(const void* a, const void* b, size_t n) {
 }
 
 extern "C" uint64_t Run(const uint8_t* data, uint32_t length) {
-  using namespace oot3d::gpu;
+  using namespace ctr::gpu;
   return VertexSnapshot::EqualRange(data, data + 8192, length)
              ? FastHash(data, length)
              : 0;
@@ -130,7 +131,7 @@ def test_gpu_armv6_etc1_detile(tmp_path):
 
 extern "C" void Run(const std::uint8_t* src, std::uint8_t* out,
                     std::uint32_t width, std::uint32_t height) {
-  oot3d::gpu::DetileEtc1Flipped(src, width, height, out);
+  ctr::gpu::DetileEtc1Flipped(src, width, height, out);
 }
 """)
     cxx, flags = dsp_arm_run.runtime_flags(build)

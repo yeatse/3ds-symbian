@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 inline constexpr std::uint32_t kRegCount = 0x300;
 
@@ -143,4 +143,4 @@ const PicaState& State();
 // float1.7.16 to float.
 float Float24(std::uint32_t value);
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

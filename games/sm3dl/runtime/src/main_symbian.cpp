@@ -5,14 +5,15 @@
 #include <e32std.h>
 
 #include "audio/audio_out.h"
+#include "cpu_profile.h"
+#include "crash_report.h"
+#include "game.h"
 #include "gpu/gpu.h"
 #include "gpu/perf_stats.h"
 #include "gpu/shader_dump.h"
 #include "hle/kernel.h"
 #include "hle/memory.h"
 #include "hle/svc_dispatch.h"
-#include "cpu_profile.h"
-#include "crash_report.h"
 #include "loader.h"
 #include "motion.h"
 #include "runtime.h"
@@ -25,9 +26,9 @@ constexpr TInt kSlotCount = 24;  // a level runs 17 guest threads
 }  // namespace
 
 int main() {
-  using namespace sm3dl;
+  using namespace ctr;
   WatchFaults();
-  RDebug::Printf("SM3DL runtime start");
+  RDebug::Printf(GAME_TAG " runtime start");
   LoaderConfig config;
   TInt err = ReadConfig(&config);
   if (err == KErrNone) {

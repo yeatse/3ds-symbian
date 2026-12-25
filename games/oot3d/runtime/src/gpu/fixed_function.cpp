@@ -4,7 +4,7 @@
 
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 GlStateCache gGl;
 
@@ -251,4 +251,4 @@ void SetFixedFunction(const uint32_t* regs, const Target& target) {
   }
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

@@ -18,7 +18,7 @@
 #include "controls.h"
 #include "cpu_profile.h"
 #include "end_key.h"
-#include "menu.h"
+#include "game.h"
 #include "gpu/dirty_pages.h"
 #include "gpu/gpu.h"
 #include "gpu/menu_overlay.h"
@@ -30,12 +30,13 @@
 #include "gpu/warmup_screen.h"
 #include "hle/kernel.h"
 #include "host_thread.h"
+#include "menu.h"
+#include "native_heap.h"
 #include "runtime.h"
 #include "symbian/api/display/gles_window_context.h"
 #include "symbian/api/display/window_surface.h"
-#include "native_heap.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -157,7 +158,7 @@ GpuMemory QueryGpuMemory() {
   const GpuMemory gpu_mem = QueryGpuMemory();
 
   RDebug::Printf(
-      "SM3DL FATAL gl %s err=%u (0x%04x) frame=%u draws=%u progs=%u cur=%u "
+      GAME_TAG " FATAL gl %s err=%u (0x%04x) frame=%u draws=%u progs=%u cur=%u "
       "key=%08x%08x c=%u cnt=%u max=%u",
       stage ? stage : "", static_cast<unsigned>(error),
       static_cast<unsigned>(error), static_cast<unsigned>(gFrames),
@@ -171,7 +172,7 @@ GpuMemory QueryGpuMemory() {
   char report[4096];
   int n = std::snprintf(
       report, sizeof(report),
-      "SM3DL GL_ERROR stage=%s err=%u (0x%04x) version=" SM3DL_VERSION "\n"
+      GAME_TAG " GL_ERROR stage=%s err=%u (0x%04x) version=" GAME_VERSION "\n"
       "uptime_us=%lld frames=%u draws=%u programs=%u targets=%u\n"
       "program=%u key=%08x%08x in=0x%x out=0x%x\n"
       "vs_bytes=%u fs_bytes=%u vs_dyn_reads=%u uniforms c=%u\n"
@@ -231,14 +232,14 @@ GpuMemory QueryGpuMemory() {
 
   RFs fs;
   if (fs.Connect() == KErrNone) {
-    _LIT(KFatalPath, "E:\\sm3dl\\fatal.txt");
+    WIDE_LIT(KFatalPath, GAME_DIR, "fatal.txt");
     WriteTextFile(fs, KFatalPath, report, static_cast<size_t>(len));
     if (info.vs_source) {
-      _LIT(KFailVert, "E:\\sm3dl\\fail_gl.vert");
+      WIDE_LIT(KFailVert, GAME_DIR, "fail_gl.vert");
       WriteTextFile(fs, KFailVert, info.vs_source, std::strlen(info.vs_source));
     }
     if (info.fs_source) {
-      _LIT(KFailFrag, "E:\\sm3dl\\fail_gl.frag");
+      WIDE_LIT(KFailFrag, GAME_DIR, "fail_gl.frag");
       WriteTextFile(fs, KFailFrag, info.fs_source, std::strlen(info.fs_source));
     }
     fs.Close();
@@ -258,14 +259,14 @@ GpuMemory QueryGpuMemory() {
 
 void Check(const absl::Status& status, const char* what) {
   if (!status.ok()) {
-    RDebug::Printf("SM3DL gpu %s: %.*s", what,
+    RDebug::Printf(GAME_TAG " gpu %s: %.*s", what,
                    static_cast<int>(status.message().size()),
                    status.message().data());
     Fatal(what, static_cast<uint32_t>(status.code()));
   }
 }
 
-// E:\sm3dl\events.log: End key, focus and close events with their times,
+// E:\<game>\events.log: End key, focus and close events with their times,
 // to learn what the phone does around the End key. Rare, so each line is
 // flushed.
 int64_t UptimeMs() {
@@ -281,8 +282,8 @@ void LogEvent(const char* what, int detail = 0) {
   if (failed) return;
   if (!open) {
     if (fs.Connect() != KErrNone ||
-        file.Replace(fs, _L("E:\\sm3dl\\events.log"), EFileWrite) != KErrNone) {
-      RDebug::Printf("SM3DL events.log could not be opened");
+        file.Replace(fs, WIDE_L(GAME_DIR, "events.log"), EFileWrite) != KErrNone) {
+      RDebug::Printf(GAME_TAG " events.log could not be opened");
       failed = true;
       return;
     }
@@ -334,7 +335,7 @@ void SetGamePriority(bool focused) {
   std::snprintf(line, sizeof(line), "priority from %d target %d rc %d actual",
                 int(before), int(target), int(error));
   LogEvent(line, actual);
-  RDebug::Printf("SM3DL %s %d", line, int(actual));
+  RDebug::Printf(GAME_TAG " %s %d", line, int(actual));
 }
 
 void RunCommand(const uint32_t* command, int64_t cpu0) {
@@ -436,7 +437,7 @@ GLuint Compile(GLenum type, const char* source) {
   if (!ok) {
     char log[512];
     glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-    RDebug::Printf("SM3DL gpu shader log: %s", log);
+    RDebug::Printf(GAME_TAG " gpu shader log: %s", log);
     Fatal("compile present shader", type);
   }
   return shader;
@@ -774,7 +775,7 @@ TInt GpuThread(TAny*) {
   start.UniversalTime();
   gStartUs = start.Int64();
   auto window = display::WindowSurface::CreateUnique(
-      "SM3DL", display::WindowSurfaceOptions{.multi_touch = true,
+      GAME_TAG, display::WindowSurfaceOptions{.multi_touch = true,
                                              .prefer_landscape = true});
   Check(window.status(), "create window");
   SetGamePriority(true);
@@ -790,7 +791,7 @@ TInt GpuThread(TAny*) {
   presenter->Init();
   auto size = (*context)->SurfaceSize();
   Check(size.status(), "surface size");
-  RDebug::Printf("SM3DL gpu window %dx%d", size->width, size->height);
+  RDebug::Printf(GAME_TAG " gpu window %dx%d", size->width, size->height);
   Layout layout;
   layout.Update(size->width, size->height);
   input::Controls controls;
@@ -811,7 +812,7 @@ TInt GpuThread(TAny*) {
       const absl::Status captured =
           (*window)->CaptureKey(key.scan_code, key.key_code, kKeyCapturePriority);
       if (!captured.ok()) {
-        RDebug::Printf("SM3DL %s key capture: %.*s", key.name,
+        RDebug::Printf(GAME_TAG " %s key capture: %.*s", key.name,
                        static_cast<int>(captured.message().size()), captured.message().data());
         char what[48];
         std::snprintf(what, sizeof(what), "%s capture refused", key.name);
@@ -1031,7 +1032,7 @@ TInt GpuThread(TAny*) {
           break;
         }
         case display::WindowInputKind::kCloseRequested:
-          RDebug::Printf("SM3DL window close requested");
+          RDebug::Printf(GAME_TAG " window close requested");
           LogEvent("close requested");
           quit();
           return KErrNone;
@@ -1066,7 +1067,7 @@ TInt GpuThread(TAny*) {
           size = (*context)->SurfaceSize();
           Check(size.status(), "surface size");
           layout.Update(size->width, size->height);
-          RDebug::Printf("SM3DL gpu window %dx%d", size->width, size->height);
+          RDebug::Printf(GAME_TAG " gpu window %dx%d", size->width, size->height);
           break;
         default:
           break;
@@ -1090,7 +1091,7 @@ void SetVideoActive(bool active) {
   }
   gVideoActive = active;
   const auto [before, target, actual, error] = ApplyGamePriority(false);
-  RDebug::Printf("SM3DL Y2R priority from %d target %d rc %d actual %d",
+  RDebug::Printf(GAME_TAG " Y2R priority from %d target %d rc %d actual %d",
                  int(before), int(target), int(error), int(actual));
 }
 
@@ -1159,4 +1160,4 @@ void Present(const ScreenSource& top, const ScreenSource& bottom,
   }
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

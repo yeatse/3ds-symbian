@@ -1,6 +1,7 @@
 // From PICA registers to a linked GL program, and the list of programs that is
 // linked at startup.
 
+#include "game.h"
 #include "gpu/renderer_internal.h"
 
 #include <algorithm>
@@ -21,7 +22,7 @@
 #include "gpu/vertex_specializer.h"
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 bool gCollectPrograms = false;
 
@@ -162,7 +163,7 @@ const Shader* Compile(GLenum type, const std::string& source,
   if (!ok) {
     char log[512] = {};
     glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-    RDebug::Printf("SM3DL gpu shader compile failed: %s", log);
+    RDebug::Printf(GAME_TAG " gpu shader compile failed: %s", log);
     if (warming) {
       glDeleteShader(shader);
       return nullptr;
@@ -451,7 +452,7 @@ bool Link(Program& p, bool warming) {
   if (!ok) {
     char log[512] = {};
     glGetProgramInfoLog(p.id, sizeof(log), nullptr, log);
-    RDebug::Printf("SM3DL gpu program link failed: %s", log);
+    RDebug::Printf(GAME_TAG " gpu program link failed: %s", log);
     if (warming) {
       glDeleteProgram(p.id);
       return false;
@@ -689,7 +690,7 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
       Link(*link, false);
     }
   }
-  RDebug::Printf("SM3DL gpu program %u: key %08x%08x link %u",
+  RDebug::Printf(GAME_TAG " gpu program %u: key %08x%08x link %u",
                  static_cast<uint32_t>(gPrograms.size()),
                  static_cast<uint32_t>(key >> 32), static_cast<uint32_t>(key),
                  link->number);
@@ -878,11 +879,11 @@ void PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress) {
                        std::vector<warmup::Entry>& out) {
     if (err == KErrNotFound || err == KErrPathNotFound) return;
     if (err || !warmup::Decode(warmup::View(bytes), build, out)) {
-      RDebug::Printf("SM3DL gpu skip program list %s: %d", build.data(), err ? err : KErrCorrupt);
+      RDebug::Printf(GAME_TAG " gpu skip program list %s: %d", build.data(), err ? err : KErrCorrupt);
     }
   };
   load(warmup::ReadShipped(shipped_bytes), shipped_bytes, warmup::kShippedBuild, entries);
-  load(warmup::Read(cached_bytes), cached_bytes, SM3DL_VERSION, cached);
+  load(warmup::Read(cached_bytes), cached_bytes, GAME_VERSION, cached);
   const size_t shipped = entries.size();
   entries.insert(entries.end(), cached.begin(), cached.end());
   if (entries.empty()) return;
@@ -917,7 +918,7 @@ void PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress) {
       }
       // An error leaves the driver in doubt: stop asking it for more.
       if (const GLenum error = target.Draw(p, e.state)) {
-        RDebug::Printf("SM3DL gpu warmup draw failed: 0x%04x", error);
+        RDebug::Printf(GAME_TAG " gpu warmup draw failed: 0x%04x", error);
         glDeleteProgram(p.id);
         gLinked.pop_back();
         break;
@@ -928,7 +929,7 @@ void PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress) {
   }
   gGl.Invalidate();
   gPerfGauges.prewarm_ms = (PerfNowUs() - start) / 1000;
-  RDebug::Printf("SM3DL gpu prewarmed %u of %u programs in %u ms",
+  RDebug::Printf(GAME_TAG " gpu prewarmed %u of %u programs in %u ms",
                  gPerfGauges.prewarmed, total, gPerfGauges.prewarm_ms);
 }
 
@@ -945,7 +946,7 @@ void ReportFirstDraw(Program& p) {
     gWarmupStale = true;
   }
   if (!error) return;
-  RDebug::Printf("SM3DL gpu first draw of program %u failed: 0x%04x", p.number, error);
+  RDebug::Printf(GAME_TAG " gpu first draw of program %u failed: 0x%04x", p.number, error);
   char name[40];
   for (const Shader* shader : {p.vertex, p.fragment}) {
     std::snprintf(name, sizeof(name), "draw%04x_%u.%s", error, p.number,
@@ -965,18 +966,18 @@ void SaveProgramWarmup() {
   // Programs of places not visited this time stay in the cache.
   warmup::Bytes previous, bytes;
   if (gCollectPrograms || warmup::Read(previous) ||
-      !warmup::Decode(warmup::View(previous), SM3DL_VERSION, older)) {
+      !warmup::Decode(warmup::View(previous), GAME_VERSION, older)) {
     older.clear();
   }
-  const auto n = warmup::Encode(entries, older, SM3DL_VERSION, bytes,
+  const auto n = warmup::Encode(entries, older, GAME_VERSION, bytes,
                                 warmup::kMaxPrograms, warmup::kMaxBytes);
   if (!n) {
     return;
   }
   const int err = warmup::Write(bytes);
   if (!err) gWarmupStale = false;
-  RDebug::Printf("SM3DL gpu save %u warmup programs %u bytes rc %d", n,
+  RDebug::Printf(GAME_TAG " gpu save %u warmup programs %u bytes rc %d", n,
                  static_cast<unsigned>(bytes.size()), err);
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

@@ -6,7 +6,7 @@
 #include "gpu/pica_regs.h"
 #include "gpu/vshader_trans.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 // One shadow per linked program. A larger palette may expose rows that
 // haven't been checked in this generation, even when no registers changed.
@@ -52,4 +52,4 @@ struct ConstantUpload {
   }
 };
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

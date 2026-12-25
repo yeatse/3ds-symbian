@@ -10,7 +10,7 @@
 #include "gpu/tev_shader_gen.h"
 #include "gpu/texture_hash.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 FogTable gFogTable;
 
@@ -383,4 +383,4 @@ void BindFog(const PicaState& state) {
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, table);
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

@@ -9,7 +9,7 @@
 
 #include "gpu/pica_regs.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 void InitRenderer();
 // Compiles and draws the programs of earlier sessions. Calls progress(done,
@@ -108,4 +108,4 @@ void BindTexture(std::uint32_t unit, const std::uint32_t* regs);
 // Cached guest textures and their GL storage.
 void TextureCacheSize(std::uint32_t* count, std::uint32_t* bytes);
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

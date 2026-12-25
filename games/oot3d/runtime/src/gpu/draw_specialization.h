@@ -6,7 +6,7 @@
 #include "gpu/geometry.h"
 #include "gpu/position_bound.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 inline constexpr unsigned kFogTexels = 256;
 
@@ -42,4 +42,4 @@ struct SkinBatch {
                 const float hi[3]) const;
 };
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

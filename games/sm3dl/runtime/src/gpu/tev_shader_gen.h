@@ -7,7 +7,7 @@
 #include "gpu/lighting.h"
 #include "gpu/vshader_trans.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 // The register state a fragment shader depends on; constants that change per
 // draw (TEV constant colors, buffer color, alpha reference) are uniforms.
@@ -41,4 +41,4 @@ std::string GenerateFragmentShader(const FragmentKey& key, VertexTail* tail);
 // Value of u_alpha_ref for an alpha test function and its 8-bit reference.
 float AlphaReference(std::uint32_t func, std::uint32_t reference);
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

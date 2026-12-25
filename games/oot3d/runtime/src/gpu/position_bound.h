@@ -10,7 +10,7 @@
 
 #include "gpu/vshader_trans.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 // Scan in the storage type, converting integer extrema only once. The
 // common xyz layout has a fixed trip count so the six extrema stay local.
@@ -95,4 +95,4 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
                      const float lo[3], const float hi[3], std::uint32_t small_px,
                      FogPlane* fog = nullptr);
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

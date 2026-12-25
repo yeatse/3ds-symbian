@@ -8,7 +8,7 @@
 #include "gpu/pica_regs.h"
 #include "gpu/vshader_trans.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 // The rows of c[] a vertex shader can read, in order. The game's skinned
 // programs read a palette of up to 20 bones through the address register and
@@ -123,4 +123,4 @@ struct ConstantUpload {
   }
 };
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

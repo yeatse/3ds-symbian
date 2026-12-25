@@ -5,7 +5,7 @@
 
 #include <cmath>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 using std::uint32_t;
 using std::uint8_t;
@@ -65,4 +65,4 @@ FogPlane FogTable::Plane(const uint32_t* regs) const {
   return {z, w - (white - 2.5f) / kFogTexels, false};
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

@@ -6,7 +6,7 @@
 
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 namespace {
 using std::uint32_t;
 
@@ -380,4 +380,4 @@ void ExpandGeometry(const PicaState& state, const Attribute* attrs,
     Fatal("incomplete geometry primitive", filled);
   }
 }
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

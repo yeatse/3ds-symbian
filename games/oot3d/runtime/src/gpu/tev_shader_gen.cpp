@@ -1,6 +1,7 @@
 // TEV fragment shader generation. Stage semantics follow 3dbrew's
 // GPU/Internal Registers; Previous starts as zero, as in Citra/Azahar.
 
+#include "game.h"
 #include "gpu/tev_shader_gen.h"
 
 #include <cstring>
@@ -11,7 +12,7 @@
 #include "gpu/vshader_trans.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -247,7 +248,7 @@ float lightLut(float table,float arg) {
       case kPrevious:
         return "previous";
       default:
-        RDebug::Printf("OOT3D gpu TEV source %u in stage %u", source, stage);
+        RDebug::Printf(GAME_TAG " gpu TEV source %u in stage %u", source, stage);
         Fatal("unsupported TEV source", source);
     }
   }
@@ -501,4 +502,4 @@ std::string GenerateFragmentShader(const FragmentKey& key) {
   return Generator(key).Run();
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

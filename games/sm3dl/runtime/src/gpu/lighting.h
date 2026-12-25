@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 // The light's direction along the two tangents, twice over. The second form is
 // for frames that are the shortest rotation of z onto the normal.
@@ -86,4 +86,4 @@ Spline FitSpline(const float* y, int count, float x0, float dx);
 float LightLut(const std::uint32_t* table, float arg, bool is_signed);
 float LightScale(std::uint32_t scale_register, unsigned slot);
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

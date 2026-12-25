@@ -1,12 +1,13 @@
 // Color and depth buffers of the game as framebuffer objects, and the display
 // buffers that show them.
 
+#include "game.h"
 #include "gpu/renderer_internal.h"
 
 #include "gpu/gpu.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -99,7 +100,7 @@ Target& GetTarget(const uint32_t* regs) {
   if (status != GL_FRAMEBUFFER_COMPLETE) {
     Fatal("render target incomplete", status);
   }
-  RDebug::Printf("OOT3D gpu target %ux%u (fb %ux%u) color 0x%08x format %u depth 0x%08x format %u",
+  RDebug::Printf(GAME_TAG " gpu target %ux%u (fb %ux%u) color 0x%08x format %u depth 0x%08x format %u",
                  width, height, t.fb_width, t.fb_height,
                  regs[kRegColorBufferLoc] << 3, color_format,
                  regs[kRegDepthBufferLoc] << 3, depth_format);
@@ -201,7 +202,7 @@ bool TransferFromTarget(const uint32_t* command) {
         return true;
       }
     }
-    RDebug::Printf("OOT3D gpu display buffer 0x%08x shows target 0x%08x (%ux%u) flags 0x%x",
+    RDebug::Printf(GAME_TAG " gpu display buffer 0x%08x shows target 0x%08x (%ux%u) flags 0x%x",
                    command[2], command[1], t.width, t.height, command[5]);
     gAliases.push_back({dst, t.texture, flipped});
     return true;
@@ -220,4 +221,4 @@ bool DisplayAlias(uint32_t addr, GLuint* texture, bool* flipped) {
   return false;
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

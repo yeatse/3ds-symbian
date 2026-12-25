@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <string>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 
 inline constexpr std::uint32_t kShaderCodeWords = 4096;
 inline constexpr std::uint32_t kSwizzleWords = 128;
@@ -87,4 +87,4 @@ std::string TranslateVertexShader(const VertexShaderKey& key,
                                   SkinDecisions skin = {},
                                   std::uint32_t varyings = kAllVaryings);
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

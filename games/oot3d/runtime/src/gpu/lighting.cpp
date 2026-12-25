@@ -3,7 +3,7 @@
 #include "gpu/pica_regs.h"
 #include "runtime.h"
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 using std::string;
 using std::uint32_t;
 
@@ -154,4 +154,4 @@ string LightSource(const LightingKey& k) {
          "  primary_fragment=clamp(primary_fragment,0.,1.);\n  "
          "secondary_fragment=clamp(secondary_fragment,0.,1.);\n";
 }
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

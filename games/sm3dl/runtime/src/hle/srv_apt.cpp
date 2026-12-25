@@ -7,11 +7,12 @@
 
 #include <cstring>
 
+#include "game.h"
 #include "hle/ipc.h"
 #include "runtime.h"
 #include "stack_tls.h"
 
-namespace sm3dl {
+namespace ctr {
 
 namespace {
 
@@ -275,7 +276,7 @@ class Apt : public Service {
   void SendParameter(uint32_t* cmd) {
     const uint32_t dst = cmd[2], signal = cmd[3];
     if (!library_ || dst != library_ || signal != kSignalRequest) {
-      RDebug::Printf("SM3DL APT SendParameter src=0x%x dst=0x%x signal=0x%x size=0x%x",
+      RDebug::Printf(GAME_TAG " APT SendParameter src=0x%x dst=0x%x signal=0x%x size=0x%x",
                      cmd[1], dst, signal, cmd[4]);
       Fatal("unsupported APT parameter", signal);
     }
@@ -301,7 +302,7 @@ class Apt : public Service {
                                sizeof(result.mii) + sizeof(result.pad));
     result.crc[0] = crc >> 8;
     result.crc[1] = crc & 0xFF;
-    RDebug::Printf("SM3DL Mii selector");
+    RDebug::Printf(GAME_TAG " Mii selector");
     library_ = 0;
     Send(kMiiSelectorId, kSignalWakeupByExit, &result, sizeof(result), nullptr);
     cmd[0] = Header(0x1E, 1, 0);
@@ -349,7 +350,7 @@ class Apt : public Service {
     std::memcpy(config + kSwkbdReturnCode, &kConfirm[buttons], 4);
     std::memcpy(config + kSwkbdTextOffset, &zero, 4);
     std::memcpy(config + kSwkbdTextLength, &length, 2);
-    RDebug::Printf("SM3DL software keyboard: buttons=%u max=%u", buttons + 1, max_length);
+    RDebug::Printf(GAME_TAG " software keyboard: buttons=%u max=%u", buttons + 1, max_length);
     library_ = 0;
     Send(id, kSignalWakeupByExit, config, sizeof(config), nullptr);
     cmd[0] = Header(0x1E, 1, 0);
@@ -368,4 +369,4 @@ class Apt : public Service {
 
 Service* NewAptService() { return new Apt; }
 
-}  // namespace sm3dl
+}  // namespace ctr

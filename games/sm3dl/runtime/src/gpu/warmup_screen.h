@@ -3,7 +3,7 @@
 
 #include <GLES2/gl2.h>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 class WarmupScreen {
  public:
@@ -15,4 +15,4 @@ class WarmupScreen {
   GLuint texture_ = 0;
 };
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

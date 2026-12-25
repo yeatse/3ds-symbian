@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace oot3d::gpu {
+namespace ctr::gpu {
 namespace {
 
 using std::uint32_t;
@@ -562,4 +562,4 @@ Coverage ClassifyBox(const PositionSlice& slice, const float (*uniforms)[4],
   return area < static_cast<float>(small_px) ? Coverage::Small : Coverage::Visible;
 }
 
-}  // namespace oot3d::gpu
+}  // namespace ctr::gpu

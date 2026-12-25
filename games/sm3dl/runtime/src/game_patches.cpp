@@ -3,7 +3,7 @@
 #include "gpu/renderer.h"
 #include "runtime.h"
 
-namespace sm3dl {
+namespace ctr {
 
 namespace {
 
@@ -55,4 +55,4 @@ void ApplyGamePatches(uint32_t* stubs) {
                        reinterpret_cast<uint32_t>(bottom)));
 }
 
-}  // namespace sm3dl
+}  // namespace ctr

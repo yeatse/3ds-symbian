@@ -1,3 +1,0 @@
-capstone==5.0.7
-pyctr==0.7.6
-pytest

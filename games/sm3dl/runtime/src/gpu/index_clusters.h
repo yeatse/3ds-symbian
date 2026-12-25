@@ -10,7 +10,7 @@
 
 #include "gpu/position_bound.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 struct IndexClusters {
   static constexpr std::uint32_t kTriangles = 64;  // most per cluster
@@ -47,4 +47,4 @@ struct IndexClusters {
   std::uint32_t Select(const float clip[4][4], Range out[kMaxRanges]) const;
 };
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

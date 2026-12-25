@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 // GPU thread only. Page aliases conservatively invalidate both ranges.
 class DirtyPages {
@@ -144,4 +144,4 @@ struct Validation {
   }
 };
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu

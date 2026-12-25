@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace oot3d::gpu::warmup {
+namespace ctr::gpu::warmup {
 
 constexpr unsigned kMaxPrograms = 16;
 constexpr unsigned kMaxBytes = 256 * 1024;
@@ -109,4 +109,4 @@ inline bool Decode(std::string_view bytes, std::string_view build,
 int Read(std::string& bytes);
 int Write(const std::string& bytes);
 
-}  // namespace oot3d::gpu::warmup
+}  // namespace ctr::gpu::warmup

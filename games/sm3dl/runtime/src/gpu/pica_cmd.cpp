@@ -12,7 +12,7 @@
 #include "gpu/vshader_trans.h"
 #include "runtime.h"
 
-namespace sm3dl::gpu {
+namespace ctr::gpu {
 
 namespace {
 
@@ -792,4 +792,4 @@ void RunCommandList(uint32_t addr, uint32_t size) {
   }
 }
 
-}  // namespace sm3dl::gpu
+}  // namespace ctr::gpu
