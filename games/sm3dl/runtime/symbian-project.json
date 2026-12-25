@@ -1,0 +1,10 @@
+{
+  "preferences": {
+    "name": "sm3dl",
+    "uid3": 3849207066,
+    "architecture": "armv6",
+    "timer_tasks": true,
+    "ide": "none",
+    "port": 24690
+  }
+}

@@ -1,0 +1,22 @@
+[project]
+name = "sm3dl"
+kind = "e32-import"
+cmake_preset = "symbian-pic"
+uid3 = 0xe56e3d1a
+# Capturing the End key from the phone application (end_key.h).
+capabilities = ["SwEvent"]
+
+[package]
+uid = 0xe56e3d1a
+name = "sm3dl"
+vendor = "Local development"
+executable_name = "sm3dl.exe"
+version = [0, 1, 4]
+
+[application]
+caption = "sm3dl"
+short_caption = "sm3dl"
+icon = "icon.svg"
+
+# Add translations as [application.localizations.fr], with caption and
+# short_caption. The SDK compiles the menu resources; no RSS files are needed.
