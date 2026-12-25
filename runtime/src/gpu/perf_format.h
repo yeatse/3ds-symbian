@@ -29,7 +29,7 @@ constexpr bool DrawTiming(int hud, int log) {
 
 #define OOT3D_PERF_GAUGES(X)                                                  \
   X(total_programs) X(tex_count) X(tex_vram_bytes) X(vbo_bytes) X(ebo_bytes)  \
-  X(gpu_used_kb) X(gpu_mine_kb) X(stall_log) X(stall_lost) X(prewarmed)       \
+  X(stall_log) X(stall_lost) X(prewarmed)                                     \
   X(prewarm_ms) X(warm_used) X(unfocused) X(cull_px)
 
 struct PerfCounters {

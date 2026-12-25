@@ -36,6 +36,8 @@
 - 0.4.116 修复线程栈槽泄漏。旧版只分配不回收，每进一次希卡石影片都新建并退出一个线程，16 个槽除去常驻的 8 个，
   同一次运行里第 9 次进入会以 `no free stack slot` 中止。线程退出时还站在自己的槽上，所以改为下次创建线程时
   回收宿主线程已结束的槽（`ReapThreads`）。用户已确认 808 上运行正常。其余沿用 0.4.115，升级只需覆盖安装 SISX。
+- 0.4.117 删除运行中的显存采样和 `perf.csv` 的 `gpu_used_kb`、`gpu_mine_kb` 两列。原来不管开不开日志，每 32 帧都调用一次
+  `eglQueryProfilingDataNOK`；同一段代码在 SM3DL 的 808 记录里每次让渲染线程停约 35 ms。图形错误报告仍查一次。本作的帧率变化待真机测。
 
 ## 下一步
 
@@ -178,7 +180,7 @@ tests/dsp_arm_run.py     # 混音核心编成 ARMv6 在 Unicorn 上跑，count()
 ## 打包
 
 1. 递增 `runtime/symbian.toml` 的版本号。
-2. `scripts/phone_build.sh "$PHONE/full04NN"`：构建，把 E32 堆上限改成 128 MiB，加上三个设备兼容目标并复核。
+2. `scripts/phone_build.sh "$PHONE/full04NNN"`（目录要新建，早期版本用过两位数的名字）：构建，把 E32 堆上限改成 128 MiB，加上三个设备兼容目标并复核。
    包不签名：可执行文件带 `SwEvent`，自签名证书本来就装不上。
 3. 归档同次构建的 `runtime/.symbian/build/oot3d.elf`，把 SISX 复制到 `~/Downloads/OoT3D-0.4.NN/`。
 
