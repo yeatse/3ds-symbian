@@ -3,9 +3,10 @@
 Start with [README.md](README.md). Each game's README has the facts that hold
 for that game only: never carry an address, a count or an offset over.
 
-Docs hold only the current conclusions: replace what is outdated instead of
-adding to it. Reasons for a change and its measurements belong in the commit
-message. Look at "Tried and dropped" in
+Docs are not a diary. Write only the key conclusions that hold now, and replace
+what is outdated instead of adding to it. How a result was reached, the reasons
+for a change and its measurements belong in the commit message; git keeps the
+history. Look at "Tried and dropped" in
 [docs/performance.md](docs/performance.md) before any performance work.
 
 ## Hard rules
