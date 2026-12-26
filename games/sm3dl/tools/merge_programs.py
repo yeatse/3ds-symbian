@@ -14,9 +14,9 @@ import struct
 import sys
 from pathlib import Path
 
-MAGIC = b"GLW2"
+MAGIC = b"GLW3"
 SHIPPED_BUILD = b"collected"
-STATE_SIZE = 112
+STATE_SIZE = 182
 # Limits of runtime/src/gpu/program_warmup.h.
 MAX_PROGRAMS = 1200
 MAX_BYTES = 6 * 1024 * 1024

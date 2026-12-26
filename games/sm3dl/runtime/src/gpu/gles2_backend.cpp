@@ -868,7 +868,7 @@ TInt GpuThread(TAny*) {
   {
     WarmupScreen screen;
     uint64_t shown = 0;
-    PrewarmPrograms([&](unsigned done, unsigned total) {
+    const ProgramLists lists = PrewarmPrograms([&](unsigned done, unsigned total) {
       const uint64_t now = PerfNowUs();
       if (done && done < total && now - shown < kWarmupRedrawUs) return;
       shown = now;
@@ -876,6 +876,8 @@ TInt GpuThread(TAny*) {
       presenter->DrawWarmup(layout, screen, done, total);
       Check((*context)->Swap(), "warmup swap");
     });
+    LogEvent("shipped programs", lists.shipped);
+    LogEvent("learned programs", lists.learned);
   }
   LogEvent("programs prewarmed", gPerfGauges.prewarmed);
   PerfInitOnGpuThread();

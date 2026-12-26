@@ -12,9 +12,13 @@
 namespace ctr::gpu {
 
 void InitRenderer();
-// Compiles and draws the programs of earlier sessions. Calls progress(done,
-// total) before each one; it may draw to the window.
-void PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress);
+// Entries of each program list, or the Symbian error that kept it out.
+struct ProgramLists {
+  int shipped, learned;
+};
+// Compiles and draws the programs of both lists. Calls progress(done, total)
+// before each one; it may draw to the window.
+ProgramLists PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress);
 // Writes them back if this session drew others.
 void SaveProgramWarmup();
 

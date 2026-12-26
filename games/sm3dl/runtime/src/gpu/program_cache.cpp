@@ -796,7 +796,8 @@ class WarmupTarget {
   // Draws one empty triangle with the state the program first drew with.
   // Linking alone leaves about 30 ms to that draw on the 808.
   GLenum Draw(const Program& p, const warmup::DrawState& s) {
-    static const uint32_t zeros[3 * 4] = {};
+    // Three vertices of the largest stride for each stream.
+    static const uint8_t zeros[warmup::kMaxAttributes][3 * warmup::kMaxStride] = {};
     // The progress screen draws between two calls.
     glBindFramebuffer(GL_FRAMEBUFFER, target_.fbo);
     glViewport(0, 0, 16, 16);
@@ -807,6 +808,10 @@ class WarmupTarget {
     enable(GL_BLEND, s.blend);
     enable(GL_DEPTH_TEST, s.depth_test);
     enable(GL_STENCIL_TEST, s.stencil_test);
+    enable(GL_CULL_FACE, s.cull_face);
+    if (s.cull_face) glCullFace(s.cull_face);
+    glDepthFunc(s.depth_func);
+    glDepthMask(s.depth_write);
     glBlendFuncSeparate(s.blend_func[0], s.blend_func[1], s.blend_func[2], s.blend_func[3]);
     glBlendEquationSeparate(s.blend_equation[0], s.blend_equation[1]);
     glColorMask(s.color_mask & 1, s.color_mask >> 1 & 1, s.color_mask >> 2 & 1,
@@ -815,7 +820,8 @@ class WarmupTarget {
       const auto& a = s.attributes[i];
       if (a.enabled) {
         glEnableVertexAttribArray(i);
-        glVertexAttribPointer(i, a.size, a.type, a.normalized, 0, zeros);
+        glVertexAttribPointer(i, a.size, a.type, a.normalized, a.stride,
+                              zeros[a.stream] + a.offset);
       } else {
         glDisableVertexAttribArray(i);
       }
@@ -848,9 +854,14 @@ warmup::DrawState CurrentDrawState() {
   s.blend = glIsEnabled(GL_BLEND);
   s.depth_test = glIsEnabled(GL_DEPTH_TEST);
   s.stencil_test = glIsEnabled(GL_STENCIL_TEST);
+  s.depth_func = get(GL_DEPTH_FUNC);
+  s.cull_face = glIsEnabled(GL_CULL_FACE) ? get(GL_CULL_FACE_MODE) : 0;
   GLboolean mask[4] = {};
+  glGetBooleanv(GL_DEPTH_WRITEMASK, mask);
+  s.depth_write = mask[0] != 0;
   glGetBooleanv(GL_COLOR_WRITEMASK, mask);
   for (int i = 0; i < 4; ++i) s.color_mask |= (mask[i] ? 1 : 0) << i;
+  uint32_t start[warmup::kMaxAttributes] = {}, buffer[warmup::kMaxAttributes] = {};
   for (int i = 0; i < gMaxAttribs; ++i) {
     auto attribute = [&](GLenum what) {
       GLint value = 0;
@@ -863,30 +874,35 @@ warmup::DrawState CurrentDrawState() {
     a.size = attribute(GL_VERTEX_ATTRIB_ARRAY_SIZE);
     a.type = attribute(GL_VERTEX_ATTRIB_ARRAY_TYPE);
     a.normalized = attribute(GL_VERTEX_ATTRIB_ARRAY_NORMALIZED) != 0;
+    a.stride = attribute(GL_VERTEX_ATTRIB_ARRAY_STRIDE);
+    buffer[i] = attribute(GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+    void* pointer = nullptr;
+    glGetVertexAttribPointerv(i, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pointer);
+    start[i] = reinterpret_cast<uintptr_t>(pointer);
   }
+  warmup::SetStreams(s, start, buffer);
   return s;
 }
 
 // Set once a program was drawn that the cache file does not have.
 bool gWarmupStale = false;
 
-void PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress) {
-  if (gCollectPrograms) return;
+ProgramLists PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress) {
+  if (gCollectPrograms) return {};
   const auto start = PerfNowUs();
   warmup::Bytes shipped_bytes, cached_bytes;
   std::vector<warmup::Entry> entries, cached;
-  const auto load = [](int err, const warmup::Bytes& bytes, std::string_view build,
-                       std::vector<warmup::Entry>& out) {
-    if (err == KErrNotFound || err == KErrPathNotFound) return;
-    if (err || !warmup::Decode(warmup::View(bytes), build, out)) {
-      RDebug::Printf(GAME_TAG " gpu skip program list %s: %d", build.data(), err ? err : KErrCorrupt);
-    }
+  const auto load = [](int err, const warmup::Bytes& bytes,
+                       std::string_view build, std::vector<warmup::Entry>& out) {
+    if (!err && !warmup::Decode(warmup::View(bytes), build, out)) err = KErrCorrupt;
+    return err ? err : static_cast<int>(out.size());
   };
-  load(warmup::ReadShipped(shipped_bytes), shipped_bytes, warmup::kShippedBuild, entries);
-  load(warmup::Read(cached_bytes), cached_bytes, GAME_VERSION, cached);
+  ProgramLists lists;
+  lists.shipped = load(warmup::ReadShipped(shipped_bytes), shipped_bytes, warmup::kShippedBuild, entries);
+  lists.learned = load(warmup::Read(cached_bytes), cached_bytes, GAME_VERSION, cached);
   const size_t shipped = entries.size();
   entries.insert(entries.end(), cached.begin(), cached.end());
-  if (entries.empty()) return;
+  if (entries.empty()) return lists;
   const auto total = static_cast<unsigned>(entries.size());
   {
     WarmupTarget target;
@@ -931,6 +947,7 @@ void PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress) {
   gPerfGauges.prewarm_ms = (PerfNowUs() - start) / 1000;
   RDebug::Printf(GAME_TAG " gpu prewarmed %u of %u programs in %u ms",
                  gPerfGauges.prewarmed, total, gPerfGauges.prewarm_ms);
+  return lists;
 }
 
 void ReportFirstDraw(Program& p) {

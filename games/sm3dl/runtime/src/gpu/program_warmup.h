@@ -21,20 +21,25 @@ constexpr unsigned kMaxPrograms = 1200;
 constexpr unsigned kMaxBytes = 6 * 1024 * 1024;
 constexpr unsigned kMaxStage = 32 * 1024;
 constexpr unsigned kMaxAttributes = 16;
+constexpr unsigned kMaxStride = 256;
 
 // The GL state of the first draw that the driver may build into the shader.
-// Stored as raw bytes, so it has no padding.
+// The 808 does so with the vertex layout: a draw with another stride or offset
+// than the warmup's compiles again. Stored as raw bytes, so it has no padding.
 struct DrawState {
   struct Attribute {
     std::uint16_t type;
-    std::uint8_t enabled, size, normalized, unused;
+    std::uint8_t enabled, size, normalized;
+    std::uint8_t stream;  // attributes interleaved in one array share it
+    std::uint16_t stride, offset;  // offset from the stream's first attribute
   };
   std::uint16_t blend_func[4];  // source and destination color, then alpha
   std::uint16_t blend_equation[2];
-  std::uint8_t blend, depth_test, stencil_test, color_mask;
+  std::uint16_t depth_func, cull_face;  // cull_face is 0 without culling
+  std::uint8_t blend, depth_test, stencil_test, color_mask, depth_write, unused;
   Attribute attributes[kMaxAttributes];
 };
-static_assert(sizeof(DrawState) == 16 + 6 * kMaxAttributes);
+static_assert(sizeof(DrawState) == 22 + 10 * kMaxAttributes);
 
 // Megabytes, so off the C++ allocator.
 using Bytes = std::basic_string<char, std::char_traits<char>, NativeAllocator<char>>;
@@ -57,6 +62,33 @@ inline std::uint32_t Checksum(std::string_view bytes) {
 inline bool ValidStage(std::string_view text) {
   return !text.empty() && text.size() <= kMaxStage &&
          text.find('\0') == std::string_view::npos;
+}
+
+// Finds the interleaved arrays among the enabled attributes, given where each
+// one starts and the buffer it is in.
+inline void SetStreams(DrawState& state, const std::uint32_t (&start)[kMaxAttributes],
+                       const std::uint32_t (&buffer)[kMaxAttributes]) {
+  std::uint32_t first[kMaxAttributes] = {};
+  unsigned streams = 0;
+  for (unsigned i = 0; i < kMaxAttributes; ++i) {
+    auto& a = state.attributes[i];
+    if (!a.enabled) continue;
+    a.stream = static_cast<std::uint8_t>(streams);
+    for (unsigned k = 0; k < i; ++k) {
+      const auto& other = state.attributes[k];
+      const std::uint32_t apart = start[i] > start[k] ? start[i] - start[k] : start[k] - start[i];
+      if (other.enabled && other.stride == a.stride && buffer[k] == buffer[i] && apart < a.stride) {
+        a.stream = other.stream;
+        break;
+      }
+    }
+    if (a.stream == streams) first[streams++] = start[i];
+    first[a.stream] = first[a.stream] < start[i] ? first[a.stream] : start[i];
+  }
+  for (unsigned i = 0; i < kMaxAttributes; ++i) {
+    auto& a = state.attributes[i];
+    if (a.enabled) a.offset = static_cast<std::uint16_t>(start[i] - first[a.stream]);
+  }
 }
 
 template <typename String>
@@ -105,7 +137,7 @@ inline unsigned Encode(const std::vector<Entry>& links,
   }
   bytes.clear();
   bytes.reserve(size);
-  bytes = "GLW2";
+  bytes = "GLW3";
   bytes.append(build);
   bytes.push_back('\0');
   PutWord(bytes, stages.size());
@@ -128,7 +160,7 @@ inline bool Decode(std::string_view bytes, std::string_view build,
   }
   std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
   bytes.remove_suffix(sizeof(sum));
-  if (!bytes.starts_with("GLW2") || bytes.substr(4, build.size()) != build ||
+  if (!bytes.starts_with("GLW3") || bytes.substr(4, build.size()) != build ||
       bytes[4 + build.size()] || Checksum(bytes) != sum) {
     return false;
   }
@@ -160,6 +192,9 @@ inline bool Decode(std::string_view bytes, std::string_view build,
         header[0] >= stages.size() || header[1] >= stages.size() ||
         header[2] > 0xffff) {
       return false;
+    }
+    for (const auto& at : e.state.attributes) {
+      if (at.stream >= kMaxAttributes || at.stride > kMaxStride || at.offset > at.stride) return false;
     }
     e.vertex = stages[header[0]];
     e.fragment = stages[header[1]];

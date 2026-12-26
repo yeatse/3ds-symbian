@@ -183,7 +183,7 @@ void TestWarmup() {
   DrawState state{};
   state.blend = 1;
   state.blend_func[1] = 0x303;
-  state.attributes[2] = {0x1406, 1, 3, 0, 0};
+  state.attributes[2] = {0x1406, 1, 3, 0, 0, 12, 0};
   const Entry a{"vertex1", "fragment1", 0x125, state};
   const Entry b{"vertex2", "fragment1", 0xffff, {}};
   Bytes bytes;
@@ -193,6 +193,18 @@ void TestWarmup() {
   assert(decoded[0].vertex == a.vertex && decoded[0].mask == a.mask);
   assert(!std::memcmp(&decoded[0].state, &state, sizeof(state)));
   assert(decoded[1].fragment == b.fragment);
+  // Two interleaved attributes, the later one first, and one apart.
+  DrawState layout{};
+  for (int i : {0, 1, 3}) layout.attributes[i] = {0x1406, 1, 3, 0, 0, 24, 0};
+  layout.attributes[3].stride = 12;
+  std::uint32_t start[kMaxAttributes] = {112, 100, 0, 124}, buffer[kMaxAttributes] = {};
+  SetStreams(layout, start, buffer);
+  assert(layout.attributes[0].stream == 0 && layout.attributes[0].offset == 12);
+  assert(layout.attributes[1].stream == 0 && layout.attributes[1].offset == 0);
+  assert(layout.attributes[3].stream == 1 && layout.attributes[3].offset == 0);
+  buffer[1] = 7;  // the same addresses in different buffers
+  SetStreams(layout, start, buffer);
+  assert(layout.attributes[0].offset == 0 && layout.attributes[1].stream == 1);
   // Both programs share one copy of the fragment source.
   assert(View(bytes).find("fragment1") == View(bytes).rfind("fragment1"));
   assert(!Decode(View(bytes), "next", decoded) && decoded.empty());
@@ -231,7 +243,7 @@ void TestWarmup() {
   }
   many.clear();
   for (const auto& text : large) many.push_back({text, "fragment", 1, {}});
-  assert(Encode(many, {}, "test", bytes) == 191);
+  assert(Encode(many, {}, "test", bytes) == 190);
   assert(bytes.size() <= kMaxBytes && Decode(View(bytes), "test", decoded));
   large[0][10] = '\0';
   assert(Encode({many[0]}, {}, "test", bytes) == 0);

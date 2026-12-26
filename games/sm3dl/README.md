@@ -19,7 +19,7 @@ replacement. A dump from your own console works too.
 Courses start and can be played on the 808 from 0.1.2 on, with picture and sound in
 order. On the desktop, 12 courses from all eight worlds have been entered.
 
-- Not checked: finishing a course, continuing a save, and 0.1.4 on the phone.
+- Not checked: finishing a course, continuing a save, and 0.1.5 on the phone.
 - When the opening movie changes to the map, one frame is plain blue. The game
   draws nothing there.
 - The analyzer leaves a few immediates for linear memory and AUX unrecognized.
@@ -66,8 +66,10 @@ from materials: collect them with `dump_shaders=1` and check them the same way.
   appeared in the 12 courses.
 
 **Shader list.** `programs.bin` holds the programs of all worlds and is linked at the
-start, with progress shown. Collect it on the desktop with `collect_programs=1`, one
-file per course, and combine them:
+start, with progress shown, then drawn once with the vertex layout and state of its
+first real draw. `events.log` says how many entries were read, or the error. Collect
+it on the desktop with `collect_programs=1`, one file per world and one for the title
+with its demo, and combine them:
 
 ```sh
 tools/merge_programs.py ~/Developer/sm3dl-local/generated/programs.bin IN...
@@ -96,8 +98,9 @@ const_calls` above 32 in `perf.csv` means the driver does not give it.
 
 Course 1-1 on the 808 in 0.1.2: 26.4 pictures per second with 96 draws, 27.3 without
 seconds that compile. A picture takes 17.9 ms of the GPU thread and 8.3 ms of the main
-thread, and is 3.3 ms too long. The start of 7-4 has 150 draws and reaches 25. 0.1.4
-removes work from every picture and is not yet measured on the phone.
+thread, and is 3.3 ms too long. The start of 7-4 has 150 draws and reaches 25. The
+title's demo keeps 29 to 30 in 0.1.4 while no program is new, at 17 to 21 ms of both
+threads.
 
 On the desktop, per picture, 5 seconds at the start of a course:
 

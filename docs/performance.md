@@ -18,6 +18,7 @@ in the guest and the GPU thread adds up, although the code overlaps them.
 | `glUniform4fv` of a few rows | 3–6 µs |
 | `glUniform4fv` of 64 rows and more | 60–210 µs of CPU, sometimes waits of 15–110 ms |
 | A new program | about 67 ms: 42–45 to compile and link, the rest in its first draw |
+| The same program with another vertex layout | about 31 ms in the first such draw: strides and offsets are compiled in |
 | Bounding box of a draw | about 0.2 µs per vertex, one cache miss each |
 | `eglQueryProfilingDataNOK` | about 35 ms |
 | `glGetError` after a first draw | 32 ms typical, up to 91 ms |
@@ -110,7 +111,8 @@ chip. `common/tools/gpu_limits.py` checks GLSL files against them: it finds 25 o
 - Count presented pictures, not swaps or game frames.
 - Fewer instructions help little where the time goes into cache misses.
 - Compile stutter ends with the shader list, not with faster generation: writing
-  the GLSL is 14% of the cost of a program.
+  the GLSL is 14% of the cost of a program. The list only helps if its draw at
+  startup has the vertex layout of the real one; no other state is known to matter.
 
 ## Experiments
 
