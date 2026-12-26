@@ -3,7 +3,8 @@
 
 With collect_programs=1 the runtime writes every program a session draws to
 programs.bin. This joins several of those files into sm3dl/programs.bin, which
-the phone links at startup. Programs found in more files come first.
+the phone links at startup as far as its memory allows. The programs of the first
+file come first, then those found in more files.
 
 The list is made from the game's shaders: keep it with the game data, never in
 the repository.
@@ -70,7 +71,7 @@ def encode(programs: list[tuple[bytes, bytes, int, bytes]], build: bytes) -> byt
 
 
 def merge(lists: list[list[tuple[bytes, bytes, int, bytes]]]) -> list:
-    """Return each program once, those in more lists first."""
+    """Return each program once: the first list, then those in more lists first."""
     states: dict[tuple, bytes] = {}
     uses: dict[tuple, int] = {}
     for programs in lists:
@@ -78,7 +79,8 @@ def merge(lists: list[list[tuple[bytes, bytes, int, bytes]]]) -> list:
             uses[key] = uses.get(key, 0) + 1
         for *key, state in programs:
             states.setdefault(tuple(key), state)
-    order = sorted(states, key=lambda key: -uses[key])  # stable
+    first = {p[:3] for p in lists[0]}
+    order = sorted(states, key=lambda key: (key not in first, -uses[key]))  # stable
     return [(*key, states[key]) for key in order]
 
 

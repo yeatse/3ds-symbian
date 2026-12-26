@@ -16,8 +16,11 @@
 
 namespace ctr::gpu::warmup {
 
-// A program takes the 808 up to 70 ms, so this many take over a minute.
-constexpr unsigned kMaxPrograms = 1200;
+constexpr unsigned kMaxPrograms = 1200;  // in a list
+// A linked program takes 150 KB of the 808's 128 MB of graphics memory, of which
+// the system has 26 MB and the rest of the game up to 20 MB.
+constexpr unsigned kMaxWarm = 320;    // linked at startup
+constexpr unsigned kMaxLinked = 440;  // at any time
 constexpr unsigned kMaxBytes = 6 * 1024 * 1024;
 constexpr unsigned kMaxStage = 32 * 1024;
 constexpr unsigned kMaxAttributes = 16;
@@ -50,6 +53,20 @@ struct Entry {
   std::uint32_t mask;
   DrawState state;
 };
+
+// The programs to link at startup: the first `max` different ones of both lists.
+inline std::vector<Entry> Select(const std::vector<Entry>& learned,
+                                 const std::vector<Entry>& shipped, unsigned max = kMaxWarm) {
+  std::vector<Entry> out;
+  std::set<std::tuple<std::string_view, std::string_view, std::uint32_t>> seen;
+  for (const auto* list : {&learned, &shipped}) {
+    for (const auto& e : *list) {
+      if (out.size() == max) return out;
+      if (seen.insert({e.vertex, e.fragment, e.mask}).second) out.push_back(e);
+    }
+  }
+  return out;
+}
 
 inline std::uint32_t Checksum(std::string_view bytes) {
   std::uint32_t h = 2166136261u;

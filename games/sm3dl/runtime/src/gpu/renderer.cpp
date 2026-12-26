@@ -173,6 +173,8 @@ void DrawNow(const PicaState& state, bool indexed) {
     return;
   }
   Program& p = *program;
+  static uint32_t draws = 0;
+  p.last_use = ++draws;
   RecordProgramInfo(p);
   gGl.UseProgram(p.id);
   const uint64_t t_uni0 = detailed ? PerfNowUs() : 0;

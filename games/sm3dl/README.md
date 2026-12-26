@@ -19,7 +19,7 @@ replacement. A dump from your own console works too.
 Courses start and can be played on the 808 from 0.1.2 on, with picture and sound in
 order. On the desktop, 12 courses from all eight worlds have been entered.
 
-- Not checked: finishing a course, continuing a save, and 0.1.5 on the phone.
+- Not checked: finishing a course, continuing a save, and 0.1.6 on the phone.
 - When the opening movie changes to the map, one frame is plain blue. The game
   draws nothing there.
 - The analyzer leaves a few immediates for linear memory and AUX unrecognized.
@@ -65,14 +65,16 @@ from materials: collect them with `dump_shaders=1` and check them the same way.
 - Four bones with both normal and tangent has no proof on the phone. It has not
   appeared in the 12 courses.
 
-**Shader list.** `programs.bin` holds the programs of all worlds and is linked at the
-start, with progress shown, then drawn once with the vertex layout and state of its
-first real draw. `events.log` says how many entries were read, or the error. Collect
-it on the desktop with `collect_programs=1`, one file per world and one for the title
+**Shader list.** `programs.bin` holds the programs of all worlds. Graphics memory has
+room for about half of them, so the start links the first 320, with progress shown,
+and draws each once with the vertex layout and state of its first real draw. What was
+drawn in the last sessions comes first, then the order of the file. At most 440
+programs stay linked. `events.log` has the number of entries read, or the error, and
+the graphics memory in use after the start. Collect the list on the desktop with `collect_programs=1`, one file per world and one for the title
 with its demo, and combine them:
 
 ```sh
-tools/merge_programs.py ~/Developer/sm3dl-local/generated/programs.bin IN...
+tools/merge_programs.py ~/Developer/sm3dl-local/generated/programs.bin DEMO WORLD...
 ```
 
 Entries match by the full text of a shader. **After any change to the GLSL that is

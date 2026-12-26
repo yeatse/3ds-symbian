@@ -45,6 +45,8 @@ namespace display = symbian::api::display;
 constexpr uint32_t kQueueSlots = 64;
 constexpr int kOverlayKey = 0xA4;  // EStdKeyDevice0, the left soft key
 constexpr uint64_t kWarmupRedrawUs = 200000;
+// Graphics memory the warmup leaves for the game.
+constexpr long long kWarmupReserve = 36 << 20;
 constexpr TInt kPollUs = 8000;
 // Above the phone application's capture of the End key; held only while
 // the game is in front.
@@ -869,17 +871,27 @@ TInt GpuThread(TAny*) {
     WarmupScreen screen;
     uint64_t shown = 0;
     const ProgramLists lists = PrewarmPrograms([&](unsigned done, unsigned total) {
+      if (done % 32 == 0) {
+        const GpuMemory memory = QueryGpuMemory();
+        if (memory.total > 0 && memory.total - memory.used < kWarmupReserve) return false;
+      }
       const uint64_t now = PerfNowUs();
-      if (done && done < total && now - shown < kWarmupRedrawUs) return;
+      if (done && done < total && now - shown < kWarmupRedrawUs) return true;
       shown = now;
       User::ResetInactivityTime();
       presenter->DrawWarmup(layout, screen, done, total);
       Check((*context)->Swap(), "warmup swap");
+      return true;
     });
     LogEvent("shipped programs", lists.shipped);
     LogEvent("learned programs", lists.learned);
   }
   LogEvent("programs prewarmed", gPerfGauges.prewarmed);
+  {
+    const GpuMemory memory = QueryGpuMemory();
+    LogEvent("graphics memory KB", static_cast<int>(memory.total >> 10));
+    LogEvent("graphics memory used KB", static_cast<int>(memory.used >> 10));
+  }
   PerfInitOnGpuThread();
   gReady.Signal();
   uint32_t command[8];

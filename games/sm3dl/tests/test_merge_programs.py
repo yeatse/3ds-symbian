@@ -23,10 +23,10 @@ def test_damage_is_reported():
         mp.decode(bytes(data))
 
 
-def test_merge_puts_common_programs_first():
-    a, b, c = program(b"a", b"f"), program(b"b", b"f"), program(b"c", b"f")
-    again = program(b"b", b"f", state=9)
-    assert mp.merge([[a, b], [again, c]]) == [b, a, c]
+def test_merge_puts_the_first_list_and_common_programs_first():
+    a, b, c, d = (program(name, b"f") for name in (b"a", b"b", b"c", b"d"))
+    again = program(b"d", b"f", state=9)
+    assert mp.merge([[a], [b, d], [again, c]]) == [a, d, b, c]
 
 
 def test_matches_the_runtime_checksum():

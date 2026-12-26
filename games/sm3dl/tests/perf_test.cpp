@@ -227,6 +227,11 @@ void TestWarmup() {
   assert(decoded[0].vertex == b.vertex && decoded[1].vertex == a.vertex &&
          decoded[2].vertex == c.vertex);
 
+  // At startup the learned ones go first and a program counts once.
+  const auto chosen = Select({b}, {a, b, c}, 2);
+  assert(chosen.size() == 2 && chosen[0].vertex == b.vertex && chosen[1].vertex == a.vertex);
+  assert(Select({b}, {a, b, c}).size() == 3);
+
   // A full cache keeps the front of the list.
   std::vector<std::string> texts;
   for (unsigned i = 0; i < kMaxPrograms + 20; ++i) texts.push_back("v" + std::to_string(i));

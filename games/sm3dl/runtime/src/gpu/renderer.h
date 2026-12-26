@@ -18,7 +18,8 @@ struct ProgramLists {
 };
 // Compiles and draws the programs of both lists. Calls progress(done, total)
 // before each one; it may draw to the window.
-ProgramLists PrewarmPrograms(const std::function<void(unsigned, unsigned)>& progress);
+// `progress` gets the programs done and their total, and returns false to stop.
+ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& progress);
 // Writes them back if this session drew others.
 void SaveProgramWarmup();
 

@@ -92,7 +92,7 @@ struct Program : ProgramDesc {
   const Shader* fragment = nullptr;
   bool pending = false;
   bool warmed = false;   // drawn once at startup
-  bool shipped = false;  // in the list that comes with the game data
+  uint32_t last_use = 0;  // in draws
   bool drawn = false;
   bool failed = false;  // its first draw gave a GL error
   warmup::DrawState first_state{};

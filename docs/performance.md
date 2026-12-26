@@ -19,13 +19,16 @@ in the guest and the GPU thread adds up, although the code overlaps them.
 | `glUniform4fv` of 64 rows and more | 60–210 µs of CPU, sometimes waits of 15–110 ms |
 | A new program | about 67 ms: 42–45 to compile and link, the rest in its first draw |
 | The same program with another vertex layout | about 31 ms in the first such draw: strides and offsets are compiled in |
+| Graphics memory of a linked program | about 150 KB |
 | Bounding box of a draw | about 0.2 µs per vertex, one cache miss each |
 | `eglQueryProfilingDataNOK` | about 35 ms |
 | `glGetError` after a first draw | 32 ms typical, up to 91 ms |
 
 ### Limits of the GPU
 
-BCM2763, VideoCore IV, OpenGL ES 2.0. The driver reports:
+BCM2763, VideoCore IV, OpenGL ES 2.0, with 128 MB of graphics memory, of which the
+system has about 26 MB. When it runs out, the whole phone crawls and the game dies.
+The emulator has no such limit. The driver reports:
 
 | `GL_MAX_…` | |
 | --- | ---: |
