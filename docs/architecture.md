@@ -196,4 +196,3 @@ form of shader needs the phone.
 - CPU faults end the thread without the program's handler.
 - `RSemaphore::Wait` does not return `KErrTimedOut`.
 - A second start of a game in the same emulator process crashes the emulator.
-- Its window does not turn sideways.

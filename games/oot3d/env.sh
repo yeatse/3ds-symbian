@@ -8,6 +8,6 @@ GAME_PORT=18767
 smoke_play() {
   sleep 45
   emu key rsk; sleep 4; emu key rsk; sleep 5          # title, file select
-  emu key lsk; sleep 2; emu touch 127 320; sleep 3    # stacked: save 1
-  emu touch 79 319; sleep 2; emu key lsk; sleep 60    # start, top only
+  emu key lsk; sleep 2; emu touch 320 232; sleep 3    # stacked: save 1
+  emu touch 319 280; sleep 2; emu key lsk; sleep 60    # start, top only
 }

@@ -9,7 +9,7 @@ Everything runs on an arm64 Mac. The phone is tested by the user.
 | Game files | `~/Developer/<game>-local/game/`: `code.bin`, `exheader.bin`, `romfs/`, `romfs.bin`, `title.json` |
 | Analyzer output | `~/Developer/<game>-local/generated/` |
 | Python environment | `~/.venvs/oot3d`, made by `scripts/setup.sh GAME` |
-| Symbian SDK and CLI | `~/symbian-sdk`, `~/.venvs/symbian` (symbian-platform 0.3.3) |
+| Symbian SDK and CLI | `~/symbian-sdk`, `~/.venvs/symbian` (symbian-platform 0.3.6) |
 | Emulator | `~/Developer/Repo/EKA2L1`, built in `build/host` |
 
 The display library of the SDK is rebuilt from the local `symbian-platform` tree
