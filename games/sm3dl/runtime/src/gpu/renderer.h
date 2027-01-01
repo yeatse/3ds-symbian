@@ -12,13 +12,16 @@
 namespace ctr::gpu {
 
 void InitRenderer();
-// Entries of each program list, or the Symbian error that kept it out.
+// Entries of each program list, or the Symbian error that kept it out, and the
+// keys known from both.
 struct ProgramLists {
-  int shipped, learned;
+  int shipped, learned, keys;
 };
 // Compiles and draws the programs of both lists. Calls progress(done, total)
 // before each one; it may draw to the window.
 // `progress` gets the programs done and their total, and returns false to stop.
+// Runs ProbeBackgroundCompile on entries that were not linked.
+void ProbeCompile(const std::function<void(const char*, int)>& log);
 ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& progress);
 // Writes them back if this session drew others.
 void SaveProgramWarmup();

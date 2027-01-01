@@ -13,6 +13,7 @@
 #include <string_view>
 #include <utility>
 
+#include "gpu/compile_probe.h"
 #include "gpu/gpu.h"
 #include "gpu/perf_stats.h"
 #include "gpu/program_hash.h"
@@ -359,6 +360,13 @@ void Reflect(Program& p) {
   // Some drivers reject uploads past the last active array element.
   GLint active = 0;
   glGetProgramiv(p.id, GL_ACTIVE_UNIFORMS, &active);
+  // Each question costs the 808 about 0.3 ms, so ask only for active names.
+  std::vector<std::string> names;
+  const auto locate = [&](const char* name) {
+    return std::find(names.begin(), names.end(), name) != names.end()
+               ? glGetUniformLocation(p.id, name)
+               : -1;
+  };
   for (GLint i = 0; i < active; ++i) {
     char name[64] = {};
     GLint size = 0;
@@ -371,6 +379,7 @@ void Reflect(Program& p) {
     if (char* bracket = std::strchr(name, '[')) {
       *bracket = '\0';
     }
+    names.emplace_back(name);
     if (type == GL_FLOAT_VEC4) {
       if (!std::strcmp(name, "c") && size < p.c_count) {
         p.c_count = size;
@@ -381,43 +390,43 @@ void Reflect(Program& p) {
       }
     }
   }
-  p.c = glGetUniformLocation(p.id, "c");
+  p.c = locate("c");
   p.rows_addressable = p.c >= 0 && glGetUniformLocation(p.id, "c[1]") >= 0;
-  p.depth = glGetUniformLocation(p.id, "u_depth");
-  p.constant = glGetUniformLocation(p.id, "u_const");
-  p.buffer_color = glGetUniformLocation(p.id, "u_buffer_color");
-  p.alpha_ref = glGetUniformLocation(p.id, "u_alpha_ref");
-  p.border = glGetUniformLocation(p.id, "u_border");
+  p.depth = locate("u_depth");
+  p.constant = locate("u_const");
+  p.buffer_color = locate("u_buffer_color");
+  p.alpha_ref = locate("u_alpha_ref");
+  p.border = locate("u_border");
   gGl.UseProgram(p.id);
   for (int i = 0; i < 3; ++i) {
     const std::string name = "u_tex" + std::to_string(i);
-    p.tex[i] = glGetUniformLocation(p.id, name.c_str());
+    p.tex[i] = locate(name.c_str());
     if (p.tex[i] >= 0) {
       glUniform1i(p.tex[i], i);
     }
   }
-  p.fog_sampler = glGetUniformLocation(p.id, "u_fog");
+  p.fog_sampler = locate("u_fog");
   if (p.fog_sampler >= 0) {
     glUniform1i(p.fog_sampler, kFogUnit);
   }
-  p.lights = glGetUniformLocation(p.id, "u_lights");
+  p.lights = locate("u_lights");
   if (p.lights >= 0) {
     glUniform1i(p.lights, 4);
   }
   static const char* const kLightNames[] = {"u_lpos", "u_lamb", "u_ldif", "u_spec0",
                                             "u_spec1"};
   for (int i = 0; i < Program::kLightVectors; ++i) {
-    p.light_location[i] = glGetUniformLocation(p.id, kLightNames[i]);
+    p.light_location[i] = locate(kLightNames[i]);
   }
   static const char* const kLutNames[] = {"u_lut0", "u_lut1", "u_lut2"};
   for (int i = 0; i < 3; ++i) {
-    p.lut_locations[i] = glGetUniformLocation(p.id, kLutNames[i]);
+    p.lut_locations[i] = locate(kLutNames[i]);
   }
-  p.lut_base = glGetUniformLocation(p.id, "u_lutb");
-  p.fog_table = glGetUniformLocation(p.id, "u_fogt");
-  p.fog_base = glGetUniformLocation(p.id, "u_fogb");
-  p.gas = glGetUniformLocation(p.id, "u_gas");
-  p.fog_color = glGetUniformLocation(p.id, "u_fog_color");
+  p.lut_base = locate("u_lutb");
+  p.fog_table = locate("u_fogt");
+  p.fog_base = locate("u_fogb");
+  p.gas = locate("u_gas");
+  p.fog_color = locate("u_fog_color");
 }
 
 bool Link(Program& p, bool warming) {
@@ -541,6 +550,39 @@ void SetConstantLayout(Program& p, ProgramDesc& desc) {
 // The vertex outputs a material needs. Its shaders tell, so this is remembered.
 std::unordered_map<uint64_t, uint32_t> gMaterialVaryings;
 
+// The lists read at startup, with the programs they know by key, sorted.
+struct KnownProgram {
+  uint64_t key;
+  const warmup::Key* desc;
+  const warmup::Entry* entry;
+};
+
+struct KnownPrograms {
+  warmup::Bytes shipped_bytes, learned_bytes;
+  warmup::List shipped, learned;
+  std::vector<KnownProgram, NativeAllocator<KnownProgram>> keys;
+
+  const KnownProgram* Find(uint64_t key) const {
+    const auto it = std::lower_bound(keys.begin(), keys.end(), key,
+                                     [](const KnownProgram& k, uint64_t v) { return k.key < v; });
+    return it != keys.end() && it->key == key ? &*it : nullptr;
+  }
+
+  void Index() {
+    for (const auto* list : {&learned, &shipped}) {
+      if (list->generator != CTR_GENERATOR) continue;
+      for (const auto& key : list->keys) {
+        keys.push_back({key.key, &key, &list->programs[key.program]});
+      }
+      for (const auto& m : list->materials) gMaterialVaryings.emplace(m.key, m.varyings);
+    }
+    std::sort(keys.begin(), keys.end(),
+              [](const KnownProgram& a, const KnownProgram& b) { return a.key < b.key; });
+  }
+};
+
+KnownPrograms gKnown;
+
 uint32_t MaterialVaryings(const FragmentKey& fs) {
   const auto [it, created] = gMaterialVaryings.try_emplace(Fnv(&fs, sizeof(fs), 0));
   if (created) {
@@ -647,41 +689,56 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
   gPerfGauges.total_programs = gPrograms.size() + 1;
   ProgramDesc desc;
   auto& constants = desc.constants;
-  auto& fragment = gFragments[HashFragmentKey(fs) & 63];
-  const bool reuse_fs = fragment.shader && fragment.key == fs;
-  if (reuse_fs) {
-    gLastCompiledFs = fragment.shader->first;
+  VertexStage* vertex = nullptr;  // where to remember what was generated
+  FragmentStage* fragment = nullptr;
+  std::string tail_text;
+  if (const auto* known = gKnown.Find(key)) {
+    const auto& k = *known->desc;
+    std::copy(std::begin(k.constants), std::end(k.constants), constants.source);
+    constants.derived = k.derived;
+    constants.count = k.constant_count;
+    desc.vs_dyn_reads = k.dynamic_reads;
+    desc.light_plan.bits = k.light_plan;
+    gLastCompiledVs = known->entry->vertex;
+    gLastCompiledFs = known->entry->fragment;
+    desc.input_mask = known->entry->mask;
   } else {
-    fragment.shader = nullptr;
-    gLastCompiledFs = GenerateFragmentShader(fs, &fragment.tail);
-  }
-  // The specialized program keeps the outputs of slot.varyings. Without fog a
-  // material needs no more than those.
-  const VertexTail& tail = fragment.tail;
-  const uint32_t varyings = tail.varyings;
-  const std::string tail_text = tail.declarations + tail.body;
-  const uint32_t variant = static_cast<uint32_t>(slot.vertex_hash) ^ varyings;
-  auto& vertex = gVertices[variant & 63];
-  const bool reuse_vs = vertex.program && vertex.position == slot.position &&
-                        vertex.varyings == varyings && vertex.tail == tail_text;
-  if (reuse_vs) {
-    constants = vertex.program->constants;
-    desc.vs_dyn_reads = vertex.program->vs_dyn_reads;
-    gLastCompiledVs = vertex.shader->first;
-  } else {
-    gLastCompiledVs = TranslateVertexShader(vs, &constants, tail);
-    if (slot.variant && slot.variant->derived_id) {
-      constants.derived = slot.variant->derived_id;
-      for (uint32_t i = 0; i < constants.count; ++i) {
-        for (uint32_t k = 0; k < slot.variant->derived.count; ++k) {
-          if (constants.source[i] == slot.variant->derived_row[k]) {
-            constants.source[i] = static_cast<uint8_t>(kFloatUniforms + k);
-            break;
+    fragment = &gFragments[HashFragmentKey(fs) & 63];
+    if (fragment->shader && fragment->key == fs) {
+      gLastCompiledFs = fragment->shader->first;
+    } else {
+      fragment->shader = nullptr;
+      gLastCompiledFs = GenerateFragmentShader(fs, &fragment->tail);
+    }
+    // The specialized program keeps the outputs of slot.varyings. Without fog a
+    // material needs no more than those.
+    const VertexTail& tail = fragment->tail;
+    const uint32_t varyings = tail.varyings;
+    tail_text = tail.declarations + tail.body;
+    const uint32_t variant = static_cast<uint32_t>(slot.vertex_hash) ^ varyings;
+    vertex = &gVertices[variant & 63];
+    if (vertex->program && vertex->position == slot.position &&
+        vertex->varyings == varyings && vertex->tail == tail_text) {
+      constants = vertex->program->constants;
+      desc.vs_dyn_reads = vertex->program->vs_dyn_reads;
+      gLastCompiledVs = vertex->shader->first;
+    } else {
+      gLastCompiledVs = TranslateVertexShader(vs, &constants, tail);
+      if (slot.variant && slot.variant->derived_id) {
+        constants.derived = slot.variant->derived_id;
+        for (uint32_t i = 0; i < constants.count; ++i) {
+          for (uint32_t k = 0; k < slot.variant->derived.count; ++k) {
+            if (constants.source[i] == slot.variant->derived_row[k]) {
+              constants.source[i] = static_cast<uint8_t>(kFloatUniforms + k);
+              break;
+            }
           }
         }
       }
+      desc.vs_dyn_reads = static_cast<uint32_t>(CountDynamicReads(gLastCompiledVs));
     }
-    desc.vs_dyn_reads = static_cast<uint32_t>(CountDynamicReads(gLastCompiledVs));
+    desc.light_plan = tail.light;
+    desc.input_mask = DeclaredAttributes(gLastCompiledVs);
   }
   if (constants.derived) desc.derived = &slot.variant->derived;
   const auto& vs_source = gLastCompiledVs;
@@ -692,8 +749,6 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
   desc.key = key;
   desc.vs_bytes = static_cast<uint32_t>(vs_source.size());
   desc.fs_bytes = static_cast<uint32_t>(fs_source.size());
-  desc.light_plan = tail.light;
-  desc.input_mask = DeclaredAttributes(vs_source);
   desc.fixed_mask = vs.fixed_mask;
   desc.output_mask = vs.output_mask;
   desc.c_count = constants.count;
@@ -707,21 +762,15 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
     if (gAbortHandler) gAbortHandler("vertex shader limit", desc.vs_dyn_reads);
     Fatal("dynamic uniform reads", desc.vs_dyn_reads);
   }
-  if (!reuse_vs) {
-    vertex.shader = Compile(GL_VERTEX_SHADER, vs_source);
-  }
-  if (!reuse_fs) {
-    fragment.key = fs;
-    fragment.shader = Compile(GL_FRAGMENT_SHADER, fs_source);
-  }
-  auto* link =
-      FindLink(vertex.shader, fragment.shader, desc.input_mask, constants);
+  const Shader* const vs_shader = Compile(GL_VERTEX_SHADER, vs_source);
+  const Shader* const fs_shader = Compile(GL_FRAGMENT_SHADER, fs_source);
+  auto* link = FindLink(vs_shader, fs_shader, desc.input_mask, constants);
   const bool cold = !link;
   if (cold) {
-    while (gLinked.size() >= warmup::kMaxLinked) DropProgram(vertex.shader, fragment.shader);
+    while (gLinked.size() >= warmup::kMaxLinked) DropProgram(vs_shader, fs_shader);
     link = &gLinked.emplace_back();
-    link->vertex = vertex.shader;
-    link->fragment = fragment.shader;
+    link->vertex = vs_shader;
+    link->fragment = fs_shader;
   } else if (link->pending) {
     ++gPerfGauges.warm_used;
   }
@@ -741,10 +790,11 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
   }
   gPrograms.emplace(key, link);
   slot.program = link;
-  vertex.program = link;
-  vertex.position = slot.position;
-  vertex.varyings = varyings;
-  vertex.tail = tail_text;
+  if (vertex) {
+    fragment->key = fs;
+    fragment->shader = fs_shader;
+    *vertex = {link, slot.position, fragment->tail.varyings, std::move(tail_text), vs_shader};
+  }
   return link;
 }
 
@@ -932,17 +982,19 @@ bool gWarmupStale = false;
 ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& progress) {
   if (gCollectPrograms) return {};
   const auto start = PerfNowUs();
-  warmup::Bytes shipped_bytes, cached_bytes;
-  std::vector<warmup::Entry> shipped, learned;
   const auto load = [](int err, const warmup::Bytes& bytes,
-                       std::string_view build, std::vector<warmup::Entry>& out) {
+                       std::string_view build, warmup::List& out) {
     if (!err && !warmup::Decode(warmup::View(bytes), build, out)) err = KErrCorrupt;
-    return err ? err : static_cast<int>(out.size());
+    return err ? err : static_cast<int>(out.programs.size());
   };
   ProgramLists lists;
-  lists.shipped = load(warmup::ReadShipped(shipped_bytes), shipped_bytes, warmup::kShippedBuild, shipped);
-  lists.learned = load(warmup::Read(cached_bytes), cached_bytes, GAME_VERSION, learned);
-  const auto entries = warmup::Select(learned, shipped);
+  lists.shipped = load(warmup::ReadShipped(gKnown.shipped_bytes), gKnown.shipped_bytes,
+                       warmup::kShippedBuild, gKnown.shipped);
+  lists.learned = load(warmup::Read(gKnown.learned_bytes), gKnown.learned_bytes, GAME_VERSION,
+                       gKnown.learned);
+  gKnown.Index();
+  lists.keys = static_cast<int>(gKnown.keys.size());
+  const auto entries = warmup::Select(gKnown.learned.programs, gKnown.shipped.programs);
   if (entries.empty()) return lists;
   const auto total = static_cast<unsigned>(entries.size());
   {
@@ -987,6 +1039,15 @@ ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& prog
   return lists;
 }
 
+void ProbeCompile(const std::function<void(const char*, int)>& log) {
+  constexpr unsigned kCount = 32;
+  const auto entries = warmup::Select(gKnown.learned.programs, gKnown.shipped.programs,
+                                      warmup::kMaxWarm + kCount);
+  if (entries.size() < kCount) return;
+  ProbeBackgroundCompile(entries.data() + entries.size() - kCount, kCount, log);
+  gGl.Invalidate();
+}
+
 void ReportFirstDraw(Program& p) {
   const uint64_t start = PerfDetailed() ? PerfNowUs() : 0;
   const GLenum error = glGetError();  // waits for the draw
@@ -1009,19 +1070,32 @@ void ReportFirstDraw(Program& p) {
 
 void SaveProgramWarmup() {
   if (!gWarmupStale) return;
-  std::vector<warmup::Entry> entries, older;
+  warmup::List list, older;
+  list.generator = CTR_GENERATOR;
+  std::unordered_map<const Program*, uint32_t> places;
   for (const auto& p : gLinked) {
     if (p.drawn && !p.failed) {
-      entries.push_back({p.vertex->first, p.fragment->first, p.input_mask, p.first_state});
+      places.emplace(&p, list.programs.size());
+      list.programs.push_back({p.vertex->first, p.fragment->first, p.input_mask, p.first_state});
     }
   }
+  for (const auto& [key, p] : gPrograms) {
+    const auto place = places.find(p);
+    if (place == places.end()) continue;
+    warmup::Key k{.key = key, .derived = p->constants.derived, .program = place->second,
+                  .light_plan = p->light_plan.bits, .dynamic_reads = p->vs_dyn_reads,
+                  .constant_count = p->constants.count};
+    std::copy(std::begin(p->constants.source), std::end(p->constants.source), k.constants);
+    list.keys.push_back(k);
+  }
+  for (const auto& [key, varyings] : gMaterialVaryings) list.materials.push_back({key, varyings, 0});
   // Programs of places not visited this time stay in the cache.
   warmup::Bytes previous, bytes;
   if (gCollectPrograms || warmup::Read(previous) ||
       !warmup::Decode(warmup::View(previous), GAME_VERSION, older)) {
-    older.clear();
+    older = {};
   }
-  const auto n = warmup::Encode(entries, older, GAME_VERSION, bytes,
+  const auto n = warmup::Encode(list, older, GAME_VERSION, bytes,
                                 warmup::kMaxPrograms, warmup::kMaxBytes);
   if (!n) {
     return;

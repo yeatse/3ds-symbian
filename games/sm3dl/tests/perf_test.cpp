@@ -180,6 +180,11 @@ void TestPaletteUpload() {
 
 void TestWarmup() {
   using namespace ctr::gpu::warmup;
+  const auto Programs = [](std::vector<Entry> programs) {
+    List list;
+    list.programs = std::move(programs);
+    return list;
+  };
   DrawState state{};
   state.blend = 1;
   state.blend_func[1] = 0x303;
@@ -187,12 +192,12 @@ void TestWarmup() {
   const Entry a{"vertex1", "fragment1", 0x125, state};
   const Entry b{"vertex2", "fragment1", 0xffff, {}};
   Bytes bytes;
-  std::vector<Entry> decoded;
-  assert(Encode({a, b, a}, {}, "test", bytes) == 2);
-  assert(Decode(View(bytes), "test", decoded) && decoded.size() == 2);
-  assert(decoded[0].vertex == a.vertex && decoded[0].mask == a.mask);
-  assert(!std::memcmp(&decoded[0].state, &state, sizeof(state)));
-  assert(decoded[1].fragment == b.fragment);
+  List decoded;
+  assert(Encode(Programs({a, b, a}), Programs({}), "test", bytes) == 2);
+  assert(Decode(View(bytes), "test", decoded) && decoded.programs.size() == 2);
+  assert(decoded.programs[0].vertex == a.vertex && decoded.programs[0].mask == a.mask);
+  assert(!std::memcmp(&decoded.programs[0].state, &state, sizeof(state)));
+  assert(decoded.programs[1].fragment == b.fragment);
   // Two interleaved attributes, the later one first, and one apart.
   DrawState layout{};
   for (int i : {0, 1, 3}) layout.attributes[i] = {0x1406, 1, 3, 0, 0, 24, 0};
@@ -207,39 +212,55 @@ void TestWarmup() {
   assert(layout.attributes[0].offset == 0 && layout.attributes[1].stream == 1);
   // Both programs share one copy of the fragment source.
   assert(View(bytes).find("fragment1") == View(bytes).rfind("fragment1"));
-  assert(!Decode(View(bytes), "next", decoded) && decoded.empty());
+  assert(!Decode(View(bytes), "next", decoded) && decoded.programs.empty());
   for (unsigned i = 0; i < bytes.size(); ++i) {
     assert(!Decode(View(bytes).substr(0, i), "test", decoded));
     bytes[i] ^= 1;
-    assert(!Decode(View(bytes), "test", decoded) && decoded.empty());
+    assert(!Decode(View(bytes), "test", decoded) && decoded.programs.empty());
     bytes[i] ^= 1;
   }
   // Invalid lengths must be rejected even with an intact checksum.
   std::memset(bytes.data() + 9 + 4, 0xff, 4);
   const auto sum = Checksum(View(bytes).substr(0, bytes.size() - 4));
   std::memcpy(bytes.data() + bytes.size() - 4, &sum, 4);
-  assert(!Decode(View(bytes), "test", decoded) && decoded.empty());
+  assert(!Decode(View(bytes), "test", decoded) && decoded.programs.empty());
 
   // This session's programs come first, earlier ones follow without repeats.
   const Entry c{"vertex3", "fragment3", 1, {}};
-  assert(Encode({b}, {a, b, c}, "test", bytes) == 3);
-  assert(Decode(View(bytes), "test", decoded) && decoded.size() == 3);
-  assert(decoded[0].vertex == b.vertex && decoded[1].vertex == a.vertex &&
-         decoded[2].vertex == c.vertex);
+  assert(Encode(Programs({b}), Programs({a, b, c}), "test", bytes) == 3);
+  assert(Decode(View(bytes), "test", decoded) && decoded.programs.size() == 3);
+  assert(decoded.programs[0].vertex == b.vertex && decoded.programs[1].vertex == a.vertex &&
+         decoded.programs[2].vertex == c.vertex);
 
   // At startup the learned ones go first and a program counts once.
   const auto chosen = Select({b}, {a, b, c}, 2);
   assert(chosen.size() == 2 && chosen[0].vertex == b.vertex && chosen[1].vertex == a.vertex);
   assert(Select({b}, {a, b, c}).size() == 3);
 
+  // Keys follow their program; those of another generator are dropped.
+  List now = Programs({b}), before = Programs({a, b, c});
+  now.generator = before.generator = 5;
+  now.keys.push_back({.key = 1, .program = 0, .constant_count = 2, .constants = {7, 8}});
+  before.keys.push_back({.key = 2, .program = 2});
+  before.keys.push_back({.key = 1, .program = 0});
+  before.materials.push_back({9, 3, 0});
+  assert(Encode(now, before, "test", bytes) == 3 && Decode(View(bytes), "test", decoded));
+  assert(decoded.generator == 5 && decoded.keys.size() == 2 && decoded.materials.size() == 1);
+  assert(decoded.keys[0].program == 0 && decoded.keys[0].constants[1] == 8);
+  assert(decoded.programs[decoded.keys[1].program].vertex == c.vertex);
+  assert(decoded.materials[0].varyings == 3);
+  before.generator = 4;
+  assert(Encode(now, before, "test", bytes) == 3 && Decode(View(bytes), "test", decoded));
+  assert(decoded.keys.size() == 1 && decoded.materials.empty());
+
   // A full cache keeps the front of the list.
   std::vector<std::string> texts;
   for (unsigned i = 0; i < kMaxPrograms + 20; ++i) texts.push_back("v" + std::to_string(i));
   std::vector<Entry> many;
   for (const auto& text : texts) many.push_back({text, "fragment", 1, {}});
-  assert(Encode({c}, many, "test", bytes) == kMaxPrograms);
-  assert(Decode(View(bytes), "test", decoded) && decoded.size() == kMaxPrograms);
-  assert(decoded[0].vertex == c.vertex && decoded[1].vertex == "v0");
+  assert(Encode(Programs({c}), Programs(many), "test", bytes) == kMaxPrograms);
+  assert(Decode(View(bytes), "test", decoded) && decoded.programs.size() == kMaxPrograms);
+  assert(decoded.programs[0].vertex == c.vertex && decoded.programs[1].vertex == "v0");
 
   std::vector<std::string> large;
   for (unsigned i = 0; i < 220; ++i) {
@@ -248,10 +269,10 @@ void TestWarmup() {
   }
   many.clear();
   for (const auto& text : large) many.push_back({text, "fragment", 1, {}});
-  assert(Encode(many, {}, "test", bytes) == 190);
+  assert(Encode(Programs(many), {}, "test", bytes) == 190);
   assert(bytes.size() <= kMaxBytes && Decode(View(bytes), "test", decoded));
   large[0][10] = '\0';
-  assert(Encode({many[0]}, {}, "test", bytes) == 0);
+  assert(Encode(Programs({many[0]}), Programs({}), "test", bytes) == 0);
   assert(!Decode(View(bytes), "test", decoded));
 }
 

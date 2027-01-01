@@ -19,7 +19,7 @@ replacement. A dump from your own console works too.
 Courses start and can be played on the 808 from 0.1.2 on, with picture and sound in
 order. On the desktop, 12 courses from all eight worlds have been entered.
 
-- Not checked: finishing a course, continuing a save, and 0.1.6 on the phone.
+- Not checked: finishing a course, continuing a save, and 0.1.8 on the phone.
 - When the opening movie changes to the map, one frame is plain blue. The game
   draws nothing there.
 - The analyzer leaves a few immediates for linear memory and AUX unrecognized.
@@ -77,8 +77,11 @@ with its demo, and combine them:
 tools/merge_programs.py ~/Developer/sm3dl-local/generated/programs.bin DEMO WORLD...
 ```
 
-Entries match by the full text of a shader. **After any change to the GLSL that is
-generated, collect again**, or the list only costs time. What it lacks is learned on
+The list also maps the hash of a draw's PICA state to its program, so that a known
+program needs no GLSL generated. These keys hold for one state of the generator's
+sources; the build compares a hash of them. Without matching keys, entries match by
+the full text of a shader. **After any change to the files listed at the end of
+`runtime/CMakeLists.txt`, collect again**, or the list only costs time. What it lacks is learned on
 the phone.
 
 ## Optimizations of its own

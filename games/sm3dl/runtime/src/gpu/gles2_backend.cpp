@@ -885,12 +885,18 @@ TInt GpuThread(TAny*) {
     });
     LogEvent("shipped programs", lists.shipped);
     LogEvent("learned programs", lists.learned);
+    LogEvent("known program keys", lists.keys);
   }
   LogEvent("programs prewarmed", gPerfGauges.prewarmed);
   {
     const GpuMemory memory = QueryGpuMemory();
     LogEvent("graphics memory KB", static_cast<int>(memory.total >> 10));
     LogEvent("graphics memory used KB", static_cast<int>(memory.used >> 10));
+  }
+  if (PerfLogMode() > 0) {
+    ProbeCompile([](const char* what, int value) {
+      LogEvent(what, value == -1 ? static_cast<int>(QueryGpuMemory().used >> 10) : value);
+    });
   }
   PerfInitOnGpuThread();
   gReady.Signal();

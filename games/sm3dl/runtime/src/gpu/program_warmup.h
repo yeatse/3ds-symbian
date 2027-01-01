@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -22,6 +23,8 @@ constexpr unsigned kMaxPrograms = 1200;  // in a list
 constexpr unsigned kMaxWarm = 320;    // linked at startup
 constexpr unsigned kMaxLinked = 440;  // at any time
 constexpr unsigned kMaxBytes = 6 * 1024 * 1024;
+constexpr unsigned kMaxKeys = 4096;
+constexpr unsigned kRows = 96;  // kFloatUniforms
 constexpr unsigned kMaxStage = 32 * 1024;
 constexpr unsigned kMaxAttributes = 16;
 constexpr unsigned kMaxStride = 256;
@@ -52,6 +55,30 @@ struct Entry {
   std::string_view vertex, fragment;
   std::uint32_t mask;
   DrawState state;
+};
+
+// What the PICA registers of a draw are hashed to, and what else the generator
+// has to say about the program they select. Saves generating its text.
+struct Key {
+  std::uint64_t key, derived;
+  std::uint32_t program;  // place in the list
+  std::uint32_t light_plan, dynamic_reads, constant_count;
+  std::uint8_t constants[kRows];
+};
+static_assert(sizeof(Key) == 128);
+
+// Hash of a fragment key, and the vertex outputs that material needs.
+struct Material {
+  std::uint64_t key;
+  std::uint32_t varyings, unused;
+};
+static_assert(sizeof(Material) == 16);
+
+struct List {
+  std::vector<Entry> programs;
+  std::uint32_t generator = 0;  // hash of the generator's source files
+  std::vector<Key, NativeAllocator<Key>> keys;
+  std::vector<Material> materials;
 };
 
 // The programs to link at startup: the first `max` different ones of both lists.
@@ -116,45 +143,75 @@ void PutWord(String& bytes, std::uint32_t value) {
 // `links` first, then what `older` has beyond them, so that a full cache drops
 // the programs that have gone unused for longest. The build string also
 // invalidates old generator outputs when the runtime is upgraded.
-inline unsigned Encode(const std::vector<Entry>& links,
-                       const std::vector<Entry>& older, std::string_view build,
+inline unsigned Encode(const List& links, const List& older, std::string_view build,
                        Bytes& bytes, unsigned max_programs = kMaxPrograms,
                        unsigned max_bytes = kMaxBytes) {
   std::unordered_map<std::string_view, std::uint32_t> index;
   std::vector<std::string_view> stages;
-  std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> seen;
-  std::string table;
-  std::size_t size = 4 + build.size() + 1 + 3 * sizeof(std::uint32_t);
+  std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> seen;
+  std::set<std::uint64_t> keys, materials;
+  std::string table, key_table, material_table;
+  std::size_t size = 4 + build.size() + 1 + 6 * sizeof(std::uint32_t);
   unsigned n = 0;
   for (const auto* list : {&links, &older}) {
-    for (const auto& e : *list) {
-      if (n == max_programs) break;
+    constexpr auto kDropped = ~0u;
+    std::vector<std::uint32_t> places(list->programs.size(), kDropped);
+    for (std::size_t i = 0; i < places.size(); ++i) {
+      const auto& e = list->programs[i];
       if (e.mask > 0xffff || !ValidStage(e.vertex) || !ValidStage(e.fragment)) {
         continue;
+      }
+      const auto old_vertex = index.find(e.vertex), old_fragment = index.find(e.fragment);
+      if (old_vertex != index.end() && old_fragment != index.end()) {
+        const auto it = seen.find({old_vertex->second, old_fragment->second, e.mask});
+        if (it != seen.end()) {
+          places[i] = it->second;
+          continue;
+        }
       }
       std::size_t added = 3 * sizeof(std::uint32_t) + sizeof(DrawState);
       for (const auto text : {e.vertex, e.fragment}) {
         if (!index.contains(text)) added += sizeof(std::uint32_t) + text.size();
       }
-      if (size + added > max_bytes) continue;
+      if (n == max_programs || size + added > max_bytes) continue;
       auto stage = [&](std::string_view text) {
         const auto [it, fresh] = index.emplace(text, stages.size());
         if (fresh) stages.push_back(text);
         return it->second;
       };
       const std::uint32_t vertex = stage(e.vertex), fragment = stage(e.fragment);
-      if (!seen.insert({vertex, fragment, e.mask}).second) continue;
+      seen.emplace(std::tuple{vertex, fragment, e.mask}, n);
       size += added;
       PutWord(table, vertex);
       PutWord(table, fragment);
       PutWord(table, e.mask);
       table.append(reinterpret_cast<const char*>(&e.state), sizeof(e.state));
-      ++n;
+      places[i] = n++;
+    }
+    // Keys and materials of another generator are not worth keeping.
+    if (list->generator != links.generator) continue;
+    for (auto key : list->keys) {
+      if (key.program >= places.size() || places[key.program] == kDropped ||
+          keys.size() == kMaxKeys || size + sizeof(key) > max_bytes ||
+          !keys.insert(key.key).second) {
+        continue;
+      }
+      key.program = places[key.program];
+      key_table.append(reinterpret_cast<const char*>(&key), sizeof(key));
+      size += sizeof(key);
+    }
+    for (const auto& material : list->materials) {
+      if (materials.size() == kMaxKeys || size + sizeof(material) > max_bytes ||
+          !materials.insert(material.key).second) {
+        continue;
+      }
+      material_table.append(reinterpret_cast<const char*>(&material), sizeof(material));
+      size += sizeof(material);
     }
   }
   bytes.clear();
   bytes.reserve(size);
-  bytes = "GLW3";
+  bytes = "GLW4";
   bytes.append(build);
   bytes.push_back('\0');
   PutWord(bytes, stages.size());
@@ -164,20 +221,25 @@ inline unsigned Encode(const std::vector<Entry>& links,
   }
   PutWord(bytes, n);
   bytes.append(table);
+  PutWord(bytes, links.generator);
+  PutWord(bytes, keys.size());
+  bytes.append(key_table);
+  PutWord(bytes, materials.size());
+  bytes.append(material_table);
   PutWord(bytes, Checksum(View(bytes)));
   return n;
 }
 
-inline bool Decode(std::string_view bytes, std::string_view build,
-                   std::vector<Entry>& links) {
-  links.clear();
+// The entries of `list` point into `bytes`.
+inline bool Decode(std::string_view bytes, std::string_view build, List& list) {
+  list = {};
   std::uint32_t sum;
   if (bytes.size() > kMaxBytes || bytes.size() < 5 + build.size() + sizeof(sum)) {
     return false;
   }
   std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
   bytes.remove_suffix(sizeof(sum));
-  if (!bytes.starts_with("GLW3") || bytes.substr(4, build.size()) != build ||
+  if (!bytes.starts_with("GLW4") || bytes.substr(4, build.size()) != build ||
       bytes[4 + build.size()] || Checksum(bytes) != sum) {
     return false;
   }
@@ -201,7 +263,8 @@ inline bool Decode(std::string_view bytes, std::string_view build,
     bytes.remove_prefix(size);
   }
   if (!take(&count, sizeof(count)) || count > kMaxPrograms) return false;
-  std::vector<Entry> decoded;
+  List decoded;
+  decoded.programs.reserve(count);
   for (; count; --count) {
     std::uint32_t header[3];
     Entry e;
@@ -216,15 +279,32 @@ inline bool Decode(std::string_view bytes, std::string_view build,
     e.vertex = stages[header[0]];
     e.fragment = stages[header[1]];
     e.mask = header[2];
-    decoded.push_back(e);
+    decoded.programs.push_back(e);
   }
-  if (!bytes.empty()) return false;
-  links.swap(decoded);
-  return !links.empty();
+  if (!take(&decoded.generator, sizeof(decoded.generator)) || !take(&count, sizeof(count)) ||
+      count > kMaxKeys) {
+    return false;
+  }
+  decoded.keys.resize(count);
+  for (auto& key : decoded.keys) {
+    if (!take(&key, sizeof(key)) || key.program >= decoded.programs.size() ||
+        key.constant_count > kRows) {
+      return false;
+    }
+  }
+  if (!take(&count, sizeof(count)) || count > kMaxKeys) return false;
+  decoded.materials.resize(count);
+  for (auto& material : decoded.materials) {
+    if (!take(&material, sizeof(material))) return false;
+  }
+  if (!bytes.empty() || decoded.programs.empty()) return false;
+  list = std::move(decoded);
+  return true;
 }
 
 // The build string of the shipped list. It outlives runtime versions: an entry
 // the shader generator no longer produces costs time but never shows.
+// Keys and materials hold only for the generator that wrote them.
 inline constexpr std::string_view kShippedBuild = "collected";
 
 int Read(Bytes& bytes);
