@@ -19,7 +19,7 @@ replacement. A dump from your own console works too.
 Courses start and can be played on the 808 from 0.1.2 on, with picture and sound in
 order. On the desktop, 12 courses from all eight worlds have been entered.
 
-- Not checked: finishing a course, continuing a save, and 0.1.8 on the phone.
+- Not checked: finishing a course, continuing a save, and 0.1.9 on the phone.
 - When the opening movie changes to the map, one frame is plain blue. The game
   draws nothing there.
 - The analyzer leaves a few immediates for linear memory and AUX unrecognized.
@@ -65,24 +65,31 @@ from materials: collect them with `dump_shaders=1` and check them the same way.
 - Four bones with both normal and tangent has no proof on the phone. It has not
   appeared in the 12 courses.
 
-**Shader list.** `programs.bin` holds the programs of all worlds. Graphics memory has
-room for about half of them, so the start links the first 320, with progress shown,
-and draws each once with the vertex layout and state of its first real draw. What was
-drawn in the last sessions comes first, then the order of the file. At most 440
-programs stay linked. `events.log` has the number of entries read, or the error, and
-the graphics memory in use after the start. Collect the list on the desktop with `collect_programs=1`, one file per world and one for the title
-with its demo, and combine them:
+**Shader list.** `programs.bin` holds the programs of all worlds and which stage
+draws them. Graphics memory has room for about half of them, so they are linked when
+needed, each drawn once with the vertex layout and state of its first real draw:
+
+- at the start, with progress shown, those of the title and its demo;
+- while the game loads a stage, those of that stage, one between two batches of GPU
+  commands. A stage is known by the place of its `StageMap1.szs` in `romfs.bin`.
+
+At most 440 programs stay linked; the one not used for longest goes. What is drawn
+is remembered on the phone, with its stage. `events.log` has the number of entries
+read, or the error, the graphics memory in use after the start, and for each stage
+the programs to link and the time that took.
+
+Collect the list on the desktop with `collect_programs=1`, one file per world and one
+for the title with its demo, and combine them:
 
 ```sh
-tools/merge_programs.py ~/Developer/sm3dl-local/generated/programs.bin DEMO WORLD...
+tools/merge_programs.py ~/Developer/sm3dl-local/generated/programs.bin IN...
 ```
 
 The list also maps the hash of a draw's PICA state to its program, so that a known
 program needs no GLSL generated. These keys hold for one state of the generator's
 sources; the build compares a hash of them. Without matching keys, entries match by
 the full text of a shader. **After any change to the files listed at the end of
-`runtime/CMakeLists.txt`, collect again**, or the list only costs time. What it lacks is learned on
-the phone.
+`runtime/CMakeLists.txt`, collect again**, or the list only costs time.
 
 ## Optimizations of its own
 

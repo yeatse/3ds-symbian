@@ -3,8 +3,8 @@
 
 With collect_programs=1 the runtime writes every program a session draws to
 programs.bin. This joins several of those files into sm3dl/programs.bin, which
-the phone links at startup as far as its memory allows. The programs of the first
-file come first, then those found in more files.
+the phone links from: at startup what the title needs, and each stage's while the
+game loads it. Programs found in more files come first.
 
 The list is made from the game's shaders: keep it with the game data, never in
 the repository.
@@ -16,7 +16,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MAGIC = b"GLW4"
+MAGIC = b"GLW5"
 SHIPPED_BUILD = b"collected"
 STATE_SIZE = 182
 KEY_SIZE = 128  # the program is the word at 16
@@ -24,6 +24,7 @@ MATERIAL_SIZE = 16
 # Limits of runtime/src/gpu/program_warmup.h.
 MAX_PROGRAMS = 1200
 MAX_KEYS = 4096
+MAX_USES = 32768
 MAX_BYTES = 6 * 1024 * 1024
 
 
@@ -44,6 +45,8 @@ class ProgramList:
     # Each key with its data around the place of its program in the list.
     keys: list[tuple[bytes, int, bytes]] = field(default_factory=list)
     materials: list[bytes] = field(default_factory=list)
+    # The stages that draw programs, as (stage, place of the program).
+    uses: list[tuple[int, int]] = field(default_factory=list)
 
 
 def decode(data: bytes) -> ProgramList:
@@ -68,9 +71,10 @@ def decode(data: bytes) -> ProgramList:
     generator = word()
     keys = [(take(16), word(), take(KEY_SIZE - 20)) for _ in range(word())]
     materials = [take(MATERIAL_SIZE) for _ in range(word())]
+    uses = [(word(), word()) for _ in range(word())]
     if at + 4 != len(data):
         raise ValueError("trailing data")
-    return ProgramList(programs, generator, keys, materials)
+    return ProgramList(programs, generator, keys, materials, uses)
 
 
 def encode(merged: ProgramList, build: bytes) -> bytes:
@@ -86,11 +90,13 @@ def encode(merged: ProgramList, build: bytes) -> bytes:
     out += struct.pack("<2I", merged.generator, len(merged.keys))
     out += b"".join(a + struct.pack("<I", place) + b for a, place, b in merged.keys)
     out += struct.pack("<I", len(merged.materials)) + b"".join(merged.materials)
+    out += struct.pack("<I", len(merged.uses))
+    out += b"".join(struct.pack("<2I", *use) for use in merged.uses)
     return out + struct.pack("<I", checksum(out))
 
 
 def merge(lists: list[ProgramList]) -> ProgramList:
-    """Return each program once: the first list, then those in more lists first."""
+    """Return each program once, those in more lists first."""
     if len({one.generator for one in lists}) != 1:
         raise ValueError("lists of different shader generators")
     states: dict[tuple, bytes] = {}
@@ -100,8 +106,7 @@ def merge(lists: list[ProgramList]) -> ProgramList:
             uses[key] = uses.get(key, 0) + 1
         for *key, state in one.programs:
             states.setdefault(tuple(key), state)
-    first = {p[:3] for p in lists[0].programs}
-    order = sorted(states, key=lambda key: (key not in first, -uses[key]))  # stable
+    order = sorted(states, key=lambda key: -uses[key])  # stable
     place = {key: i for i, key in enumerate(order)}
     keys: dict[bytes, tuple[bytes, int, bytes]] = {}
     materials: dict[bytes, bytes] = {}
@@ -113,8 +118,9 @@ def merge(lists: list[ProgramList]) -> ProgramList:
         for material in one.materials:
             if materials.setdefault(material[:8], material) != material:
                 raise ValueError(f"material {material[:8].hex()} has two outputs")
+    stages = {(stage, place[one.programs[at][:3]]): None for one in lists for stage, at in one.uses}
     return ProgramList([(*key, states[key]) for key in order], lists[0].generator,
-                       list(keys.values()), list(materials.values()))
+                       list(keys.values()), list(materials.values()), list(stages))
 
 
 def main() -> int:
@@ -124,9 +130,11 @@ def main() -> int:
     args = parser.parse_args()
     merged = merge([decode(path.read_bytes()) for path in args.inputs])
     data = encode(merged, SHIPPED_BUILD)
-    counts = f"{len(merged.programs)} programs, {len(merged.keys)} keys, {len(data)} bytes"
+    counts = (f"{len(merged.programs)} programs, {len(merged.keys)} keys, "
+              f"{len({stage for stage, _ in merged.uses})} stages, {len(data)} bytes")
     if (len(merged.programs) > MAX_PROGRAMS or len(data) > MAX_BYTES
-            or max(len(merged.keys), len(merged.materials)) > MAX_KEYS):
+            or max(len(merged.keys), len(merged.materials)) > MAX_KEYS
+            or len(merged.uses) > MAX_USES):
         print(f"{counts}: too many", file=sys.stderr)
         return 1
     args.output.write_bytes(data)

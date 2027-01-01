@@ -10,14 +10,16 @@
 #include <cstdlib>
 #include <functional>
 #include <list>
+#include <memory>
+#include <set>
 #include <string_view>
 #include <utility>
 
-#include "gpu/compile_probe.h"
 #include "gpu/gpu.h"
 #include "gpu/perf_stats.h"
 #include "gpu/program_hash.h"
 #include "gpu/shader_dump.h"
+#include "gpu/stages.h"
 #include "gpu/stall_trace.h"
 #include "gpu/tev_shader_gen.h"
 #include "gpu/vertex_specializer.h"
@@ -30,18 +32,22 @@ bool gCollectPrograms = false;
 namespace {
 
 // Many PICA keys may select one GL program. Its uniforms and the shadow
-// copies tracking them must always have exactly one owner.
+// copies tracking them must always have exactly one owner. Those dropped to save
+// memory stay here without their GL object, as do the texts of their shaders.
 std::list<Program> gLinked;
+unsigned gLive = 0;  // with a GL object
 
 ShaderCache gVertexShaders, gFragmentShaders;
 
 }  // namespace
 
 std::unordered_map<uint64_t, Program*> gPrograms;
+uint32_t gDrawClock = 0;
+uint32_t gStage = 0;
 
 namespace {
 
-// Position slices live for the GL context, programs until DropProgram.
+// Position slices live for the GL context.
 // unordered_map rehash preserves references. The short lookup tables below
 // borrow those entries and never own a second copy of source or position code.
 std::unordered_map<uint64_t, PositionSlice> gPositionSlices;
@@ -152,10 +158,8 @@ const Shader* Compile(GLenum type, const std::string& source,
                       bool warming = false) {
   // Each linked program keeps its own uniforms, but stages can be shared.
   auto& cache = type == GL_VERTEX_SHADER ? gVertexShaders : gFragmentShaders;
-  const auto it = cache.find(source);
-  if (it != cache.end()) {
-    return &*it;
-  }
+  const auto [it, fresh] = cache.try_emplace(source, 0);
+  if (it->second) return &*it;
   const GLuint shader = glCreateShader(type);
   const char* text = source.c_str();
   glShaderSource(shader, 1, &text, nullptr);
@@ -168,6 +172,7 @@ const Shader* Compile(GLenum type, const std::string& source,
     RDebug::Printf(GAME_TAG " gpu shader compile failed: %s", log);
     if (warming) {
       glDeleteShader(shader);
+      if (fresh) cache.erase(it);
       return nullptr;
     }
     DumpShader(type == GL_VERTEX_SHADER ? "fail.vert" : "fail.frag", source);
@@ -185,7 +190,8 @@ const Shader* Compile(GLenum type, const std::string& source,
     }
     Fatal("compile generated shader", type);
   }
-  return &*cache.emplace(source, shader).first;
+  it->second = shader;
+  return &*it;
 }
 
 uint32_t InputMask(const PicaState& state) {
@@ -431,6 +437,7 @@ void Reflect(Program& p) {
 
 bool Link(Program& p, bool warming) {
   p.id = glCreateProgram();
+  ++gLive;
   glAttachShader(p.id, p.vertex->second);
   glAttachShader(p.id, p.fragment->second);
   int next = 0;
@@ -465,6 +472,8 @@ bool Link(Program& p, bool warming) {
     RDebug::Printf(GAME_TAG " gpu program link failed: %s", log);
     if (warming) {
       glDeleteProgram(p.id);
+      p.id = 0;
+      --gLive;
       return false;
     }
     gLastInfoLog = log;
@@ -495,44 +504,32 @@ Program* FindLink(const Shader* vs, const Shader* fs, uint32_t mask,
   return nullptr;
 }
 
-// Frees a shader that no program uses.
-void DropShader(ShaderCache& cache, const Shader* shader) {
-  for (const auto& p : gLinked) {
-    if (p.vertex == shader || p.fragment == shader) return;
+void Unlink(Program& victim) {
+  glDeleteProgram(victim.id);
+  victim.id = 0;
+  --gLive;
+  ++gPerfGauges.dropped;
+  gGl.program_valid = false;  // the name may come again
+  for (const Shader* shader : {victim.vertex, victim.fragment}) {
+    const bool used = std::any_of(gLinked.begin(), gLinked.end(), [&](const Program& p) {
+      return p.id && (p.vertex == shader || p.fragment == shader);
+    });
+    if (used) continue;
+    glDeleteShader(shader->second);
+    const_cast<Shader*>(shader)->second = 0;
   }
-  for (auto& stage : gFragments) {
-    if (stage.shader == shader) stage = {};
-  }
-  glDeleteShader(shader->second);
-  cache.erase(cache.find(shader->first));
 }
 
-// Makes room for one more program. Those from the list that were never drawn go
-// first, the least important one of them before the others, then the one whose
-// last draw is the longest ago. `vs` and `fs` are the shaders of the new one.
-void DropProgram(const Shader* vs, const Shader* fs) {
-  auto victim = gLinked.end();
-  for (auto it = gLinked.begin(); it != gLinked.end(); ++it) {
-    if (victim == gLinked.end() || it->pending ||
-        (!victim->pending && it->last_use < victim->last_use)) {
-      victim = it;
+// Makes room for one more program: the one whose last use is the longest ago
+// goes. Call this before compiling, which may bring one of its shaders back.
+void MakeRoom() {
+  while (gLive >= warmup::kMaxLinked) {
+    Program* victim = nullptr;
+    for (auto& p : gLinked) {
+      if (p.id && (!victim || p.last_use < victim->last_use)) victim = &p;
     }
+    Unlink(*victim);
   }
-  const Program* const p = &*victim;
-  std::erase_if(gPrograms, [&](const auto& entry) { return entry.second == p; });
-  for (auto& slot : gProgramHashes) {
-    if (slot.program == p) slot.program = nullptr;
-  }
-  for (auto& stage : gVertices) {
-    if (stage.program == p) stage = {};
-  }
-  glDeleteProgram(p->id);
-  gGl.program_valid = false;  // the name may come again
-  const Shader *const old_vs = p->vertex, *const old_fs = p->fragment;
-  gLinked.erase(victim);
-  if (old_vs != vs) DropShader(gVertexShaders, old_vs);
-  if (old_fs != fs) DropShader(gFragmentShaders, old_fs);
-  ++gPerfGauges.dropped;
 }
 
 void SetConstantLayout(Program& p, ProgramDesc& desc) {
@@ -545,6 +542,30 @@ void SetConstantLayout(Program& p, ProgramDesc& desc) {
   for (int i = 0; !p.uses_palette && i < p.c_count; ++i) {
     p.uses_palette = InBonePalette(p.constants.source[i]);
   }
+}
+
+// Links a dropped program again. What is known of its uniforms is void.
+bool Relink(Program& p, bool warming) {
+  MakeRoom();
+  ProgramDesc desc = p;
+  Program fresh;
+  static_cast<ProgramDesc&>(fresh) = desc;
+  fresh.vertex = p.vertex;
+  fresh.fragment = p.fragment;
+  fresh.pending = p.pending;
+  fresh.warmed = p.warmed;
+  fresh.last_use = p.last_use;
+  fresh.stage = p.stage;
+  fresh.drawn = p.drawn;
+  fresh.failed = p.failed;
+  fresh.first_state = p.first_state;
+  p = fresh;
+  if (!Compile(GL_VERTEX_SHADER, p.vertex->first, warming) ||
+      !Compile(GL_FRAGMENT_SHADER, p.fragment->first, warming)) {
+    return false;
+  }
+  if (!p.pending) SetConstantLayout(p, desc);
+  return Link(p, warming);
 }
 
 // The vertex outputs a material needs. Its shaders tell, so this is remembered.
@@ -664,7 +685,7 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
   if (plan.count && !expanded && !PrepareDraw(state, slot, plan, fs.fog)) {
     return nullptr;
   }
-  if (slot.program && slot.skip_fog == plan.skip_fog) {
+  if (slot.program && slot.program->id && slot.skip_fog == plan.skip_fog) {
     return slot.program;
   }
   slot.skip_fog = plan.skip_fog;
@@ -679,6 +700,7 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
   auto found = gPrograms.find(key);
   if (found != gPrograms.end()) {
     slot.program = found->second;
+    if (!slot.program->id) Relink(*slot.program, false);
     return slot.program;
   }
   const bool detailed = PerfDetailed();
@@ -762,17 +784,18 @@ Program* GetProgram(const PicaState& state, DrawPlan& plan) {
     if (gAbortHandler) gAbortHandler("vertex shader limit", desc.vs_dyn_reads);
     Fatal("dynamic uniform reads", desc.vs_dyn_reads);
   }
+  MakeRoom();
   const Shader* const vs_shader = Compile(GL_VERTEX_SHADER, vs_source);
   const Shader* const fs_shader = Compile(GL_FRAGMENT_SHADER, fs_source);
   auto* link = FindLink(vs_shader, fs_shader, desc.input_mask, constants);
   const bool cold = !link;
   if (cold) {
-    while (gLinked.size() >= warmup::kMaxLinked) DropProgram(vs_shader, fs_shader);
     link = &gLinked.emplace_back();
     link->vertex = vs_shader;
     link->fragment = fs_shader;
-  } else if (link->pending) {
-    ++gPerfGauges.warm_used;
+  } else {
+    if (!link->id) Relink(*link, false);
+    if (link->pending) ++gPerfGauges.warm_used;
   }
   if (cold || link->pending) {
     SetConstantLayout(*link, desc);
@@ -896,6 +919,7 @@ class WarmupTarget {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture_);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
     auto enable = [](GLenum what, bool on) { on ? glEnable(what) : glDisable(what); };
     enable(GL_BLEND, s.blend);
     enable(GL_DEPTH_TEST, s.depth_test);
@@ -979,73 +1003,147 @@ warmup::DrawState CurrentDrawState() {
 // Set once a program was drawn since the list was saved.
 bool gWarmupStale = false;
 
+namespace {
+
+// Programs that were drawn in a stage, in this session.
+std::set<std::pair<uint32_t, const Program*>> gUses;
+
+// The live program of a list entry.
+Program* FindWarm(const warmup::Entry& e, bool live) {
+  for (auto& p : gLinked) {
+    if ((p.id != 0) == live && p.input_mask == e.mask && p.vertex->first == e.vertex &&
+        p.fragment->first == e.fragment) {
+      return &p;
+    }
+  }
+  return nullptr;
+}
+
+// Links a program and draws it once. False if the driver refused.
+bool Warm(const warmup::Entry& e, WarmupTarget& target) {
+  if (std::popcount(e.mask) > gMaxAttribs) return true;
+  Program* p = FindWarm(e, false);
+  const bool fresh = !p;
+  if (p) {
+    if (!Relink(*p, true)) return false;
+  } else {
+    MakeRoom();
+    const auto* vs = Compile(GL_VERTEX_SHADER, std::string(e.vertex), true);
+    const auto* fs = vs ? Compile(GL_FRAGMENT_SHADER, std::string(e.fragment), true) : nullptr;
+    if (!fs) return false;
+    p = &gLinked.emplace_back();
+    p->vertex = vs;
+    p->fragment = fs;
+    p->input_mask = e.mask;
+    p->pending = true;
+    p->warmed = true;
+    p->first_state = e.state;
+    if (!Link(*p, true)) {
+      gLinked.pop_back();
+      return false;
+    }
+  }
+  p->last_use = gDrawClock;
+  glGetError();  // not one of the game's
+  if (const GLenum error = target.Draw(*p, e.state)) {
+    RDebug::Printf(GAME_TAG " gpu warmup draw failed: 0x%04x", error);
+    if (fresh) {
+      glDeleteProgram(p->id);
+      --gLive;
+      gLinked.pop_back();
+    }
+    return false;
+  }
+  ++gPerfGauges.prewarmed;
+  return true;
+}
+
+// What is left to do for gStage.
+struct StageWork {
+  std::vector<const warmup::Entry*> entries;
+  size_t next = 0;
+  uint64_t start = 0;
+  std::unique_ptr<WarmupTarget> target;
+} gStageWork;
+
+}  // namespace
+
 ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& progress) {
-  if (gCollectPrograms) return {};
+  ProgramLists lists{};
+  lists.stages = LoadStages();
+  if (gCollectPrograms) return lists;
   const auto start = PerfNowUs();
   const auto load = [](int err, const warmup::Bytes& bytes,
                        std::string_view build, warmup::List& out) {
     if (!err && !warmup::Decode(warmup::View(bytes), build, out)) err = KErrCorrupt;
     return err ? err : static_cast<int>(out.programs.size());
   };
-  ProgramLists lists;
   lists.shipped = load(warmup::ReadShipped(gKnown.shipped_bytes), gKnown.shipped_bytes,
                        warmup::kShippedBuild, gKnown.shipped);
   lists.learned = load(warmup::Read(gKnown.learned_bytes), gKnown.learned_bytes, GAME_VERSION,
                        gKnown.learned);
   gKnown.Index();
   lists.keys = static_cast<int>(gKnown.keys.size());
-  const auto entries = warmup::Select(gKnown.learned.programs, gKnown.shipped.programs);
+  // What is drawn before the player does anything.
+  std::vector<const warmup::Entry*> entries;
+  for (const uint32_t stage : {uint32_t{0}, GetStages().title, GetStages().demo}) {
+    for (const auto* e : warmup::Select(gKnown.learned, gKnown.shipped, stage)) {
+      entries.push_back(e);
+    }
+  }
   if (entries.empty()) return lists;
-  const auto total = static_cast<unsigned>(entries.size());
   {
     WarmupTarget target;
     unsigned done = 0;
-    for (const auto& e : entries) {
-      if (!progress(done++, total)) break;
-      if (std::popcount(e.mask) > gMaxAttribs) {
-        continue;
-      }
-      const auto* vs = Compile(GL_VERTEX_SHADER, std::string(e.vertex), true);
-      const auto* fs = vs ? Compile(GL_FRAGMENT_SHADER, std::string(e.fragment), true) : nullptr;
-      if (!fs) {
-        break;
-      }
-      auto& p = gLinked.emplace_back();
-      p.vertex = vs;
-      p.fragment = fs;
-      p.input_mask = e.mask;
-      p.pending = true;
-      p.warmed = true;
-      p.first_state = e.state;
-      if (!Link(p, true)) {
-        gLinked.pop_back();
-        break;
-      }
-      // An error leaves the driver in doubt: stop asking it for more.
-      if (const GLenum error = target.Draw(p, e.state)) {
-        RDebug::Printf(GAME_TAG " gpu warmup draw failed: 0x%04x", error);
-        glDeleteProgram(p.id);
-        gLinked.pop_back();
-        break;
-      }
-      ++gPerfGauges.prewarmed;
+    for (const auto* e : entries) {
+      if (!progress(done++, entries.size())) break;
+      if (!FindWarm(*e, true) && !Warm(*e, target)) break;
     }
-    progress(total, total);
+    progress(entries.size(), entries.size());
   }
   gGl.Invalidate();
   gPerfGauges.prewarm_ms = (PerfNowUs() - start) / 1000;
-  RDebug::Printf(GAME_TAG " gpu prewarmed %u of %u programs in %u ms",
-                 gPerfGauges.prewarmed, total, gPerfGauges.prewarm_ms);
   return lists;
 }
 
-void ProbeCompile(const std::function<void(const char*, int)>& log) {
-  constexpr unsigned kCount = 32;
-  const auto entries = warmup::Select(gKnown.learned.programs, gKnown.shipped.programs,
-                                      warmup::kMaxWarm + kCount);
-  if (entries.size() < kCount) return;
-  ProbeBackgroundCompile(entries.data() + entries.size() - kCount, kCount, log);
-  gGl.Invalidate();
+StageStep PrepareStage() {
+  StageStep step;
+  auto& work = gStageWork;
+  if (const uint32_t stage = RequestedStage(); stage != gStage) {
+    gStage = stage;
+    work = {};
+    gGl.Invalidate();  // that may have deleted the target
+    work.start = PerfNowUs();
+    for (const auto* e : warmup::Select(gKnown.learned, gKnown.shipped, stage)) {
+      // Those that are there count as used, so that they stay.
+      if (Program* p = FindWarm(*e, true)) {
+        p->last_use = gDrawClock;
+      } else {
+        work.entries.push_back(e);
+      }
+    }
+    step.entered = true;
+    step.programs = static_cast<int>(work.entries.size());
+  }
+  if (work.next < work.entries.size()) {
+    if (!work.target) work.target = std::make_unique<WarmupTarget>();
+    const auto& e = *work.entries[work.next++];
+    // A draw may have been faster.
+    if (!FindWarm(e, true) && !Warm(e, *work.target)) work.next = work.entries.size();
+    step.busy = work.next < work.entries.size();
+    if (!step.busy) {
+      step.done = true;
+      step.ms = static_cast<int>((PerfNowUs() - work.start) / 1000);
+      work = {};
+    }
+    gGl.Invalidate();
+  }
+  return step;
+}
+
+void RecordStage(Program& p) {
+  p.stage = gStage;
+  if (gUses.emplace(gStage, &p).second) gWarmupStale = true;
 }
 
 void ReportFirstDraw(Program& p) {
@@ -1087,6 +1185,10 @@ void SaveProgramWarmup() {
                   .constant_count = p->constants.count};
     std::copy(std::begin(p->constants.source), std::end(p->constants.source), k.constants);
     list.keys.push_back(k);
+  }
+  for (const auto& [stage, p] : gUses) {
+    const auto place = places.find(p);
+    if (place != places.end()) list.uses.push_back({stage, place->second});
   }
   for (const auto& [key, varyings] : gMaterialVaryings) list.materials.push_back({key, varyings, 0});
   // Programs of places not visited this time stay in the cache.

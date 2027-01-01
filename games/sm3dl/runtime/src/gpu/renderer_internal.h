@@ -91,8 +91,9 @@ struct Program : ProgramDesc {
   const Shader* vertex = nullptr;
   const Shader* fragment = nullptr;
   bool pending = false;
-  bool warmed = false;   // drawn once at startup
-  uint32_t last_use = 0;  // in draws
+  bool warmed = false;   // drawn once ahead of its use
+  uint32_t last_use = 0;  // gDrawClock
+  uint32_t stage = ~0u;   // where it was drawn last
   bool drawn = false;
   bool failed = false;  // its first draw gave a GL error
   warmup::DrawState first_state{};
@@ -294,6 +295,9 @@ struct GlStateCache {
 extern std::vector<Target> gTargets;
 
 extern std::unordered_map<uint64_t, Program*> gPrograms;
+extern uint32_t gDrawClock;  // draws so far
+extern uint32_t gStage;      // id of the stage being drawn, see stages.h
+void RecordStage(Program& p);  // the first draw of `p` in this stage
 
 extern GlStateCache gGl;
 

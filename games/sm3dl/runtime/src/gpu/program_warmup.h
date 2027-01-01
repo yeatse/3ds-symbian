@@ -1,4 +1,4 @@
-// Programs to link at startup, as source pairs, never GL object names: the list
+// Programs to link ahead of their use, as source pairs, never GL object names: the list
 // that ships with the game data, and those drawn in earlier sessions.
 // Decode the entire file before passing any text to the driver.
 #pragma once
@@ -18,10 +18,11 @@
 namespace ctr::gpu::warmup {
 
 constexpr unsigned kMaxPrograms = 1200;  // in a list
-// A linked program takes 150 KB of the 808's 128 MB of graphics memory, of which
-// the system has 26 MB and the rest of the game up to 20 MB.
-constexpr unsigned kMaxWarm = 320;    // linked at startup
-constexpr unsigned kMaxLinked = 440;  // at any time
+constexpr unsigned kMaxUses = 32768;
+// Programs linked at any time. One takes 110 to 150 KB of the 808's 128 MB of
+// graphics memory, of which the system has 26 MB and the rest of the game up to
+// 20 MB.
+constexpr unsigned kMaxLinked = 440;
 constexpr unsigned kMaxBytes = 6 * 1024 * 1024;
 constexpr unsigned kMaxKeys = 4096;
 constexpr unsigned kRows = 96;  // kFloatUniforms
@@ -74,22 +75,29 @@ struct Material {
 };
 static_assert(sizeof(Material) == 16);
 
+// A program that a stage draws.
+struct Use {
+  std::uint32_t stage, program;  // id, see stages.h, and place in the list
+};
+
 struct List {
   std::vector<Entry> programs;
   std::uint32_t generator = 0;  // hash of the generator's source files
   std::vector<Key, NativeAllocator<Key>> keys;
   std::vector<Material> materials;
+  std::vector<Use, NativeAllocator<Use>> uses;
 };
 
-// The programs to link at startup: the first `max` different ones of both lists.
-inline std::vector<Entry> Select(const std::vector<Entry>& learned,
-                                 const std::vector<Entry>& shipped, unsigned max = kMaxWarm) {
-  std::vector<Entry> out;
+// The programs of `stage` in both lists, each once.
+inline std::vector<const Entry*> Select(const List& learned, const List& shipped,
+                                        std::uint32_t stage) {
+  std::vector<const Entry*> out;
   std::set<std::tuple<std::string_view, std::string_view, std::uint32_t>> seen;
   for (const auto* list : {&learned, &shipped}) {
-    for (const auto& e : *list) {
-      if (out.size() == max) return out;
-      if (seen.insert({e.vertex, e.fragment, e.mask}).second) out.push_back(e);
+    for (const auto& use : list->uses) {
+      if (use.stage != stage) continue;
+      const auto& e = list->programs[use.program];
+      if (seen.insert({e.vertex, e.fragment, e.mask}).second) out.push_back(&e);
     }
   }
   return out;
@@ -150,8 +158,9 @@ inline unsigned Encode(const List& links, const List& older, std::string_view bu
   std::vector<std::string_view> stages;
   std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> seen;
   std::set<std::uint64_t> keys, materials;
-  std::string table, key_table, material_table;
-  std::size_t size = 4 + build.size() + 1 + 6 * sizeof(std::uint32_t);
+  std::set<std::pair<std::uint32_t, std::uint32_t>> uses;
+  std::string table, key_table, material_table, use_table;
+  std::size_t size = 4 + build.size() + 1 + 7 * sizeof(std::uint32_t);
   unsigned n = 0;
   for (const auto* list : {&links, &older}) {
     constexpr auto kDropped = ~0u;
@@ -188,6 +197,16 @@ inline unsigned Encode(const List& links, const List& older, std::string_view bu
       table.append(reinterpret_cast<const char*>(&e.state), sizeof(e.state));
       places[i] = n++;
     }
+    for (auto use : list->uses) {
+      if (use.program >= places.size() || places[use.program] == kDropped ||
+          uses.size() == kMaxUses || size + sizeof(use) > max_bytes ||
+          !uses.insert({use.stage, places[use.program]}).second) {
+        continue;
+      }
+      use.program = places[use.program];
+      use_table.append(reinterpret_cast<const char*>(&use), sizeof(use));
+      size += sizeof(use);
+    }
     // Keys and materials of another generator are not worth keeping.
     if (list->generator != links.generator) continue;
     for (auto key : list->keys) {
@@ -211,7 +230,7 @@ inline unsigned Encode(const List& links, const List& older, std::string_view bu
   }
   bytes.clear();
   bytes.reserve(size);
-  bytes = "GLW4";
+  bytes = "GLW5";
   bytes.append(build);
   bytes.push_back('\0');
   PutWord(bytes, stages.size());
@@ -226,6 +245,8 @@ inline unsigned Encode(const List& links, const List& older, std::string_view bu
   bytes.append(key_table);
   PutWord(bytes, materials.size());
   bytes.append(material_table);
+  PutWord(bytes, uses.size());
+  bytes.append(use_table);
   PutWord(bytes, Checksum(View(bytes)));
   return n;
 }
@@ -239,7 +260,7 @@ inline bool Decode(std::string_view bytes, std::string_view build, List& list) {
   }
   std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
   bytes.remove_suffix(sizeof(sum));
-  if (!bytes.starts_with("GLW4") || bytes.substr(4, build.size()) != build ||
+  if (!bytes.starts_with("GLW5") || bytes.substr(4, build.size()) != build ||
       bytes[4 + build.size()] || Checksum(bytes) != sum) {
     return false;
   }
@@ -296,6 +317,11 @@ inline bool Decode(std::string_view bytes, std::string_view build, List& list) {
   decoded.materials.resize(count);
   for (auto& material : decoded.materials) {
     if (!take(&material, sizeof(material))) return false;
+  }
+  if (!take(&count, sizeof(count)) || count > kMaxUses) return false;
+  decoded.uses.resize(count);
+  for (auto& use : decoded.uses) {
+    if (!take(&use, sizeof(use)) || use.program >= decoded.programs.size()) return false;
   }
   if (!bytes.empty() || decoded.programs.empty()) return false;
   list = std::move(decoded);

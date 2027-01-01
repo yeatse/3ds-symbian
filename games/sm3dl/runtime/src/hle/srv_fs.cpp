@@ -8,6 +8,7 @@
 
 #include "game.h"
 #include "gpu/perf_stats.h"
+#include "gpu/stages.h"
 #include "hle/ipc.h"
 #include "runtime.h"
 
@@ -103,6 +104,7 @@ class RomFsFile : public Service {
         bool cache_hit = false;
         uint32_t io_us = 0;
         if (size > 0) {
+          gpu::OnRomFsRead(static_cast<uint32_t>(offset));
           const bool perf = gpu::PerfDetailed();
           // The file server is slow next to everything else; other threads
           // keep running meanwhile. gRomFs is never closed.

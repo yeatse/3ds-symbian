@@ -7,6 +7,7 @@
 #include "gpu/perf_format.h"
 #include "gpu/perf_hud_layout.h"
 #include "gpu/program_warmup.h"
+#include "gpu/stages.h"
 #include "gpu/stall_format.h"
 
 namespace {
@@ -232,10 +233,16 @@ void TestWarmup() {
   assert(decoded.programs[0].vertex == b.vertex && decoded.programs[1].vertex == a.vertex &&
          decoded.programs[2].vertex == c.vertex);
 
-  // At startup the learned ones go first and a program counts once.
-  const auto chosen = Select({b}, {a, b, c}, 2);
-  assert(chosen.size() == 2 && chosen[0].vertex == b.vertex && chosen[1].vertex == a.vertex);
-  assert(Select({b}, {a, b, c}).size() == 3);
+  // A stage gets its programs from both lists, each once.
+  List mine = Programs({b}), theirs = Programs({a, b, c});
+  mine.uses = {{5, 0}};
+  theirs.uses = {{5, 1}, {5, 2}, {6, 0}};
+  auto chosen = Select(mine, theirs, 5);
+  assert(chosen.size() == 2 && chosen[0]->vertex == b.vertex && chosen[1]->vertex == c.vertex);
+  assert(Encode(mine, theirs, "test", bytes) == 3 && Decode(View(bytes), "test", decoded));
+  assert(decoded.uses.size() == 3);
+  chosen = Select({}, decoded, 6);
+  assert(chosen.size() == 1 && chosen[0]->vertex == a.vertex);
 
   // Keys follow their program; those of another generator are dropped.
   List now = Programs({b}), before = Programs({a, b, c});
@@ -315,7 +322,35 @@ void TestHudVertices() {
 
 }  // namespace
 
+void TestStages() {
+  using ctr::gpu::Stages;
+  std::vector<std::uint8_t> table;
+  const auto word = [&](std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) table.push_back(v >> 8 * i);
+  };
+  const auto file = [&](const char* name, std::uint32_t offset) {
+    for (std::uint32_t v : {0u, 0u, offset, 0u, 1u, 0u, 0u, std::uint32_t(2 * std::strlen(name))}) word(v);
+    for (; *name; ++name) table.push_back(*name), table.push_back(0);
+    while (table.size() % 4) table.push_back(0);
+  };
+  file("WoodsStageMap1.szs", 300);
+  file("WoodsStageMap2.szs", 200);
+  file("TitleStageMap1.szs", 100);
+  file("TitleStageSound1.szs", 50);
+  file("SubTitleStageMap1.szs", 400);
+  file("DemoGameOverStageMap1.szs", 500);
+  std::uint8_t header[Stages::kHeader] = {};
+  header[32] = table.size() & 255, header[33] = table.size() >> 8, header[36] = 16;
+  Stages stages;
+  assert(stages.Parse(header, table.data()) && stages.ids.size() == 4 && stages.title == 116);
+  assert(stages.demo == 516);
+  assert(stages.Has(316) && !stages.Has(216));
+  header[32] = 40, header[33] = 0;  // ends within the first name
+  assert(!Stages().Parse(header, table.data()));
+}
+
 int main() {
+  TestStages();
   TestIniParser();
   TestHud();
   TestCsv();

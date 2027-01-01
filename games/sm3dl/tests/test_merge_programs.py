@@ -15,7 +15,7 @@ def key(name, place, data=b"\0"):
 
 def test_round_trip_shares_stages():
     programs = [program(b"v1", b"f1"), program(b"v1", b"f2", 0x10001, 7)]
-    whole = mp.ProgramList(programs, 5, [key(b"k", 1)], [b"m" * mp.MATERIAL_SIZE])
+    whole = mp.ProgramList(programs, 5, [key(b"k", 1)], [b"m" * mp.MATERIAL_SIZE], [(7, 1)])
     data = mp.encode(whole, b"0.1.4")
     assert mp.decode(data) == whole
     assert data.count(b"v1") == 1
@@ -28,11 +28,14 @@ def test_damage_is_reported():
         mp.decode(bytes(data))
 
 
-def test_merge_puts_the_first_list_and_common_programs_first():
-    a, b, c, d = (program(name, b"f") for name in (b"a", b"b", b"c", b"d"))
-    again = program(b"d", b"f", state=9)
-    lists = [mp.ProgramList([a]), mp.ProgramList([b, d]), mp.ProgramList([again, c])]
-    assert mp.merge(lists).programs == [a, d, b, c]
+def test_merge_puts_common_programs_first():
+    a, b, c = (program(name, b"f") for name in (b"a", b"b", b"c"))
+    again = program(b"b", b"f", state=9)
+    lists = [mp.ProgramList([a, b], uses=[(1, 0), (1, 1)]),
+             mp.ProgramList([again, c], uses=[(1, 0), (2, 1)])]
+    merged = mp.merge(lists)
+    assert merged.programs == [b, a, c]
+    assert merged.uses == [(1, 1), (1, 0), (2, 2)]
 
 
 def test_merged_keys_follow_their_program():

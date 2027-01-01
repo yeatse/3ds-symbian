@@ -26,8 +26,9 @@ saves in `E:\Private\<UID>\save\` before uninstalling.
 
 `E:\sm3dl\` holds `code.bin`, `romfs.bin`, `sm3dl.reloc`, `sm3dl.patch`,
 `mii.romfs`, `exefs_*.bin` and, optional, `programs.bin`. The last one lists the
-game's shaders. With it the first start takes longer, with a progress display,
-and the game no longer stops when something new comes into view.
+game's shaders. With it the start takes some seconds longer, with a progress
+display, as does the first visit to a course, and the game no longer stops when
+something new comes into view.
 
 Never pass on game files, files made from them, or saves.
 

@@ -16,13 +16,22 @@ void InitRenderer();
 // keys known from both.
 struct ProgramLists {
   int shipped, learned, keys;
+  int stages;  // error of LoadStages
 };
-// Compiles and draws the programs of both lists. Calls progress(done, total)
-// before each one; it may draw to the window.
-// `progress` gets the programs done and their total, and returns false to stop.
-// Runs ProbeBackgroundCompile on entries that were not linked.
-void ProbeCompile(const std::function<void(const char*, int)>& log);
+// Reads both lists, then compiles and draws the programs of the title and its
+// demo. `progress` gets the programs done and their total, and returns false to
+// stop.
 ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& progress);
+
+// Links the programs of the stage the game loads, one per call, so that its
+// commands go on in between.
+struct StageStep {
+  bool busy = false;     // call again
+  bool entered = false;  // a stage was requested, and `programs` of it are missing
+  bool done = false;     // the last of them is linked, `ms` after the request
+  int programs = 0, ms = 0;
+};
+StageStep PrepareStage();
 // Writes them back if this session drew others.
 void SaveProgramWarmup();
 

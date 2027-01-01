@@ -125,7 +125,8 @@ froze the whole phone.
 | `pica_cmd`, `pica_regs` | Command lists to register state |
 | `renderer`, `renderer_internal.h` | A draw call from start to end |
 | `render_target` | Color and depth buffers, what the screens show |
-| `program_cache`, `program_warmup` | Registers to a linked program; the list linked at startup |
+| `program_cache`, `program_warmup` | Registers to a linked program; the lists of programs to link ahead |
+| `stages` | SM3DL: which stage the game loads |
 | `uniforms`, `constant_upload.h` | Constants, light tables, fog |
 | `fixed_function`, `vertex_streams` | GL state; buffers, bounds, attributes |
 | `vshader_trans`, `tev_shader_gen`, `lighting` | PICA to GLSL |

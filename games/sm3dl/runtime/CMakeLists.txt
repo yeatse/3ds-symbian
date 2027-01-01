@@ -26,8 +26,8 @@ ctr_runtime(
   SOURCES
   src/game_patches.cpp
   src/gpu/gles2_backend.cpp
-  src/gpu/compile_probe.cpp
   src/gpu/program_warmup.cpp
+  src/gpu/stages.cpp
   src/gpu/warmup_screen.cpp
   src/hle/srv_apt.cpp
   src/main_symbian.cpp

@@ -17,9 +17,9 @@ in the guest and the GPU thread adds up, although the code overlaps them.
 | A draw, on the GPU side | about 85 µs, and 1.5 µs more per MAD in the vertex shader |
 | `glUniform4fv` of a few rows | 3–6 µs |
 | `glUniform4fv` of 64 rows and more | 60–210 µs of CPU, sometimes waits of 15–110 ms |
-| A new program | about 67 ms: 42–45 to compile and link, the rest in its first draw |
+| A new program | about 71 ms: 40 to compile, link and ask for locations, the rest in its first draw |
 | The same program with another vertex layout | about 31 ms in the first such draw: strides and offsets are compiled in |
-| Graphics memory of a linked program | about 150 KB |
+| Graphics memory of a linked program | 110–150 KB, given back when it is deleted |
 | Bounding box of a draw | about 0.2 µs per vertex, one cache miss each |
 | `eglQueryProfilingDataNOK` | about 35 ms |
 | `glGetError` after a first draw | 32 ms typical, up to 91 ms |
@@ -73,7 +73,7 @@ chip. `common/tools/gpu_limits.py` checks GLSL files against them: it finds 25 o
 | Textures | ETC1 is passed on in its native form, others decode to 16 bits |
 | Threads | A thread is woken only if its condition holds |
 | Sound | ARMv6 DSP instructions, half rate |
-| Compiling | Finished shader objects are reused, programs are made at startup |
+| Compiling | Finished shader objects are reused, programs are made at startup or while a stage loads, and a known one needs no GLSL generated |
 | Build | `-O2`, ARM code for hot files, RunFast floating point |
 
 ## Tried and dropped
@@ -98,6 +98,7 @@ chip. `common/tools/gpu_limits.py` checks GLSL files against them: it finds 25 o
 | Reordering triangles by position | A fifth more vertices shaded |
 | Waking on an event instead of polling for the late VBlank | 0.5 ms, and relies on a habit of the game |
 | Regular checks of graphics memory | Each stops the 808 for 35 ms |
+| Compiling in a second thread with a shared context | It works, but draws wait for it: 24 ms instead of 4 for a small one, up to 64. No better than compiling in place |
 | Looking further into the GL driver | The user decided against it |
 
 ## Lessons

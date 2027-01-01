@@ -44,7 +44,7 @@ namespace display = symbian::api::display;
 
 constexpr uint32_t kQueueSlots = 64;
 constexpr int kOverlayKey = 0xA4;  // EStdKeyDevice0, the left soft key
-constexpr uint64_t kWarmupRedrawUs = 200000;
+constexpr uint64_t kWarmupRedrawUs = 500000;
 // Graphics memory the warmup leaves for the game.
 constexpr long long kWarmupReserve = 36 << 20;
 constexpr TInt kPollUs = 8000;
@@ -883,6 +883,7 @@ TInt GpuThread(TAny*) {
       Check((*context)->Swap(), "warmup swap");
       return true;
     });
+    if (lists.stages) LogEvent("stages not found", lists.stages);
     LogEvent("shipped programs", lists.shipped);
     LogEvent("learned programs", lists.learned);
     LogEvent("known program keys", lists.keys);
@@ -892,11 +893,6 @@ TInt GpuThread(TAny*) {
     const GpuMemory memory = QueryGpuMemory();
     LogEvent("graphics memory KB", static_cast<int>(memory.total >> 10));
     LogEvent("graphics memory used KB", static_cast<int>(memory.used >> 10));
-  }
-  if (PerfLogMode() > 0) {
-    ProbeCompile([](const char* what, int value) {
-      LogEvent(what, value == -1 ? static_cast<int>(QueryGpuMemory().used >> 10) : value);
-    });
   }
   PerfInitOnGpuThread();
   gReady.Signal();
@@ -929,7 +925,12 @@ TInt GpuThread(TAny*) {
   };
   for (;;) {
     const bool detailed = PerfDetailed();
-    if (!swap_pending) {
+    const StageStep stage = PrepareStage();
+    if (stage.entered) LogEvent("stage entered, programs to link", stage.programs);
+    if (stage.done) LogEvent("stage programs linked, ms", stage.ms);
+    if (stage.busy) {
+      if (swap_pending) swap();
+    } else if (!swap_pending) {
       wait(kPollUs);
     } else if (wait(kIdleSwapUs) == KErrTimedOut) {
       swap();
