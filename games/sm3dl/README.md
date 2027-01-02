@@ -19,7 +19,7 @@ replacement. A dump from your own console works too.
 Courses start and can be played on the 808 from 0.1.2 on, with picture and sound in
 order. On the desktop, 12 courses from all eight worlds have been entered.
 
-- Not checked: finishing a course, continuing a save, and 0.1.10 on the phone.
+- Not checked: finishing a course, continuing a save, and 0.1.11 on the phone.
 - When the opening movie changes to the map, one frame is plain blue. The game
   draws nothing there.
 - The analyzer leaves a few immediates for linear memory and AUX unrecognized.
@@ -71,7 +71,8 @@ from materials: collect them with `dump_shaders=1` and check them the same way.
 draws them. Graphics memory has room for about half of them, so they are linked when
 needed, each drawn once with the vertex layout and state of its first real draw:
 
-- at the start, with progress shown, those of the title and its demo;
+- at the start, with progress shown, those of the title and its demo, and those that
+  at least 10 stages draw;
 - while the game loads a stage, those of that stage, one between two batches of GPU
   commands. A stage is known by the place of its `StageMap1.szs` in `romfs.bin`.
 

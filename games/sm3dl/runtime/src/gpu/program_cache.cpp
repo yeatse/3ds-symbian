@@ -1091,6 +1091,14 @@ ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& prog
       entries.push_back(e);
     }
   }
+  // What most courses need, so that entering one takes less.
+  for (const auto* e : warmup::SelectCommon(gKnown.shipped, warmup::kCommonStages)) {
+    const bool there = std::any_of(entries.begin(), entries.end(), [&](const auto* other) {
+      return other->mask == e->mask && other->vertex == e->vertex &&
+             other->fragment == e->fragment;
+    });
+    if (!there) entries.push_back(e);
+  }
   if (entries.empty()) return lists;
   {
     WarmupTarget target;

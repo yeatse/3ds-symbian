@@ -18,9 +18,9 @@ struct ProgramLists {
   int shipped, learned, keys;
   int stages;  // error of LoadStages
 };
-// Reads both lists, then compiles and draws the programs of the title and its
-// demo. `progress` gets the programs done and their total, and returns false to
-// stop.
+// Reads both lists, then compiles and draws the programs of the title, its
+// demo and those common to many stages. `progress` gets the programs done and
+// their total, and returns false to stop.
 ProgramLists PrewarmPrograms(const std::function<bool(unsigned, unsigned)>& progress);
 
 // Links the programs of the stage the game loads, one per call, so that its

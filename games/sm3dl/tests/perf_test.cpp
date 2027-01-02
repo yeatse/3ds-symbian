@@ -244,6 +244,12 @@ void TestWarmup() {
   chosen = Select({}, decoded, 6);
   assert(chosen.size() == 1 && chosen[0]->vertex == a.vertex);
 
+  // Common programs are counted once per stage.
+  theirs.uses = {{5, 1}, {5, 1}, {6, 0}, {7, 0}, {5, 2}, {6, 2}, {7, 2}};
+  chosen = SelectCommon(theirs, 2);
+  assert(chosen.size() == 2 && chosen[0]->vertex == a.vertex && chosen[1]->vertex == c.vertex);
+  assert(SelectCommon(theirs, 4).empty());
+
   // Keys follow their program; those of another generator are dropped.
   List now = Programs({b}), before = Programs({a, b, c});
   now.generator = before.generator = 5;

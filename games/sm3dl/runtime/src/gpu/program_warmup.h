@@ -23,6 +23,8 @@ constexpr unsigned kMaxUses = 32768;
 // graphics memory, of which the system has 26 MB and the rest of the game up to
 // 20 MB.
 constexpr unsigned kMaxLinked = 440;
+// Programs of this many stages are linked at startup, 63 on top of the title's.
+constexpr unsigned kCommonStages = 10;
 constexpr unsigned kMaxBytes = 6 * 1024 * 1024;
 constexpr unsigned kMaxKeys = 4096;
 constexpr unsigned kRows = 96;  // kFloatUniforms
@@ -99,6 +101,20 @@ inline std::vector<const Entry*> Select(const List& learned, const List& shipped
       const auto& e = list->programs[use.program];
       if (seen.insert({e.vertex, e.fragment, e.mask}).second) out.push_back(&e);
     }
+  }
+  return out;
+}
+
+// The programs of at least `stages` stages.
+inline std::vector<const Entry*> SelectCommon(const List& list, unsigned stages) {
+  std::set<std::pair<std::uint32_t, std::uint32_t>> uses;
+  std::vector<unsigned> counts(list.programs.size());
+  for (const auto& use : list.uses) {
+    if (uses.insert({use.program, use.stage}).second) ++counts[use.program];
+  }
+  std::vector<const Entry*> out;
+  for (std::size_t i = 0; i < counts.size(); ++i) {
+    if (counts[i] >= stages) out.push_back(&list.programs[i]);
   }
   return out;
 }
