@@ -19,7 +19,7 @@ replacement. A dump from your own console works too.
 Courses start and can be played on the 808 from 0.1.2 on, with picture and sound in
 order. On the desktop, 12 courses from all eight worlds have been entered.
 
-- Not checked: finishing a course, continuing a save, and 0.1.9 on the phone.
+- Not checked: finishing a course, continuing a save, and 0.1.10 on the phone.
 - When the opening movie changes to the map, one frame is plain blue. The game
   draws nothing there.
 - The analyzer leaves a few immediates for linear memory and AUX unrecognized.
@@ -31,8 +31,10 @@ order. On the desktop, 12 courses from all eight worlds have been entered.
   once per picture (`0x1CFA2C`); `0x1CF484` waits for two VBlanks. The game swaps twice
   per picture, so swaps are not frames: adding steps made it run at double speed. A
   late picture slows the game down.
-- **Two patches** in `game_patches.cpp`: no right eye (`0x1CFAD8`), and no lower screen
-  while it is hidden (`0x1CFB0C`).
+- **Three patches** in `game_patches.cpp`: no right eye (`0x1CFAD8`); no lower screen
+  while it is hidden (`0x1CFB0C`); and where a course ends the still it shows during a
+  change of scene (`0x163828`, `0x256914`), it also drops a request for one that the
+  hidden screen never took. Otherwise the still covers that screen once it is shown.
 - Both screens share one 240×400 render target. The image behind it changes with every
   display transfer.
 - Vertex shaders have more than 8 inputs. Those with a fixed value become uniforms.
